@@ -19,12 +19,32 @@ pub(super) struct OpenedFile {
     local: PathBuf,
     /// 下载时 / 上次传回后服务器上的样子：传回前比一比，不一样就是这期间被别人改过。
     stamp: Option<RemoteStamp>,
-    /// 副本上次和服务器一致时的修改时间（下载完、传回后）。
+    /// 副本上次和服务器一致时的修改时间（下载完、传回成功后）。不一样 = 副本上有没传回去的改动，再打开时不能重新下载冲掉。
     synced: Option<SystemTime>,
+    /// 上次处理过的那一版的修改时间（传了、选了不传、传失败都算）：同一版不每秒重试、重复弹框，下次保存再传。
+    handled: Option<SystemTime>,
     /// 上一轮看到的修改时间：连着两轮一样才传（编辑器写到一半不传）。
     seen: Option<SystemTime>,
     /// 正在传回（或在问要不要覆盖）。
     busy: bool,
+}
+
+impl OpenedFile {
+    /// 这一版（修改时间 `version`）处理完了。`uploaded` 是传回去之后服务器上的样子：没传成（不传、失败、取消）是 None，
+    /// 副本和服务器就还不一致。
+    fn done(&mut self, version: Option<SystemTime>, uploaded: Option<Option<RemoteStamp>>) {
+        self.busy = false;
+        self.handled = version;
+        if let Some(stamp) = uploaded {
+            self.stamp = stamp;
+            self.synced = version;
+        }
+    }
+}
+
+/// 再打开同一个远程文件时直接用手上这份副本吗：服务器上没变，或者副本上还有没传回去的改动（不能冲掉）。否则重新下载。
+fn keep_copy(server: Option<RemoteStamp>, recorded: Option<RemoteStamp>, modified: Option<SystemTime>, synced: Option<SystemTime>) -> bool {
+    server == recorded || modified != synced
 }
 
 impl FileManager {
@@ -52,8 +72,7 @@ impl FileManager {
             // 先记下服务器上的样子再下载：下载途中被改了，保存时会多问一句，不会悄悄覆盖
             let stamp = remote_stamp(&sid, &entry.path).await;
             if let Some((local, recorded, synced)) = &existing
-                // 服务器上没变，或者副本上还有没传回去的改动（不能冲掉）：直接打开手上这份
-                && (stamp == *recorded || modified(local) != *synced)
+                && keep_copy(stamp, *recorded, modified(local), *synced)
             {
                 if let Some(with) = open_with(&name, &read_head(local)) {
                     launch(local, Some(with));
@@ -94,7 +113,7 @@ impl FileManager {
             let synced = modified(&local);
             let _ = this.update_in(cx, |this, window, cx| {
                 this.opened.retain(|file| file.local != local);
-                this.opened.push(OpenedFile { session, remote: entry.path.clone(), local: local.clone(), stamp, synced, seen: synced, busy: false });
+                this.opened.push(OpenedFile { session, remote: entry.path.clone(), local: local.clone(), stamp, synced, handled: synced, seen: synced, busy: false });
                 this.watch_opened(window, cx);
             });
             launch(&local, Some(with));
@@ -133,7 +152,7 @@ impl FileManager {
     fn check_opened(&mut self, times: Vec<(Option<SystemTime>, PathBuf)>, window: &mut Window, cx: &mut Context<Self>) {
         for (now, path) in times {
             let Some(file) = self.opened.iter_mut().find(|file| file.local == path && !file.busy) else { continue };
-            let ready = ready_to_upload(file.synced, file.seen, now);
+            let ready = ready_to_upload(file.handled, file.seen, now);
             file.seen = now;
             if ready {
                 file.busy = true;
@@ -193,14 +212,10 @@ impl FileManager {
         .detach();
     }
 
-    /// 这一版处理完了（传了、没传、传失败）：记下它的修改时间；传成功时换上服务器上新的样子。
-    fn opened_done(&mut self, local: &Path, synced: Option<SystemTime>, stamp: Option<Option<RemoteStamp>>) {
+    /// 这一版处理完了（传了、没传、传失败）：见 `OpenedFile::done`。
+    fn opened_done(&mut self, local: &Path, version: Option<SystemTime>, uploaded: Option<Option<RemoteStamp>>) {
         if let Some(file) = self.opened.iter_mut().find(|file| file.local == local) {
-            file.busy = false;
-            file.synced = synced;
-            if let Some(stamp) = stamp {
-                file.stamp = stamp;
-            }
+            file.done(version, uploaded);
         }
     }
 
@@ -266,5 +281,36 @@ fn launch(path: &Path, with: Option<OpenWith>) {
         // 等它退出，不留僵尸进程
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(error) => tracing::warn!("open {}: {error}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn at(secs: u64) -> Option<SystemTime> {
+        Some(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    fn server(modified: u32) -> Option<RemoteStamp> {
+        Some(RemoteStamp { size: 1, modified: Some(modified) })
+    }
+
+    /// 服务器上被别人改过、这一版选了「不传」（或传失败）：副本上的改动还没传回去。再打开时不能重新下载把它冲掉，
+    /// 这一版也不每秒重试，下次保存再传（再问）。以前「不传」也记成了和服务器一致，再打开就被服务器上的版本覆盖了。
+    #[test]
+    fn edits_that_were_not_uploaded_survive_reopening() {
+        let session = FileSession { session_id: "s".into(), connection_id: "c".into(), name: "web".into() };
+        let mut file =
+            OpenedFile { session, remote: "/srv/a.conf".into(), local: "/tmp/a.conf".into(), stamp: server(1), synced: at(10), handled: at(10), seen: at(10), busy: true };
+        file.done(at(20), None);
+        assert!(keep_copy(server(2), file.stamp, at(20), file.synced), "副本上有没传回去的改动：打开手上这份");
+        assert!(!ready_to_upload(file.handled, at(20), at(20)), "这一版处理过了，不每秒重试");
+        assert!(ready_to_upload(file.handled, at(30), at(30)), "又保存了一次：再传（再问）");
+        file.done(at(30), Some(server(3)));
+        assert!(keep_copy(server(3), file.stamp, at(30), file.synced), "传回去了、服务器上没再变：打开手上这份");
+        assert!(!keep_copy(server(4), file.stamp, at(30), file.synced), "传回去之后服务器上又被改了、副本没动：重新下载");
     }
 }
