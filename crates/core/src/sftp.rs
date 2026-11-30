@@ -1713,8 +1713,13 @@ pub async fn file_change_permissions(
     // and chmod via `chmod` is universally portable.
     let session = state.get(&session_id).await
         .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
-    let cmd = format!("chmod {:o} {}", permissions, shell_quote(&remote_path));
-    run_as_file_user(&session, &cmd).await.map(drop)
+    run_as_file_user(&session, &chmod_command(permissions, &remote_path)).await.map(drop)
+}
+
+/// 模式一律写 5 位（`00775`、`02775`）：GNU chmod 遇到 3、4 位的数字模式时保留目录原来的 setuid / setgid，
+/// 去掉它们要多写一个前导 0。BSD / macOS、BusyBox 的 chmod 照样当八进制读。
+fn chmod_command(permissions: u32, path: &str) -> String {
+    format!("chmod {:05o} {}", permissions, shell_quote(path))
 }
 
 pub async fn file_change_owner(
@@ -1843,6 +1848,18 @@ pub fn emit_upload_progress(events: &Events, payload: UploadProgress) {
 
 #[cfg(test)]
 mod tests {
+    /// GNU chmod 遇到 3、4 位的数字模式时保留目录的 setuid / setgid（要清掉得写成 5 位，前面多一个 0）：
+    /// 权限对话框里去掉 2775 目录的 setgid 发的是 `chmod 775`，setgid 悄悄留着。一律写 5 位（BSD / macOS、BusyBox 照样读成八进制）。
+    #[test]
+    fn chmod_always_spells_out_the_special_bits() {
+        use super::chmod_command;
+        assert_eq!(chmod_command(0o775, "/srv/shared"), "chmod 00775 '/srv/shared'");
+        assert_eq!(chmod_command(0o2775, "/srv/shared"), "chmod 02775 '/srv/shared'");
+        assert_eq!(chmod_command(0o4755, "/usr/bin/x"), "chmod 04755 '/usr/bin/x'");
+        assert_eq!(chmod_command(0o644, "/a/it's"), r"chmod 00644 '/a/it'\''s'");
+        assert_eq!(chmod_command(0, "/x"), "chmod 00000 '/x'");
+    }
+
     /// 以 root 打开 SFTP 要等 sudo（最多 20 秒），这期间用户切回了登录用户（file_switch_user(None) 清了缓存、代数加一）：
     /// 打开好的 root 会话不能放进缓存，否则之后列目录、上传都以 root 跑，界面却以为是登录用户。
     #[test]
@@ -2425,6 +2442,32 @@ mod tests {
         file_switch_user(&state, "alice".into(), Some("frank".into()), Some("su".into()), Some("frankpw".into()), None).await.unwrap();
         assert_eq!(file_shell(&state, "alice".into(), "id -un".into()).await.unwrap().trim(), "frank");
         round(&state, "alice", "frank").await;
+    }
+
+    /// 真的 GNU chmod：权限对话框把 2775 的目录改成 775，setgid 真的去掉了；再改回 2775 也行。
+    /// 容器同 sudo_upload_against_real_linux：`SSHL_SFTP_IT=127.0.0.1:2223 cargo test --lib setgid_can_be_cleared -- --ignored`
+    #[tokio::test]
+    #[ignore = "需要 SSHL_SFTP_IT=host:port 指向 sshd 测试容器"]
+    async fn setgid_can_be_cleared_against_real_linux() {
+        use super::{file_change_permissions, file_list, file_shell};
+        use crate::ssh::SshSession;
+        use crate::state::AppState;
+        let Ok(target) = std::env::var("SSHL_SFTP_IT") else { return };
+        let (host, port) = target.split_once(':').unwrap();
+        let alice = crate::ssh::do_handshake(host, port.parse().unwrap(), "alice", crate::ssh::Credentials::Password("alicepw"), crate::known_hosts::HostKeyCheck::trust_any_for_tests()).await.unwrap();
+        let state = AppState::new();
+        state.insert("it".into(), std::sync::Arc::new(SshSession::for_test(alice, "alice"))).await;
+        let base = file_shell(&state, "it".into(), "mktemp -d /home/alice/sshl-mode.XXXXXX".into()).await.unwrap().trim().to_string();
+        let dir = format!("{base}/shared");
+        file_shell(&state, "it".into(), format!("mkdir {} && chmod 2775 {}", shell_quote(&dir), shell_quote(&dir))).await.unwrap();
+        let mode = || async { file_list(&state, "it".into(), base.clone()).await.unwrap().into_iter().find(|e| e.name == "shared").unwrap().permissions & 0o7777 };
+        assert_eq!(mode().await, 0o2775);
+        file_change_permissions(&state, "it".into(), dir.clone(), 0o775).await.unwrap();
+        let cleared = mode().await;
+        file_change_permissions(&state, "it".into(), dir.clone(), 0o2775).await.unwrap();
+        let set = mode().await;
+        file_shell(&state, "it".into(), format!("rm -rf -- {}", shell_quote(&base))).await.unwrap();
+        assert_eq!((cleared, set), (0o775, 0o2775));
     }
 
     /// 文件管理正以 root 的身份重开 SFTP（缓存的会话断了；sudo 要等一会儿）时用户切回了 alice：打开好的 root 会话不进缓存，
