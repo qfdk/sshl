@@ -78,7 +78,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   `on_render_hold` 回调在 hold 开始时（vt_write 中途）就把当时完整的一帧拼好（`Painter`），hold 期间只显示这一帧，
   结束后按最新的出帧，最长 1s 超时。不认的话擦掉重写的中间状态会被画出来，整块闪。
   键盘 / 鼠标 / 粘贴 / 焦点的编码都交给 libghostty（应用光标键、Kitty 键盘协议、括号粘贴）；
-  普通字符走 GPUI 的输入法通道（`EntityInputHandler`），中文输入法组字画在光标处。
+  普通字符走 GPUI 的输入法通道（`EntityInputHandler`），中文输入法组字画在光标处。程序藏起光标时（Claude Code / Ink 自己画光标）
+  帧里照样带它的位置（`Cursor.visible` 为 false，不画也不闪），组字和候选框跟着它（同 Ghostty）。
   组字里没有可见字符就不画（`visible_composition`）：鼠须管把拼音显示在候选框里时，只往组字里塞一个占位（官方版全角空格、
   去下划线补丁版零宽空格），画出来只是光标边上一截下划线（零宽文字 GPUI 还会往左补半个字宽的下划线）。组字状态照旧，
   `key_down` 看到有组字就不把按键发给远端，所以占位不能当成没有组字。
@@ -94,6 +95,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   根因在它的 `search/active.zig`，页是倒着加进正向窗口的），照它的顺序走会跳来跳去，而且它只能一步步走、每步要重扫活动区。
   `frame::newest_first_segments` 只扫屏幕附近那一段找出页的交界、把列表切成真正从新到旧的几段，跳转一步到位；
   滚过去时把匹配放在离顶三分之一处（头两行被搜索条盖着，算看不见）。改尺寸后 libghostty 从头重搜，选中项按位置对回去。
+  选中项还用 libghostty 的 `TrackedGridRef` 钉在那一格上（`SearchDriver::anchor`）：回滚历史到了上限整页丢最早的、行号整体前移时按它对回去，不跳到更新的匹配上。
   匹配很多时 libghostty 的 `feed` 不便宜（回滚历史里搜一个常见字母有二十多万个匹配，release 实测 feed 一次 7ms）：每次刷新只 feed 一回
   （tick 之后用一份快照取高亮），超过 `NEWEST_EXACT_MAX` 个匹配时不再每次取整张列表核对选中项，
   并且按上次刷新的耗时节流（`search_next`，搜索最多占终端线程约两成），刷屏时高亮晚一点跟上、按键和 ^C 不受拖累。
@@ -130,7 +132,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   4px 铺状态栏的颜色 = 状态栏比别的行高出一截（「多出 4px」）；底边不留 = 贴着窗口底边太挤（「很奇怪」）；
   只在 vim 这类全屏程序里不留（按备用屏判断）也试过，用户看了还是觉得贴得太紧——所以任何时候都留 4px，别再改。左右余量平分。
   边缘整行的底色左右铺到边，上边只铺 4px（再往上是余量，用内边距色）；其余内边距取边缘格子的主色
-  并把整行有底色的边缘行（除了最后一行往下）延伸进去（`frame::pick_edge_bg` / `edge_extension`）。默认光标闪烁竖线，DECSCUSR 0 回到它。光标闪不闪只听 DECSCUSR，
+  并把整行有底色的边缘行（除了最后一行往下）延伸进去（`frame::pick_edge_bg` / `edge_extension`）。默认光标闪烁竖线，DECSCUSR 0 和软复位（DECSTR，`CSI ! p`，同 libghostty）回到它。光标闪不闪只听 DECSCUSR，
   不认 DEC 12（vim / htop / less 退出时的 cnorm 带 `\e[?12l`，认了之后光标就一直不闪）：`engine.rs` 的 `CursorPolicy` 每片输出后把模式位设回去。
   在备用屏里设的光标样式只在备用屏里算，离开时恢复成主屏上的（`CursorPolicy::feed` 报出离开的位置，`write_output` 在那儿补一句 `CSI Ps SP q`）：
   nvim 退出前按 xterm-256color 的 terminfo（Se=`\e[2 q`，服务器上的也一样）发「不闪的方块」再离开备用屏，不恢复的话之后 shell 里光标一直不闪
@@ -210,8 +212,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   切换到已开会话是乐观切换，探活在后台，失效且用户仍停在该会话上时原地重连；用户主动断开不算失效。
   远端关闭 / 掉线时标签和屏幕留着（灰点），终端里提示按 Enter 原地重连（`TerminalView::reconnect`：新 shell 通道经
   `Input::Rebind` 接到同一个终端引擎，回滚历史不丢；
-  同时把断线时正跑着的程序留下的模式复位——鼠标上报、Kitty 键盘协议、括号粘贴、备用屏、隐藏的光标、滚动区等，`engine.rs` 的 `reset_modes`，
-  不然新 shell 把鼠标移动、方向键收成 `35;97;12M`、`1:1A` 这样的乱码）；侧栏双击、文件管理的「重新连接」也是原地重连。
+  同时把断线时正跑着的程序留下的模式复位——鼠标上报、Kitty 键盘协议、括号粘贴、备用屏、隐藏的光标、滚动区、没关的 OSC 8 超链接等，`engine.rs` 的 `reset_modes`，
+  不然新 shell 把鼠标移动、方向键收成 `35;97;12M`、`1:1A` 这样的乱码，写的字全挂在那个链接上；「连接已断开」的提示行也先关掉链接）；
+  每个连接一个输出去处（`view.rs` 的 `Sink`，带编号），重连时旧的在发 `Rebind` 的同一步里作废：旧通道卡在写一大段粘贴上、重连好了才报错时，
+  它的断开不算新连接的，晚到的输出也不画；侧栏双击、文件管理的「重新连接」也是原地重连。
   断开已连着的会话先确认，已断开的标签直接关。新建连接先连接、连上再保存。
 - **检查更新 / 更新并重启**（`update.rs` + `update/install.rs`）：有新版本时提示框（和设置 →「关于」的更新那一段）是「更新并重启」
   （用户 2026-11-30 选的，取代 11-21 的「只弹框给发布页」）。不自动下载，点了才下：进度框（`prompts::progress`，回车、空格不误取消，Esc / Tab 选中「取消」才取消，
