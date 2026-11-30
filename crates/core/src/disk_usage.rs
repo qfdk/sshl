@@ -99,13 +99,15 @@ pub const SCAN_DEPTH: usize = 4;
 
 /// 扫一个分区：每个目录的占用（KB，`-x` 不跨到别的分区），只列 [`SCAN_DEPTH`] 层。放在最低的 IO / CPU 优先级上跑，
 /// 尽量不压着服务器上的正事：Linux 用 `ionice -c3`，macOS 用 `taskpolicy -b`（后台 QoS，磁盘 IO 被系统节流），都再加 `nice`。
+/// ionice 先试一下能不能用：BusyBox 的（Alpine）不认 `-t`，照用的话它打印用法就退出、du 根本没跑，不认就只用 `-c3`。
 /// 限制层数的写法各家不同：GNU 老版本只认 `--max-depth`，BusyBox、macOS 只认 `-d`——拿 /dev/null 试一下（只看一个文件，不走树）。
 /// 第一行先报进程号再 `exec`（shell 换成 ionice → nice → du，进程号不变）：停下时按它杀（[`run_stoppable`]）。
 pub fn scan_command(root: &str) -> String {
     let root = shell_quote(root);
     format!(
         "cd / && export LC_ALL=C; if du --max-depth=0 /dev/null >/dev/null 2>&1; then d=--max-depth={SCAN_DEPTH}; else d='-d {SCAN_DEPTH}'; fi; \
-         if command -v ionice >/dev/null 2>&1; then q='ionice -c3 -t'; elif command -v taskpolicy >/dev/null 2>&1; then q='taskpolicy -b'; else q=; fi; \
+         if ionice -c3 -t true >/dev/null 2>&1; then q='ionice -c3 -t'; elif ionice -c3 true >/dev/null 2>&1; then q='ionice -c3'; \
+         elif command -v taskpolicy >/dev/null 2>&1; then q='taskpolicy -b'; else q=; fi; \
          echo \"{PID_MARKER} $$\"; exec $q nice -n 19 du -xk $d -- {root}"
     )
 }
@@ -538,6 +540,34 @@ devices -- file:///Users/me/Library/Containers/com.apple.CoreDevice.CoreDeviceSe
         assert!(scan_pid(&out).is_some(), "{out}");
         let tree = parse_du(&out, &root, 0, SCAN_DEPTH);
         assert!(tree.size(&format!("{root}/a")).unwrap() >= 50_000, "{out}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// BusyBox 的 ionice（Alpine）不认 `-t`：照用的话它打印用法就退出，du 根本没跑，扫描一直失败。
+    /// 先试一下能不能用：不认 -t 就只用 `-c3`，再不行就不用。
+    #[test]
+    fn the_scan_still_runs_when_ionice_rejects_t() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sshl-ionice-{}", uuid::Uuid::new_v4()));
+        let (bin, data) = (dir.join("bin"), dir.join("data"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(data.join("a")).unwrap();
+        std::fs::write(data.join("a/f.bin"), vec![1u8; 50_000]).unwrap();
+        // 同 BusyBox：ionice [-c 1-3] [-n 0-7] [-p PID] [PROG]，别的选项打印用法、退出 1
+        let ionice = bin.join("ionice");
+        std::fs::write(
+            &ionice,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -c?|-n?) shift;; -c|-n) shift 2;; \
+             -*) echo 'Usage: ionice [-c 1-3] [-n 0-7] [-p PID] [PROG]' >&2; exit 1;; *) break;; esac; done\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ionice, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = data.canonicalize().unwrap().to_string_lossy().into_owned();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(scan_command(&root)).env("PATH", path).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(parse_du(&stdout, &root, 0, SCAN_DEPTH).size(&format!("{root}/a")).unwrap_or(0) >= 50_000, "{stdout}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
