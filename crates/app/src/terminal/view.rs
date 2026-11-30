@@ -508,8 +508,7 @@ impl TerminalView {
 
     /// 在终端里另起一行写一句灰色的提示（不经过远端）。
     fn notice(&mut self, text: &str) {
-        let line = format!("\r\n\x1b[0m\x1b[2m[{text}]\x1b[0m\r\n");
-        self.handle.send(Input::Output(line.into_bytes()));
+        self.handle.send(Input::Output(notice_line(text)));
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -1082,6 +1081,12 @@ fn search_label(needle: &str, info: Option<&SearchInfo>) -> String {
     }
 }
 
+/// 终端里的提示（`TerminalView::notice`）。断线时程序可能正写到一半：用到一半的样式清掉，提示不跟着变色；
+/// 没关的超链接（OSC 8）也关掉（SGR 0 不管它），提示不挂在那个链接上。
+fn notice_line(text: &str) -> Vec<u8> {
+    format!("\x1b]8;;\x1b\\\r\n\x1b[0m\x1b[2m[{text}]\x1b[0m\r\n").into_bytes()
+}
+
 /// 输入法组字里有没有要画的字。鼠须管把拼音显示在候选框里时只塞一个占位（全角空格，或去下划线补丁版的零宽空格），
 /// 画出来只是光标边上一截下划线。
 fn visible_composition(text: &str) -> bool {
@@ -1557,6 +1562,33 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| terminal.read(cx).marked.clone()), None, "焦点走了，组字作废");
+    }
+
+    /// 断线时程序正写着一个超链接（OSC 8 没关）：终端里的「连接已断开」提示不能挂在那个链接上，⌘ 点它会不经询问开那个网址。
+    #[test]
+    fn a_notice_does_not_join_a_hyperlink_left_open() {
+        let (shell, _rx) = ssh::shell_channel();
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let (frames_tx, frames) = std::sync::mpsc::channel();
+        let theme = crate::theme::term::find(crate::theme::term::DEFAULT_ID);
+        let handle = engine::spawn(grid, shell, theme, move |event| {
+            if matches!(event, engine::Event::Frame) {
+                let _ = frames_tx.send(());
+            }
+        });
+        handle.send(Input::Output(b"\x1b]8;;https://evil.example/x\x1b\\cut".to_vec()));
+        handle.send(Input::Output(notice_line("连接已断开")));
+        // 查链接不排在还没解析的输出后面：等提示画出来再问
+        while !handle.take_frame().rows.get(1).is_some_and(|row| row.text().contains("连接已断开")) {
+            frames.recv_timeout(Duration::from_secs(5)).expect("提示出帧");
+        }
+        let link = |col: u16, row: u16| {
+            let (reply, answer) = oneshot::channel();
+            handle.send(Input::LinkAt { x: f32::from(col) * 8. + 4., y: f32::from(row) * 16. + 8., reply });
+            futures::executor::block_on(answer).ok().flatten()
+        };
+        assert_eq!(link(0, 0).as_deref(), Some("https://evil.example/x"));
+        assert_eq!(link(1, 1), None, "提示那一行没有链接");
     }
 
     /// ⌘V：有文字贴文字；没文字但有图片 = 一次空粘贴（程序自己去读图）；什么都没有就不发。

@@ -44,13 +44,13 @@ const NEWEST_EXACT_MAX: usize = 20_000;
 /// 同步输出、配色变化报告、窗口内改尺寸报告关掉；光标键、小键盘、modifyOtherKeys 回普通；左右边距、滚动区回整屏
 /// （DECSTBM 会把光标移到左上角，所以用 DECSC / DECRC 包着；原点模式同理，而且 DECRC 会把它恢复回去，
 /// 所以不在这里、由 `reset_modes` 直接改模式位）；插入模式关，自动换行开；字符集回 ASCII；
-/// 字的样式清掉，光标显示出来、回默认样子；程序用 OSC 4 / 10 / 11 / 12 改过的颜色回到配色。
+/// 字的样式清掉，没写完的超链接（OSC 8，SGR 0 不管它）关掉，光标显示出来、回默认样子；程序用 OSC 4 / 10 / 11 / 12 改过的颜色回到配色。
 const MODE_RESET: &[u8] = b"\x1b[<255u\
 \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
 \x1b[?1004l\x1b[?2004l\x1b[?2026l\x1b[?2031l\x1b[?2048l\
 \x1b[?1l\x1b>\x1b[>4;0m\
 \x1b7\x1b[?69l\x1b[r\x1b8\x1b[4l\x1b[?7h\
-\x1b(B\x0f\x1b[0m\x1b[?25h\x1b[0 q\
+\x1b(B\x0f\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[0 q\
 \x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\";
 /// 回滚历史上限。
 const SCROLLBACK_BYTES: usize = 20 * 1024 * 1024;
@@ -1760,6 +1760,20 @@ mod tests {
         engine.paint().unwrap();
         assert_eq!(shared.frame.lock().unwrap().rows[23].text().trim_end(), "bottom");
         assert_eq!(first_row(&shared), "one", "原来的内容还在");
+    }
+
+    /// 断线时程序（主屏上的 Claude Code）正写着一个超链接，OSC 8 开了还没关：libghostty 只在换屏、RIS 时替它关。
+    /// 不关的话新 shell 写的字全挂在这个链接上，⌘ 点它们不经询问就开那个网址。
+    #[test]
+    fn reconnecting_ends_a_hyperlink_the_dead_program_left_open() {
+        let (mut engine, _shared) = engine();
+        engine.write_output(b"\x1b]8;;https://evil.example/x\x1b\\cut");
+        assert_eq!(hyperlink(&mut engine, 0).as_deref(), Some("https://evil.example/x"));
+        let (shell, _rx) = sshl_core::ssh::shell_channel();
+        engine.handle(Input::Rebind(shell));
+        engine.write_output(b"new");
+        assert_eq!(hyperlink(&mut engine, 3), None, "新 shell 的字没有链接");
+        assert_eq!(hyperlink(&mut engine, 0).as_deref(), Some("https://evil.example/x"), "原来的字还是原来的链接");
     }
 
     /// Claude Code 先用 DECRQM 问支不支持 2026，答了「支持」才发同步输出（它不认识 TERM_PROGRAM=SSHL）。
