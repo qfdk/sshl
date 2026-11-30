@@ -98,7 +98,7 @@ fn scan_with(root: &str, depth: usize, progress: &ScanProgress, list: Lister) ->
     let start = Task { path: PathBuf::from(&root), level: 0, node: Arc::from(root.as_str()) };
     let queue = Queue { state: Mutex::new((vec![start], 0)), ready: Condvar::new() };
     let hardlinks = Mutex::new(HashSet::new());
-    let unreadable = AtomicU64::new(0);
+    let unreadable = Mutex::new(Vec::new());
     let shared = Shared { queue: &queue, list, device, depth, hardlinks: &hardlinks, unreadable: &unreadable, progress };
     let parts: Vec<HashMap<Arc<str>, u64>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(|| work(&shared))).collect();
@@ -114,7 +114,7 @@ fn scan_with(root: &str, depth: usize, progress: &ScanProgress, list: Lister) ->
         }
     }
     *own.entry(root.clone()).or_default() += meta.blocks() * 512;
-    Ok(DiskTree::from_own_sizes(root, own, depth, unreadable.load(Ordering::Relaxed) as usize))
+    Ok(DiskTree::from_own_sizes(root, own, depth, unreadable.into_inner().unwrap_or_else(|e| e.into_inner())))
 }
 
 struct Shared<'a> {
@@ -124,7 +124,8 @@ struct Shared<'a> {
     device: u64,
     depth: usize,
     hardlinks: &'a Mutex<HashSet<(u64, u64)>>,
-    unreadable: &'a AtomicU64,
+    /// 读不了的目录的路径。
+    unreadable: &'a Mutex<Vec<String>>,
     progress: &'a ScanProgress,
 }
 
@@ -304,7 +305,7 @@ fn work(shared: &Shared) -> HashMap<Arc<str>, u64> {
         let mut found = Vec::new();
         match (shared.list)(&task.path, shared.progress) {
             Err(_) => {
-                shared.unreadable.fetch_add(1, Ordering::Relaxed);
+                shared.unreadable.lock().unwrap_or_else(|e| e.into_inner()).push(task.path.to_string_lossy().into_owned());
             }
             Ok(items) => {
                 for item in items {
@@ -442,6 +443,28 @@ mod tests {
         let names: Vec<String> = tree.entries(&root.to_string_lossy()).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["open", "locked"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 本机补扫边上的目录：它下面读不了的目录以补扫的为准（允许访问之后读得了就不算了），别处的照旧。
+    #[test]
+    fn a_deeper_rescan_recounts_unreadable_folders_under_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("scan-rescan");
+        write(&root.join("a/b/f.bin"), 1_000);
+        std::fs::create_dir_all(root.join("a/b/locked")).unwrap();
+        std::fs::create_dir_all(root.join("other/locked")).unwrap();
+        let mode = |dir: &str, mode: u32| std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode("a/b/locked", 0o000);
+        mode("other/locked", 0o000);
+        let path = root.to_string_lossy().into_owned();
+        let mut tree = scan_parallel(&path, 1, &ScanProgress::default()).unwrap();
+        assert_eq!(tree.unreadable, 2);
+        assert!(tree.needs_scan(&format!("{path}/a")));
+        mode("a/b/locked", 0o755);
+        tree.merge(scan_parallel(&format!("{path}/a"), 1, &ScanProgress::default()).unwrap());
+        mode("other/locked", 0o755);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(tree.unreadable, 1, "a 下面的读得了；other/locked 还是读不了");
     }
 
     /// 叫停：扫描线程收手（不会有线程卡在等任务上），返回 Cancelled；开始前就叫停的一个目录都不走。

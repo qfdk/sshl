@@ -188,6 +188,8 @@ pub struct DiskTree {
     frontier: HashSet<String>,
     /// 没权限读（或读失败）的目录个数：有的话总数偏小。
     pub unreadable: usize,
+    /// 其中知道是哪个的：本机是目录的路径，远程是 du 的一行报错（里面带着路径）。补扫一个目录时它下面的以补扫的为准（见 [`Self::merge`]）。
+    unreadable_at: Vec<String>,
 }
 
 /// 一层里的一项。
@@ -240,13 +242,14 @@ impl DiskTree {
 
     /// 本机并行扫描用（`disk_scan`）：第 `depth` 层以内每个目录直接记在它名下的大小（它自己的块 + 直接放在里面的文件，
     /// 第 `depth` 层的还包括下面的一切）→ 整棵树：从最深的一层往上加，子目录排好序，第 `depth` 层的记成边上的。
-    pub(crate) fn from_own_sizes(root: String, own: HashMap<String, u64>, depth: usize, unreadable: usize) -> DiskTree {
+    /// `unreadable`：读不了的目录的路径。
+    pub(crate) fn from_own_sizes(root: String, own: HashMap<String, u64>, depth: usize, unreadable: Vec<String>) -> DiskTree {
         let below = if root == "/" { "/".to_string() } else { format!("{root}/") };
         let level = |path: &str| path[root.len()..].split('/').filter(|part| !part.is_empty()).count();
         let mut nodes: Vec<(usize, String)> =
             own.keys().filter(|path| **path == root || path.starts_with(&below)).map(|path| (level(path), path.clone())).collect();
         nodes.sort_by_key(|(level, _)| std::cmp::Reverse(*level));
-        let mut tree = DiskTree { root: root.clone(), sizes: own, unreadable, ..DiskTree::default() };
+        let mut tree = DiskTree { root: root.clone(), sizes: own, unreadable: unreadable.len(), unreadable_at: unreadable, ..DiskTree::default() };
         for (node_level, node) in nodes {
             if node == root {
                 continue;
@@ -265,18 +268,46 @@ impl DiskTree {
         tree
     }
 
-    /// 补扫了 `sub.root`（原来在边上的目录）：接到树上。补扫时它的大小可能变了，用新的，它在上一层的位置跟着重排。
+    /// 补扫了 `sub.root`（原来在边上的目录）：接到树上。补扫时它的大小可能变了（sudo -i 之后看得到更多、文件增删了），用新的：
+    /// 上面每一层都含着它，跟着加减同样多（不然占比超过 100%、「这一层的文件」被减没），每一层里的位置跟着重排。
+    /// 读不了的目录：第一次扫时 du 也走过它下面，那时记下的换成补扫的（读得了的不再算，还读不了的不重复算）。
     pub fn merge(&mut self, sub: DiskTree) {
-        self.frontier.remove(&sub.root);
-        let parent = parent_of(&sub.root);
+        let root = sub.root.clone();
+        self.frontier.remove(&root);
+        let (old, new) = (self.sizes.get(&root).copied(), sub.sizes.get(&root).copied());
         self.sizes.extend(sub.sizes);
         self.children.extend(sub.children);
         self.frontier.extend(sub.frontier);
-        self.unreadable += sub.unreadable;
-        if let Some(siblings) = parent.and_then(|parent| self.children.get_mut(&parent)) {
-            sort_by_size(siblings, &self.sizes);
+        let mut node = root.clone();
+        while node != self.root {
+            let Some(parent) = parent_of(&node) else { break };
+            if let (Some(old), Some(new), Some(size)) = (old, new, self.sizes.get_mut(&parent)) {
+                *size = size.saturating_add(new).saturating_sub(old);
+            }
+            if let Some(siblings) = self.children.get_mut(&parent) {
+                sort_by_size(siblings, &self.sizes);
+            }
+            node = parent;
         }
+        let before = self.unreadable_at.len();
+        self.unreadable_at.retain(|entry| !mentions_dir(entry, &root));
+        let gone = before - self.unreadable_at.len();
+        // 只给了个数、不知道是哪个的照算；补扫输出里和这个目录无关的行（nice 这类的提示，第一次扫时已经算过）不要
+        let unknown = sub.unreadable.saturating_sub(sub.unreadable_at.len());
+        let found: Vec<String> = sub.unreadable_at.into_iter().filter(|entry| mentions_dir(entry, &root)).collect();
+        self.unreadable = self.unreadable.saturating_sub(gone) + unknown + found.len();
+        self.unreadable_at.extend(found);
     }
+}
+
+/// 一条「读不了」（本机是路径，远程是 du 的一行报错）说的是不是 `dir` 或它下面的目录。du 的报错里路径前后的样子：
+/// GNU、BusyBox 是 `'路径'`，BSD、macOS 是 `du: 路径: …`。只是开头一样的隔壁目录（`dir2`）不算。
+fn mentions_dir(entry: &str, dir: &str) -> bool {
+    entry.match_indices(dir).any(|(at, _)| {
+        let before = entry[..at].chars().next_back();
+        let after = entry[at + dir.len()..].chars().next();
+        matches!(before, None | Some('\'' | '"' | ' ')) && matches!(after, None | Some('/' | '\'' | '"' | ':'))
+    })
 }
 
 fn parent_of(path: &str) -> Option<String> {
@@ -373,8 +404,15 @@ pub async fn scan(state: &AppState, machine: &Machine, root: &str, progress: std
         let err = err.trim();
         return Err(AppError::Other(if err.is_empty() { format!("du exited {status}") } else { err.to_string() }));
     }
-    let unreadable = err.lines().filter(|line| !line.trim().is_empty()).count();
-    Ok(parse_du(&out, root, unreadable, SCAN_DEPTH))
+    Ok(parse_scan(&out, &err, root))
+}
+
+/// du 的输出建成树；stderr 每一行算一个读不了的目录，记下这一行（补扫时认得出是哪个目录下面的）。
+fn parse_scan(out: &str, err: &str, root: &str) -> DiskTree {
+    let unreadable: Vec<String> = err.lines().filter(|line| !line.trim().is_empty()).map(str::to_string).collect();
+    let mut tree = parse_du(out, root, unreadable.len(), SCAN_DEPTH);
+    tree.unreadable_at = unreadable;
+    tree
 }
 
 #[cfg(test)]
@@ -631,6 +669,55 @@ devices -- file:///Users/me/Library/Containers/com.apple.CoreDevice.CoreDeviceSe
         assert_eq!(apt[0].size, 2000000 * 1024);
     }
 
+    /// 补扫边上的目录（比如 sudo -i 之后看得到更多）：它变大了，上面每一层跟着变大——占比不会超过 100%，
+    /// 「这一层的文件」（这一层减去各子目录）不会被减没；每一层里跟着重排。变小了也一样。
+    #[test]
+    fn a_deeper_rescan_updates_every_level_above_it() {
+        let mut tree = parse_du(DU, "/", 0, 4);
+        tree.merge(parse_du("8\t/var/lib/apt/lists/partial\n2000000\t/var/lib/apt/lists\n", "/var/lib/apt/lists", 0, 4));
+        let grown = 2000000 - 50000;
+        assert_eq!(tree.size("/var/lib/apt"), Some((50100 + grown) * 1024));
+        assert_eq!(tree.size("/var/lib"), Some((950200 + grown) * 1024));
+        assert_eq!(tree.size("/var"), Some((1270300 + grown) * 1024));
+        assert_eq!(tree.size("/"), Some((1300000 + grown) * 1024));
+        assert_eq!(tree.files_size("/var/lib/apt"), 100 * 1024, "这一层的文件还在");
+        assert_eq!(tree.files_size("/"), (1300000 - 1270300 - 12) * 1024);
+        let names = |tree: &DiskTree, path: &str| tree.entries(path).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&tree, "/var/lib"), ["apt", "docker"], "apt 比 docker 大了，排到前面");
+        for dir in ["/", "/var", "/var/lib", "/var/lib/apt", "/var/lib/apt/lists"] {
+            let children: u64 = tree.entries(dir).iter().map(|e| e.size).sum();
+            assert!(children <= tree.size(dir).unwrap(), "{dir}：子目录加起来不超过这一层");
+        }
+
+        let mut tree = parse_du(DU, "/", 0, 4);
+        tree.merge(parse_du("10000\t/var/lib/apt/lists\n", "/var/lib/apt/lists", 0, 4));
+        assert_eq!(tree.size("/var/lib/apt"), Some((50100 - 40000) * 1024));
+        assert_eq!(tree.size("/"), Some((1300000 - 40000) * 1024));
+        assert_eq!(tree.files_size("/var/lib/apt"), 100 * 1024);
+        assert_eq!(names(&tree, "/"), ["var", "etc"]);
+    }
+
+    /// 「有 N 个目录没有权限读」：补扫的那个目录下面的以补扫的为准（sudo -i 之后读得了就不算了；还是读不了也不重复算），
+    /// 别处的照旧。du 的报错 GNU / BusyBox 写 `'路径'`，BSD / macOS 写 `du: 路径: …`；只是开头一样的隔壁目录（lists2）不算在下面。
+    #[test]
+    fn a_deeper_rescan_recounts_the_unreadable_folders_under_it() {
+        let err = "du: cannot read directory '/var/lib/apt/lists/partial': Permission denied\n\
+                   du: /var/lib/apt/lists/auxfiles: Permission denied\n\
+                   du: cannot read directory '/var/lib/apt/lists2': Permission denied\n\
+                   du: can't open '/var/log/private': Permission denied\n";
+        let first = parse_scan(DU, err, "/");
+        assert_eq!(first.unreadable, 4);
+
+        let mut tree = first.clone();
+        tree.merge(parse_scan("8\t/var/lib/apt/lists/partial\n60000\t/var/lib/apt/lists\n", "", "/var/lib/apt/lists"));
+        assert_eq!(tree.unreadable, 2, "lists 下面的两个读得了；lists2、/var/log/private 还是读不了");
+
+        let mut tree = first.clone();
+        let again = "du: cannot read directory '/var/lib/apt/lists/partial': Permission denied\ndu: /var/lib/apt/lists/auxfiles: Permission denied\n";
+        tree.merge(parse_scan("50000\t/var/lib/apt/lists\n", again, "/var/lib/apt/lists"));
+        assert_eq!(tree.unreadable, 4, "还是那两个读不了：不重复算");
+    }
+
     /// 真实 Linux（容器同 sftp 的 real_sftp，以 alice 登录）：列得出 /；扫一个造好的目录，层级、大小、这一层的文件、
     /// 读不了的目录都对。`SSHL_SFTP_IT=127.0.0.1:2223 cargo test --lib scans_a_real_linux_machine -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
@@ -676,17 +763,21 @@ devices -- file:///Users/me/Library/Containers/com.apple.CoreDevice.CoreDeviceSe
 
         // 比 4 层深的：第一次只列到第 4 层（那一层能往下点），补扫后接上，大小一路都算进去了
         let deep = server_info::run(&state, &machine, "mktemp -d /home/alice/sshl-deep.XXXXXX").await.unwrap().trim().to_string();
-        server_info::run(&state, &machine, &format!("cd '{deep}' && mkdir -p a/b/c/d/e/f && head -c 3145728 /dev/zero > a/b/c/d/e/f/blob")).await.unwrap();
+        server_info::run(&state, &machine, &format!("cd '{deep}' && mkdir -p a/b/c/d/e/f a/b/c/d/e/locked && head -c 3145728 /dev/zero > a/b/c/d/e/f/blob && chmod 000 a/b/c/d/e/locked")).await.unwrap();
         let mut tree = scan(&state, &machine, &deep, Default::default()).await.unwrap();
         let fourth = format!("{deep}/a/b/c/d");
         assert!(tree.needs_scan(&fourth), "第 4 层还没往下列");
         assert_eq!(tree.size(&format!("{fourth}/e")), None);
         assert!(tree.size(&format!("{deep}/a")).unwrap() >= 3 * 1024 * 1024, "深处的文件算进了上面每一层");
+        assert_eq!(tree.unreadable, 1, "du 走完了整棵树：第 4 层下面的 locked 也算上了");
         tree.merge(scan(&state, &machine, &fourth, Default::default()).await.unwrap());
         assert!(!tree.needs_scan(&fourth));
         assert_eq!(tree.entries(&fourth).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["e"]);
         assert!(tree.size(&format!("{fourth}/e/f")).is_some());
-        server_info::run(&state, &machine, &format!("rm -rf -- '{deep}'")).await.unwrap();
+        assert_eq!(tree.unreadable, 1, "补扫时 locked 还是读不了：不重复算");
+        let children: u64 = tree.entries(&format!("{deep}/a/b/c")).iter().map(|e| e.size).sum();
+        assert!(children <= tree.size(&format!("{deep}/a/b/c")).unwrap());
+        server_info::run(&state, &machine, &format!("chmod 755 '{deep}/a/b/c/d/e/locked' && rm -rf -- '{deep}'")).await.unwrap();
     }
 
     /// 远程停下扫描：服务器上的 du 被杀掉。名字叫 du 的 sleep 30 代替真 du。
