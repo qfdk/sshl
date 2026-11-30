@@ -333,11 +333,13 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   没权限时问要不要 sudo）。传回前比服务器上的大小 + 修改时间（`sftp::file_remote_stamp`），和打开 / 上次传回时不一样就先问覆盖还是不传。
   传失败、取消、不传都算处理过这一版（不每秒重试、重复弹框，`OpenedFile::handled`），下次保存再传；但不算和服务器一致（`synced` 只在传回成功时更新）：
   再打开这个文件时副本上有没传回去的改动，就打开手上这份，不重新下载冲掉它。会话没了就不再传回。测试口开着时只记日志 `open file: …`、不启动别的程序。
-- **SFTP 通道复用**：每个 SSH 会话缓存一个 SFTP 会话共用。
+- **SFTP 通道复用**：每个 SSH 会话缓存一个 SFTP 会话共用。文件管理身份、它的代数（`identity_generation`）和缓存一起换（`set_identity`）：
+  `sftp_for` 打开期间（以 root 起 sftp-server 要等 sudo）身份换过了，打开好的不进缓存、按现在的身份重开（`settle_opened`），不然切回登录用户后还以 root 跑。
 - **数据目录权限**：`~/.sshl` 是 0700（`db::private_dir`，每次开库时保证），`master.key` 建出来就是 0600。
 - **文件管理跟随终端用户**：终端里 `su` / `sudo -i` 之后，文件管理以那个用户运行（`files/identity.rs`、
   `crates/core/src/terminal_user.rs`）。`file_switch_user` 用 su/sudo 起的 `sftp-server` 换掉缓存的 SFTP 会话；
-  远程删除 / chmod / chown 必须走 `exec_as_file_user` / `file_shell`，不能用普通 exec。只自动用所需用户自己保存的密码，
+  远程删除 / chmod / chown 必须走 `exec_as_file_user` / `file_shell`，不能用普通 exec。chmod 的模式一律写 5 位（`00775`）：
+  GNU chmod 遇到 3、4 位数字时保留目录原来的 setuid / setgid，对话框里去掉了也不生效。只自动用所需用户自己保存的密码，
   不去试别的已保存密码。SSH 登录用户是 root 时 su 到谁都不要密码（`su_needs_password`），直接切、不弹框。
   拖文件到终端上传前先同步一次身份（`after_sync` 队列，身份对上了才传），root `su - 某人` 后传上去的文件归那个人。
   排着的上传（`WaitingUpload`）记着拖在哪个会话上，只等那个会话同步、只传到那个会话（`settle_waiting`）：同步途中切了标签、又拖到别的终端上的排着，
@@ -422,7 +424,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   macOS 上 nobrowse 的卷和只读系统卷 /；同一设备挂了几处只留路径最短的）。
   用户要「速度快、别因为太大卡顿」：远程 `du -xk` 只列 4 层（`SCAN_DEPTH`；GNU 老版本只认 `--max-depth`，
   BusyBox / macOS 只认 `-d`，拿 /dev/null 试），du 照样走完整棵树（总数准），输出几万行以内；第 4 层的目录记成「边上的」（`frontier`），
-  点进去只补扫那一个目录再 `merge` 回树上。子目录建树时排好；当前这一层的列表按（机器, 目录, 搜索词, 扫描版本）缓存，每帧只画看得见的行。
+  点进去只补扫那一个目录再 `merge` 回树上（上面每一层的大小跟着改、重排；「读不了」的按路径记，补扫时替换那个目录下的，不重复加）。子目录建树时排好；当前这一层的列表按（机器, 目录, 搜索词, 扫描版本）缓存，每帧只画看得见的行。
   本机不用 du，在 SSHL 里多线程并行走目录（`disk_scan.rs`，同 gdu / dua；共享队列后进先出、每个线程先记自己的账最后合、
   硬链接只在 nlink > 1 时查重），结果和 `du -xk -d 4` 逐个目录一致（有测试比对）。扫描线程降到 utility QoS（用户要「不要卡顿我的 UI」）：
   实测这台 Mac 数据卷 454 万文件 29.4s（普通优先级 25.8s，du 117s），扫描中主线程处理测试口命令的往返 p99 1.4ms、最长 1.5ms（没有超过一帧的），CPU 占用也比普通优先级低；
@@ -547,4 +549,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   英文图在 `docs/screenshots/`、中文图在 `docs/screenshots/zh/`，连的是 Docker 起的演示服务器，2 倍像素；
   演示服务器的镜像和重拍步骤在 `docs/screenshots/demo/`，每套五张：terminal / find / files / system / dark）。
 - **Rust 后端规则**：core 不依赖界面；新增界面需求优先在 app 里做，确实要改 core 的行为（SFTP、sudo、known_hosts）
-  要带测试。core 的集成测试用 `tests/fixtures-sudo.Dockerfile` 起的容器。
+  要带测试。core 的集成测试用 `tests/fixtures-sudo.Dockerfile` 起的容器（frank 的登录 shell 是 fish，`fish_login_shell_against_real_linux`）。
+- **发到服务器上的命令**（`shell_command.rs`）：exec 请求由服务器上登录用户自己的 shell 解析，它可能是 fish、csh：fish 在单引号里认 `\'` `\\`，
+  按 POSIX 写的引号会提前结束（文件名 `x\';id;#` 删除时会跑 `id`）；csh 在引号没配上时接着跑下一行。所以命令一律写成 POSIX sh 脚本，
+  exec 时经 `shell_command::remote` 包成 `exec sh -c <词>`（`exec_capture_watching` 一处统一包，带换行的脚本编码成一行由 sh 还原；
+  `exec` 让 `$PPID` 还是 sshd 会话进程，终端用户探测靠它）；脚本里的词用 `shell_command::quote`（sh / bash / zsh / dash / ksh / fish / csh 读法一样：
+  `'` `\` `!` 放在单引号外加反斜杠）。发到终端里的命令（收藏的 `cd`、sudo systemctl、journalctl）也用它。别再写自己的引号函数。
+  rbash 不让 `exec`，登录 shell 是 rbash 的账户发不了命令（以前也被 `2>/dev/null` 这类重定向挡着），SFTP 照常。
