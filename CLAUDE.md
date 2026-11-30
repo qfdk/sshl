@@ -119,7 +119,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   screen 留在主屏上画，滚出去的行进回滚历史（它在从第一行开始的滚动区底边换行，最后一行是 hardstatus 时 libghostty 也照样存），滚轮、⌘F 照常用。
   不这样的话：备用屏没有回滚历史，滚轮在备用屏里又换成方向键（less / man 靠它翻页），发给 screen 窗口里的程序——
   脚本在跑时被 tty 回显成一串 `^[[B`，还真进了它的输入（用户报过）。vim / less 的 smcup 前面没有 is2，照常进备用屏。
-  被切在两片输出之间的半截序列留到下一片再判断；断线原地重连时状态清掉。副作用同 ti@:te@：screen 退出 / 断开后它的画面留在屏幕上，
+  被切在两片输出之间的半截序列留到下一片再判断；断线原地重连时状态清掉。screen 没发 rmcup 就没了（本机标签里 ssh 上去的连接断了）时，
+  之后前面没有 is2 的 smcup（别的程序进备用屏，screen 自己从不这样发）也清掉状态，那个程序的 rmcup 照常交给终端。副作用同 ti@:te@：screen 退出 / 断开后它的画面留在屏幕上，
   screen 里切窗口时几个窗口的内容混在回滚历史里。tmux 不管：`set -g mouse on` 之后滚轮走鼠标上报，tmux 自己翻。
 - **终端流控**：shell 通道用 vendored russh 的手动窗口（2MB）。终端线程解析完一片就 `ShellHandle::ack`，
   core 攒够 64KB 补窗口；刷屏时积压与 ^C 后的尾巴都以 2MB 为界（release 实测刷屏中 ^C 到 `yes` 退出 71ms）。其他通道（SFTP / exec / 探活）用自动窗口

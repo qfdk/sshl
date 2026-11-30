@@ -64,6 +64,11 @@ impl GnuScreen {
                 cuts.push(smcup..smcup + SMCUP.len());
                 self.active = true;
                 i = smcup + SMCUP.len();
+            } else if self.active && rest.starts_with(SMCUP) {
+                // 前面没有 is2 的 smcup：screen 只在连上时发 smcup（紧跟在 is2 后面），这是别的程序进了备用屏——
+                // screen 没发 rmcup 就没了（连接断了）。之后的 rmcup 是那个程序的，照常交给终端
+                self.active = false;
+                i = at + SMCUP.len();
             } else if self.active && rest.starts_with(RMCUP) {
                 cuts.push(at..at + RMCUP.len());
                 self.active = false;
@@ -80,6 +85,7 @@ impl GnuScreen {
     /// `rest`（从某个 ESC 到这片末尾）是不是还没收完的、我们要认的序列。
     fn partial(&self, rest: &[u8]) -> bool {
         let attach = rest.len() < IS2.len() + SMCUP.len() && IS2.iter().chain(SMCUP).zip(rest).all(|(a, b)| a == b);
+        // smcup 和 rmcup 只差最后一个字节：没收完的 smcup 也是 rmcup 的开头，一起留到下一片
         attach || (self.active && rest.len() < RMCUP.len() && RMCUP.starts_with(rest))
     }
 }
@@ -186,6 +192,20 @@ mod tests {
         assert_eq!(screen.filter(b"text\x1b").as_ref(), b"text");
         assert_eq!(screen.filter(b"[0m").as_ref(), b"\x1b[0m");
         assert!(screen.pending.is_empty());
+    }
+
+    /// screen 没来得及发 rmcup 就没了（本机标签里 ssh 上去 `screen -r`，网断了，回到本机 shell）：
+    /// 之后 vim 照常进出备用屏，它的 rmcup 不能当成 screen 的吞掉，不然提示符一直留在备用屏上、滚轮变成方向键。
+    #[test]
+    fn a_screen_that_died_without_detaching_does_not_eat_the_next_rmcup() {
+        let vim = b"Connection closed.\r\n$ vim\r\n\x1b[?1049h\x1b[22;0;0tvim\x1b[?1049l\x1b[23;0;0t$ ";
+        for cut in 1..vim.len() {
+            let mut screen = GnuScreen::default();
+            run(&mut screen, &[ATTACH, b"output\r\n"]);
+            let (a, b) = vim.split_at(cut);
+            assert_eq!(run(&mut screen, &[a, b]), vim, "切在第 {cut} 个字节");
+            assert!(!screen.active, "切在第 {cut} 个字节");
+        }
     }
 
     /// 断线原地重连：旧连接里 screen 还开着，新连接里别的程序的 rmcup 不能被吞。
