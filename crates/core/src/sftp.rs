@@ -939,7 +939,10 @@ struct PartFile {
 }
 
 impl PartFile {
-    async fn create(target: &Path) -> AppResult<(Self, tokio::fs::File)> {
+    /// `mode`：服务器上那个文件的权限位。新文件照它建（同 OpenSSH 的 sftp get：0600 的私钥、.env 下下来也只有自己能读，
+    /// 可执行的还能执行），自己总能写，照样受 umask 管；不知道（None）按默认的 0666。覆盖已有文件时 commit 换成它原来的权限。
+    async fn create(target: &Path, mode: Option<u32>) -> AppResult<(Self, tokio::fs::File)> {
+        let mode = mode.map_or(0o666, |mode| mode & 0o777 | 0o200);
         let name = target.file_name()
             .ok_or_else(|| AppError::Other(crate::tr!("无效的下载路径: {}", target.display())))?;
         loop {
@@ -947,7 +950,7 @@ impl PartFile {
             part.push(name);
             part.push(format!(".{:08x}.sshl-part", rand::random::<u32>()));
             let path = target.with_file_name(part);
-            match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
+            match tokio::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path).await {
                 Ok(file) => return Ok((Self { path, committed: false }, file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -989,16 +992,18 @@ impl Drop for PartFile {
 }
 
 /// 单句柄流式下载到 `local_path`（小文件），返回累计字节数。先写临时文件，下完才换成最终名（见 PartFile）。
+/// `mode` 是服务器上这个文件的权限位（见 [`PartFile::create`]）。
 async fn download_small(
     sftp: &SftpSession,
     remote_path: &str,
     local_path: &Path,
+    mode: Option<u32>,
     on_progress: impl FnMut(u64),
 ) -> AppResult<u64> {
     let mut remote = sftp.open(remote_path).await
         .map_err(|e| AppError::Sftp(format!("open remote {remote_path}: {e}")))?;
     let result = async {
-        let (part, mut local) = PartFile::create(local_path).await?;
+        let (part, mut local) = PartFile::create(local_path, mode).await?;
         let transferred = stream_to_local(&mut remote, &mut local, remote_path, on_progress).await?;
         part.commit(local_path).await?;
         Ok(transferred)
@@ -1121,12 +1126,13 @@ async fn download_large(
     sftp: &SftpSession,
     remote_path: &str,
     local_path: &Path,
+    mode: Option<u32>,
     total: u64,
     on_progress: impl Fn(u64),
 ) -> AppResult<u64> {
     let first = sftp.open(remote_path).await
         .map_err(|e| AppError::Sftp(format!("open remote {remote_path}: {e}")))?;
-    let part = match PartFile::create(local_path).await {
+    let part = match PartFile::create(local_path, mode).await {
         Ok((part, _)) => part,
         Err(e) => {
             close_in_background(first);
@@ -1261,9 +1267,9 @@ pub async fn file_download(
         }
     };
     let transferred = if total >= SEGMENTED_DOWNLOAD_MIN {
-        download_large(&sftp, &remote_path, Path::new(&local_path), total, &on_progress).await?
+        download_large(&sftp, &remote_path, Path::new(&local_path), meta.permissions, total, &on_progress).await?
     } else {
-        download_small(&sftp, &remote_path, Path::new(&local_path), &on_progress).await?
+        download_small(&sftp, &remote_path, Path::new(&local_path), meta.permissions, &on_progress).await?
     };
     // 收尾事件：保证进度条最终走到 100%（节流可能漏掉最后一段）。
     emit_download_progress(events, DownloadProgress {
@@ -1353,13 +1359,13 @@ fn plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
-/// 列一个远端目录：(名称, 是否目录, 字节数)，供 scan_remote 用。
-async fn list_remote_dir(sftp: &SftpSession, dir: String) -> AppResult<Vec<(String, bool, u64)>> {
+/// 列一个远端目录：(名称, 是否目录, 字节数, 权限位)，供 scan_remote 用。
+async fn list_remote_dir(sftp: &SftpSession, dir: String) -> AppResult<Vec<(String, bool, u64, Option<u32>)>> {
     let entries = sftp.read_dir(&dir).await
         .map_err(|e| AppError::Sftp(format!("read_dir {dir}: {e}")))?;
     Ok(entries.into_iter().map(|e| {
         let meta = e.metadata();
-        (e.file_name(), meta.is_dir(), meta.size.unwrap_or(0))
+        (e.file_name(), meta.is_dir(), meta.size.unwrap_or(0), meta.permissions)
     }).collect())
 }
 
@@ -1574,7 +1580,21 @@ async fn download_tree(
     emit: impl Fn(DirCounts),
 ) -> AppResult<()> {
     let sftp_ref = sftp;
-    let plan = scan_remote(remote_path.to_string(), PathBuf::from(local_path), |dir| list_remote_dir(sftp_ref, dir)).await?;
+    // 各文件在服务器上的权限位（列目录时就有）：本地文件照它建，见 PartFile::create
+    let modes = Mutex::new(HashMap::new());
+    let modes_ref = &modes;
+    let plan = scan_remote(remote_path.to_string(), PathBuf::from(local_path), |dir| async move {
+        let entries = list_remote_dir(sftp_ref, dir.clone()).await?;
+        let mut modes = modes_ref.lock().unwrap();
+        Ok(entries.into_iter().map(|(name, is_dir, size, mode)| {
+            if let Some(mode) = mode {
+                modes.insert(join_remote(&dir, &name), mode);
+            }
+            (name, is_dir, size)
+        }).collect())
+    }).await?;
+    let modes = modes.into_inner().unwrap();
+    let modes_ref = &modes;
     for dir in plan.dirs.iter().flatten() {
         tokio::fs::create_dir_all(dir).await?;
     }
@@ -1586,12 +1606,12 @@ async fn download_tree(
     download_dir_files(
         plan.files.into_iter().map(|(remote, local, size)| ((remote, local), size)).collect(),
         |(remote, local): (String, PathBuf)| async move {
-            download_small(sftp_ref, &remote, &local, progress_ref.file()).await?;
+            download_small(sftp_ref, &remote, &local, modes_ref.get(&remote).copied(), progress_ref.file()).await?;
             progress_ref.file_done();
             Ok(())
         },
         |(remote, local): (String, PathBuf), size| async move {
-            download_large(sftp_ref, &remote, &local, size, progress_ref.file()).await?;
+            download_large(sftp_ref, &remote, &local, modes_ref.get(&remote).copied(), size, progress_ref.file()).await?;
             progress_ref.file_done();
             Ok(())
         },
@@ -3186,8 +3206,8 @@ mod tests {
         async fn part_file_is_a_unique_hidden_sibling_removed_unless_committed() {
             let dir = local_dir();
             let target = dir.join("big300.bin");
-            let (a, _) = PartFile::create(&target).await.unwrap();
-            let (b, _) = PartFile::create(&target).await.unwrap();
+            let (a, _) = PartFile::create(&target, None).await.unwrap();
+            let (b, _) = PartFile::create(&target, None).await.unwrap();
             assert_ne!(a.path, b.path);
             for part in [&a.path, &b.path] {
                 assert_eq!(part.parent(), Some(dir.as_path()));
@@ -3235,14 +3255,14 @@ mod tests {
             std::fs::write(dir.join("existing"), b"keep me").unwrap();
             for target in ["fresh", "existing"] {
                 let written = AtomicU64::new(0);
-                let err = download_small(&sftp, "/small", &dir.join(target), |t| written.store(t, Ordering::SeqCst)).await.unwrap_err();
+                let err = download_small(&sftp, "/small", &dir.join(target), None, |t| written.store(t, Ordering::SeqCst)).await.unwrap_err();
                 assert!(err.to_string().contains("read /small"), "{err}");
                 assert_eq!(written.into_inner(), 2 * chunk, "前提：出错前已经写了一部分");
                 assert_eq!(dir_names(&dir), ["existing"], "小文件下载失败后：{target}");
                 assert!(std::fs::read(dir.join("existing")).unwrap() == b"keep me", "原有的同名文件被改了");
 
                 let written = AtomicU64::new(0);
-                let err = download_large(&sftp, "/large", &dir.join(target), large_len, |t| { written.store(t, Ordering::SeqCst); }).await.unwrap_err();
+                let err = download_large(&sftp, "/large", &dir.join(target), None, large_len, |t| { written.store(t, Ordering::SeqCst); }).await.unwrap_err();
                 assert!(err.to_string().contains("read /large"), "{err}");
                 assert!(written.into_inner() >= chunk, "前提：出错前已经写了一部分");
                 assert_eq!(dir_names(&dir), ["existing"], "分段下载失败后：{target}");
@@ -3264,7 +3284,7 @@ mod tests {
                 let sftp = serve(vec![("/small", pattern(3 * TRANSFER_CHUNK), Some(ReadFault::Hang(chunk)))]).await;
                 let reached = Notify::new();
                 tokio::select! {
-                    r = download_small(&sftp, "/small", &target_path, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
+                    r = download_small(&sftp, "/small", &target_path, None, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
                     () = reached.notified() => {}
                 }
                 assert_eq!(dir_names(&dir), ["existing"], "小文件下载取消后：{target}");
@@ -3274,7 +3294,7 @@ mod tests {
                 let sftp = serve(vec![("/large", pattern(large_len as usize), Some(ReadFault::Hang(large_len - chunk)))]).await;
                 let reached = Notify::new();
                 tokio::select! {
-                    r = download_large(&sftp, "/large", &target_path, large_len, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
+                    r = download_large(&sftp, "/large", &target_path, None, large_len, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
                     () = reached.notified() => {}
                 }
                 assert_eq!(dir_names(&dir), ["existing"], "分段下载取消后：{target}");
@@ -3293,8 +3313,8 @@ mod tests {
             let longer = vec![b'x'; large.len() + 1000];
             std::fs::write(dir.join("small"), &longer).unwrap();
             std::fs::write(dir.join("large"), &longer).unwrap();
-            assert_eq!(download_small(&sftp, "/small", &dir.join("small"), |_| {}).await.unwrap(), small.len() as u64);
-            assert_eq!(download_large(&sftp, "/large", &dir.join("large"), large.len() as u64, |_| {}).await.unwrap(), large.len() as u64);
+            assert_eq!(download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap(), small.len() as u64);
+            assert_eq!(download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap(), large.len() as u64);
             assert_eq!(dir_names(&dir), ["large", "small"]);
             assert!(std::fs::read(dir.join("small")).unwrap() == small);
             assert!(std::fs::read(dir.join("large")).unwrap() == large);
@@ -3313,8 +3333,8 @@ mod tests {
                 std::fs::write(dir.join(name), b"old").unwrap();
                 std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o751)).unwrap();
             }
-            download_small(&sftp, "/small", &dir.join("small"), |_| {}).await.unwrap();
-            download_large(&sftp, "/large", &dir.join("large"), large.len() as u64, |_| {}).await.unwrap();
+            download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap();
+            download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap();
             for name in ["small", "large"] {
                 assert_eq!(std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777, 0o751, "{name} 的权限被换掉了");
             }
@@ -3326,13 +3346,37 @@ mod tests {
                 std::fs::remove_file(dir.join(name)).unwrap();
                 std::os::unix::fs::symlink(real.join(name), dir.join(name)).unwrap();
             }
-            download_small(&sftp, "/small", &dir.join("small"), |_| {}).await.unwrap();
-            download_large(&sftp, "/large", &dir.join("large"), large.len() as u64, |_| {}).await.unwrap();
+            download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap();
+            download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap();
             for (name, want) in [("small", &small), ("large", &large)] {
                 assert!(std::fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink(), "{name} 的链接被换成了普通文件");
                 assert!(std::fs::read(real.join(name)).unwrap() == *want, "{name} 没写进链接指向的文件");
             }
             assert_eq!(dir_names(&dir), ["large", "real", "small"], "不留临时文件");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 新文件按服务器上的权限建（同 OpenSSH 的 sftp get）：0600 的私钥、.env 下下来也只有自己能读，可执行的还能执行，
+        /// 只读的自己也能写；不知道权限时照默认。
+        #[tokio::test]
+        async fn new_files_get_the_remote_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            let large = pattern(3 * SEGMENTED_DOWNLOAD_MIN as usize + 7);
+            let sftp = serve(vec![("/small", pattern(100), None), ("/large", large.clone(), None)]).await;
+            let dir = local_dir();
+            let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+            for (remote, name) in [(Some(0o100600), "600"), (Some(0o100400), "400"), (Some(0o100755), "755"), (None, "unknown")] {
+                download_small(&sftp, "/small", &dir.join(format!("small-{name}")), remote, |_| {}).await.unwrap();
+                download_large(&sftp, "/large", &dir.join(format!("large-{name}")), remote, large.len() as u64, |_| {}).await.unwrap();
+            }
+            for kind in ["small", "large"] {
+                assert_eq!(mode(&format!("{kind}-600")), 0o600, "{kind}");
+                assert_eq!(mode(&format!("{kind}-400")), 0o600, "{kind}：自己要能写");
+                // 受 umask 管，但不会比服务器上的宽，也还能执行
+                let script = mode(&format!("{kind}-755"));
+                assert!(script & !0o755 == 0 && script & 0o100 != 0, "{kind}: {script:o}");
+                assert_eq!(mode(&format!("{kind}-unknown")) & !0o666, 0, "{kind}");
+            }
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -3557,7 +3601,7 @@ mod tests {
 
             // 单文件分段下载
             let single = dst.join("single.bin");
-            let n = download_large(&sftp, &format!("{remote}/l1/l2/l3/big.bin"), &single, 9 * chunk as u64 + 7, |_| {}).await.unwrap();
+            let n = download_large(&sftp, &format!("{remote}/l1/l2/l3/big.bin"), &single, None, 9 * chunk as u64 + 7, |_| {}).await.unwrap();
             assert_eq!(n, 9 * chunk as u64 + 7);
             assert!(files_equal(&single, &src.join("l1/l2/l3/big.bin")));
 
@@ -3659,7 +3703,7 @@ mod tests {
             exec(&h, &format!("truncate -s {SEGMENTED_DOWNLOAD_MIN} {remote} && chmod 000 {remote}")).await;
             let local = temp_dir("unreadable");
             write(&local, b"keep me");
-            let result = download_large(&sftp, &remote, &local, SEGMENTED_DOWNLOAD_MIN, |_| {}).await;
+            let result = download_large(&sftp, &remote, &local, None, SEGMENTED_DOWNLOAD_MIN, |_| {}).await;
             assert!(result.is_err(), "没有读权限应当报错");
             assert_eq!(std::fs::read(&local).unwrap(), b"keep me", "本地已有文件不能被截断");
             exec(&h, &format!("rm -rf -- '{base}'")).await;
@@ -3699,7 +3743,7 @@ mod tests {
                 exec(&h, &format!("rm -f {big} && truncate -s {CUT_FILE_SIZE} {big}")).await;
                 let started = std::sync::Arc::new(tokio::sync::Notify::new());
                 let cutter = cut_when(&h, &big, started.clone());
-                let result = download_large(&sftp, &big, &dir.join(target), CUT_FILE_SIZE, |t| if t >= 8 << 20 { started.notify_one() }).await;
+                let result = download_large(&sftp, &big, &dir.join(target), None, CUT_FILE_SIZE, |t| if t >= 8 << 20 { started.notify_one() }).await;
                 cut_done(cutter).await;
                 let err = result.expect_err("截短后还下完了：链路太快").to_string();
                 assert!(err.contains("shrank"), "{err}");
@@ -3709,7 +3753,7 @@ mod tests {
 
             // 小文件（单句柄）：读的是目录，open 成功、READ 报错
             for target in ["existing.bin", "fresh.bin"] {
-                let err = download_small(&sftp, &base, &dir.join(target), |_| {}).await.unwrap_err();
+                let err = download_small(&sftp, &base, &dir.join(target), None, |_| {}).await.unwrap_err();
                 assert!(err.to_string().contains(&format!("read {base}")), "{err}");
                 assert_eq!(dir_names(&dir), ["existing.bin"], "小文件下载失败后：{target}");
                 assert!(std::fs::read(dir.join("existing.bin")).unwrap() == b"keep me", "原有的同名文件被改了");
@@ -3725,8 +3769,8 @@ mod tests {
                 write(&dir.join(name), &vec![b'x'; large.len() + 1000]);
             }
             std::fs::remove_dir_all(dir.join("src")).unwrap();
-            download_small(&sftp, &format!("{base}/small.bin"), &dir.join("small.bin"), |_| {}).await.unwrap();
-            download_large(&sftp, &format!("{base}/large.bin"), &dir.join("large.bin"), large.len() as u64, |_| {}).await.unwrap();
+            download_small(&sftp, &format!("{base}/small.bin"), &dir.join("small.bin"), None, |_| {}).await.unwrap();
+            download_large(&sftp, &format!("{base}/large.bin"), &dir.join("large.bin"), None, large.len() as u64, |_| {}).await.unwrap();
             assert_eq!(dir_names(&dir), ["existing.bin", "large.bin", "small.bin"]);
             assert!(std::fs::read(dir.join("small.bin")).unwrap() == small);
             assert!(std::fs::read(dir.join("large.bin")).unwrap() == large);
@@ -3870,6 +3914,27 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// 目录下载的文件照服务器上的权限建（同 OpenSSH 的 sftp get）：0600 的 .env、分段下载的大文件还是只有自己能读，脚本还能执行。
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "需要 SSHL_SFTP_IT=host:port 指向 sshd 测试容器"]
+        async fn downloads_keep_the_remote_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            let Some((h, sftp)) = connect().await else { return };
+            let base = exec(&h, "mktemp -d /home/alice/sshl-it.XXXXXXXX").await.trim().to_string();
+            exec(&h, &format!(
+                "cd {base} && printf A=1 > secret.env && chmod 600 secret.env && printf 'echo hi' > run.sh && chmod 755 run.sh \
+                 && head -c {} /dev/urandom > big.bin && chmod 600 big.bin",
+                2 * SEGMENTED_DOWNLOAD_MIN
+            )).await;
+            let dir = temp_dir("modes");
+            download_tree(&sftp, &base, &dir.to_string_lossy(), |_| {}).await.unwrap();
+            let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode("secret.env"), mode("big.bin")), (0o600, 0o600));
+            assert!(mode("run.sh") & 0o100 != 0, "{:o}", mode("run.sh"));
+            exec(&h, &format!("rm -rf {base}")).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
         /// 单文件上传写失败（/dev/full 的写入报 ENOSPC）：出错文件自己的句柄也要关。写错误攒在 russh-sftp 的写确认里，
         /// 上传先写临时文件、传完才换上去：中途停止时服务器上还是原来的内容、不留临时文件；传完权限照旧。
         /// 符号链接写进它指向的文件；别人的文件（可写）照旧直接写，属主不变。下载停止同样不动本地原有文件。
@@ -3938,9 +4003,9 @@ mod tests {
                     }
                 };
                 let result = if large {
-                    cancellable(flag, download_large(&sftp, &remote, &local, 3 * SEGMENTED_DOWNLOAD_MIN, on_progress)).await
+                    cancellable(flag, download_large(&sftp, &remote, &local, None, 3 * SEGMENTED_DOWNLOAD_MIN, on_progress)).await
                 } else {
-                    cancellable(flag, download_small(&sftp, &remote, &local, on_progress)).await
+                    cancellable(flag, download_small(&sftp, &remote, &local, None, on_progress)).await
                 };
                 assert!(matches!(result, Err(AppError::Cancelled)), "large={large}: {result:?}");
                 assert_eq!(std::fs::read(&local).unwrap(), b"keep me");
@@ -4035,7 +4100,7 @@ mod tests {
             let local = temp_dir("shrunk");
             let claimed = (2 * DOWNLOAD_SEGMENTS as u64 * chunk).max(SEGMENTED_DOWNLOAD_MIN);
             for _ in 0..3 {
-                let err = download_large(&sftp, &remote, &local, claimed, |_| {}).await.unwrap_err();
+                let err = download_large(&sftp, &remote, &local, None, claimed, |_| {}).await.unwrap_err();
                 assert!(err.to_string().contains("shrank"), "{err}");
             }
             assert_all_handles_released(&sftp, HANDLE_LIMIT).await;
@@ -4122,7 +4187,7 @@ mod tests {
             let local = temp_dir("stall");
 
             let t = Instant::now();
-            let n = download_large(&short, &format!("{base}/steady.bin"), &local, steady, |_| {}).await
+            let n = download_large(&short, &format!("{base}/steady.bin"), &local, None, steady, |_| {}).await
                 .expect("一直在收数据，排队再久也不算卡死");
             assert_eq!(n, steady);
             eprintln!("STALL-IT {steady}B 分段下载 {:?}", t.elapsed());
@@ -4140,7 +4205,7 @@ mod tests {
                 })
             };
             let t = Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(90), download_large(&short, &format!("{base}/big.bin"), &local, big, |_| {})).await
+            let result = tokio::time::timeout(Duration::from_secs(90), download_large(&short, &format!("{base}/big.bin"), &local, None, big, |_| {})).await
                 .expect("卡死后在等的请求必须出错返回，不能挂住");
             let elapsed = t.elapsed();
             cutter.join().unwrap();
@@ -4241,7 +4306,9 @@ mod tests {
             eprintln!("BENCH upload tree (300 dirs / 3000 files): {:.2}s", t.elapsed().as_secs_f64());
 
             let t = Instant::now();
-            let plan = scan_remote(remote.clone(), PathBuf::from("/unused"), |d| list_remote_dir(&sftp, d)).await.unwrap();
+            let plan = scan_remote(remote.clone(), PathBuf::from("/unused"), |d| async {
+                Ok(list_remote_dir(&sftp, d).await?.into_iter().map(|(name, is_dir, size, _)| (name, is_dir, size)).collect())
+            }).await.unwrap();
             eprintln!("BENCH scan remote tree ({} files): {:.2}s", plan.files.len(), t.elapsed().as_secs_f64());
 
             let dst = temp_dir("bench-dst");
@@ -4263,7 +4330,7 @@ mod tests {
 
             let got = dst.join("big.bin");
             let t = Instant::now();
-            download_large(&sftp, &remote_big, &got, size as u64, |_| {}).await.unwrap();
+            download_large(&sftp, &remote_big, &got, None, size as u64, |_| {}).await.unwrap();
             let secs = t.elapsed().as_secs_f64();
             eprintln!("BENCH download 100MB: {secs:.2}s ({:.1} MB/s)", 100.0 / secs);
             assert!(files_equal(&big, &got));
