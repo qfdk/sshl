@@ -718,7 +718,7 @@ pub async fn file_upload_sudo(
 /// 点停止，服务器上原有的同名文件都还是完整的旧内容，临时文件删掉。覆盖时沿用原文件的权限位。
 /// 换名得到的是一个新文件、属主是自己、属组是自己的主组：属组不一样时先把临时文件改到原来的组（见 [`Swap`]）。
 /// 目标是符号链接（要写进它指向的文件）、不归自己所有（属主不能变）、属组改不过去（自己不在那个组里），
-/// 或者目录里建不了临时文件（目录不可写但文件本身可写、名字太长）时，照旧直接写进目标。
+/// 或者目录里建不了临时文件（目录不可写但文件本身可写；名字长的临时文件名会截短，见 PART_NAME_MAX）时，照旧直接写进目标。
 async fn upload_file(
     sftp: &SftpSession,
     local_path: &str,
@@ -805,10 +805,27 @@ fn swap_for(existing: &Metadata, created: Option<&Metadata>) -> Swap {
     }
 }
 
+/// 临时文件名 `.<原名>.<8 位十六进制>.sshl-part` 里原名那段最多这么多字节：整个名字不超过 255 字节（NAME_MAX；
+/// Linux 按字节算，macOS 按字算，取严的）。原名长的截短，不然临时文件建不出来：下载整个失败，上传只能直接写进目标。
+const PART_NAME_MAX: usize = 255 - ".".len() - ".00000000.sshl-part".len();
+
+/// 原名在临时文件名里用多长（字节）：最多 PART_NAME_MAX，不切开一个字（UTF-8 的后续字节是 0b10xxxxxx，退到字的开头）。
+fn part_name_len(name: &[u8]) -> usize {
+    if name.len() <= PART_NAME_MAX {
+        return name.len();
+    }
+    let mut end = PART_NAME_MAX;
+    while end > 0 && name[end] & 0xC0 == 0x80 {
+        end -= 1;
+    }
+    end
+}
+
 /// 在目标旁边新建临时文件（不覆盖已有的）；建不了返回 None，调用方改为直接写目标。
 /// `mode`：建出来就用这个权限（覆盖已有文件时是它的权限位）；None = 新文件，照服务器的默认。
 async fn create_remote_part(sftp: &SftpSession, remote_path: &str, mode: Option<u32>) -> Option<(String, russh_sftp::client::fs::File)> {
     let (dir, name) = split_remote(remote_path)?;
+    let name = &name[..part_name_len(name.as_bytes())];
     let part = format!("{}/.{name}.{:08x}.sshl-part", dir.trim_end_matches('/'), rand::random::<u32>());
     let attrs = russh_sftp::protocol::FileAttributes { permissions: mode, ..Default::default() };
     let file = sftp.open_with_flags_and_attributes(&part, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, attrs).await.ok()?;
@@ -943,8 +960,10 @@ impl PartFile {
     /// 可执行的还能执行），自己总能写，照样受 umask 管；不知道（None）按默认的 0666。覆盖已有文件时 commit 换成它原来的权限。
     async fn create(target: &Path, mode: Option<u32>) -> AppResult<(Self, tokio::fs::File)> {
         let mode = mode.map_or(0o666, |mode| mode & 0o777 | 0o200);
+        use std::os::unix::ffi::OsStrExt;
         let name = target.file_name()
             .ok_or_else(|| AppError::Other(crate::tr!("无效的下载路径: {}", target.display())))?;
+        let name = std::ffi::OsStr::from_bytes(&name.as_bytes()[..part_name_len(name.as_bytes())]);
         loop {
             let mut part = std::ffi::OsString::from(".");
             part.push(name);
@@ -3222,6 +3241,22 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// 名字很长（240 字节，上限是 255）：临时文件名里原名那段截短，照样建得出来，下完换成完整的原名。
+        #[tokio::test]
+        async fn part_file_for_a_long_name_fits_the_name_limit() {
+            let dir = local_dir();
+            for name in ["a".repeat(240), "文".repeat(80), format!("{}.tar.gz", "长".repeat(78))] {
+                let target = dir.join(&name);
+                let (part, _) = PartFile::create(&target, None).await.unwrap();
+                let part_name = part.path.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(part_name.len() <= 255 && part_name.ends_with(".sshl-part"), "{} 字节", part_name.len());
+                part.commit(&target).await.unwrap();
+                assert_eq!(dir_names(&dir), [name.clone()]);
+                std::fs::remove_file(&target).unwrap();
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
         /// 恶意服务器在目录列表里给出 `../escaped.txt`、绝对路径这样的名字：下载报错，目标目录外面一个文件都不写。
         #[tokio::test]
         async fn directory_download_never_writes_outside_the_destination() {
@@ -3910,6 +3945,31 @@ mod tests {
                 assert_eq!(exec(&h, &format!("cat {target}")).await, "NEW=1\n");
             }
             assert_eq!(exec(&h, &format!("ls -A {base} | grep -c sshl-part || true")).await.trim(), "0");
+            exec(&h, &format!("rm -rf {base}")).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 名字很长（240 字节，上限是 255）的文件能下载；覆盖上传照样先写临时文件再换过去（换过去的是新文件，inode 变了），
+        /// 不是因为临时文件建不出来而直接写进目标。两边都不留临时文件。
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "需要 SSHL_SFTP_IT=host:port 指向 sshd 测试容器"]
+        async fn long_names_download_and_upload() {
+            let Some((h, sftp)) = connect().await else { return };
+            let base = exec(&h, "mktemp -d /home/alice/sshl-it.XXXXXXXX").await.trim().to_string();
+            let name = format!("{}.txt", "a".repeat(236));
+            let remote = format!("{base}/{name}");
+            exec(&h, &format!("printf old > '{remote}'")).await;
+            let dir = temp_dir("long");
+            std::fs::create_dir_all(&dir).unwrap();
+            download_small(&sftp, &remote, &dir.join(&name), None, |_| {}).await.unwrap();
+            assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"old");
+            std::fs::write(dir.join(&name), b"new").unwrap();
+            let inode = exec(&h, &format!("stat -c %i '{remote}'")).await;
+            upload_file(&sftp, &dir.join(&name).to_string_lossy(), &remote, |_| {}).await.unwrap();
+            assert_eq!(exec(&h, &format!("cat '{remote}'")).await, "new");
+            assert_ne!(exec(&h, &format!("stat -c %i '{remote}'")).await, inode, "直接写进了目标");
+            assert_eq!(exec(&h, &format!("ls -A {base} | grep -c sshl-part || true")).await.trim(), "0");
+            assert!(!dir_names(&dir).iter().any(|n| n.ends_with(".sshl-part")));
             exec(&h, &format!("rm -rf {base}")).await;
             std::fs::remove_dir_all(&dir).unwrap();
         }
