@@ -207,7 +207,9 @@ pub fn parse_ports(out: &str) -> Vec<PortInfo> {
             // Proto Recv-Q Send-Q Local Foreign [State] PID/Program
             "netstat" if fields.len() >= 6 && (fields[0].starts_with("tcp") || fields[0].starts_with("udp")) => {
                 split_address(fields[3]).map(|(address, port)| {
-                    let owner = fields.last().copied().unwrap_or("-");
+                    // 程序名里可能有空格（`1066/nginx: master`）：从 State 之后第一个「数字/」开头的词起到行尾都是这一列；没权限时是 `-`
+                    let starts_owner = |field: &&str| field.split_once('/').is_some_and(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+                    let owner = fields[5..].iter().position(starts_owner).map(|at| fields[5 + at..].join(" ")).unwrap_or_default();
                     let (pid, process) = match owner.split_once('/') {
                         Some((pid, name)) => (pid.parse().ok(), Some(name.to_string())),
                         None => (None, None),
@@ -616,6 +618,21 @@ Chrome     2222 qfdk   30u  IPv4 0x2222222222222222      0t0  UDP 192.168.1.2:51
         assert_eq!(ports[1].port, 59631);
         let spaced = parse_ports("@@lsof\nBoom\\x203D 1539 me 5u IPv4 0x1 0t0 TCP *:49170 (LISTEN)\n");
         assert_eq!(spaced[0].process.as_deref(), Some("Boom 3D"));
+    }
+
+    /// net-tools / BusyBox 的 netstat：程序名里可能有空格（nginx 把进程名改成「nginx: master process」，BusyBox 截成 `1/sshd: /usr/sbin/s`），
+    /// 只取最后一个词的话 pid 和名字都没了。
+    #[test]
+    fn netstat_program_names_can_have_spaces() {
+        let out = "@@netstat\nActive Internet connections (only servers)\nProto Recv-Q Send-Q Local Address Foreign Address State PID/Program name\n\
+tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      1066/nginx: master  \n\
+tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1/sshd: /usr/sbin/s\n\
+udp        0      0 0.0.0.0:5353            0.0.0.0:*                           900/avahi-daemon: r\n";
+        let ports = parse_ports(out);
+        assert_eq!(
+            ports.iter().map(|p| (p.port, p.pid, p.process.as_deref())).collect::<Vec<_>>(),
+            [(22, Some(1), Some("sshd: /usr/sbin/s")), (80, Some(1066), Some("nginx: master")), (5353, Some(900), Some("avahi-daemon: r"))]
+        );
     }
 
     /// macOS 的 `netstat -anvl`（本机实测的行）：别的用户的端口也带进程（lsof 不是 root 时只看得到自己的）；
