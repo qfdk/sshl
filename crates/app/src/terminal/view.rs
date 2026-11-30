@@ -2,8 +2,8 @@
 //! （全屏 TUI 的 cursorline 贴到卡片边）；底边那 4px 不延伸，是卡片的底色。
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -127,22 +127,47 @@ pub enum TerminalEvent {
 
 enum UiMsg {
     Engine(engine::Event),
-    Closed,
+    /// 第几个连接（`Sink::connection`）的通道结束了。
+    Closed(u64),
 }
 
+/// shell 输出的去处，一个连接一个（原地重连换新的）。旧连接的事不能算到新连接头上：旧通道卡在写一大段粘贴上
+/// （断网时等不到 SSH 窗口），重连好了它才报错结束，不能把好好的新会话标成断开；它晚到的输出也不能画在新 shell 的屏幕上
+/// （复位过的模式又被打开，终端对它的应答写给了新 shell）。
 struct Sink {
     output: std::sync::mpsc::Sender<Input>,
     ui: UnboundedSender<UiMsg>,
+    /// 第几个连接。
+    connection: u64,
+    /// 已经换成新连接了（`retire`）：之后的输出丢掉。和发 `Input::Rebind` 在同一把锁里改，
+    /// 之前交出去的输出一定排在 Rebind 前面（终端线程先把它们解析完再换通道）。
+    retired: Mutex<bool>,
+}
+
+impl Sink {
+    fn new(output: std::sync::mpsc::Sender<Input>, ui: UnboundedSender<UiMsg>, connection: u64) -> Self {
+        Self { output, ui, connection, retired: Mutex::new(false) }
+    }
+
+    /// 换新连接：把 `rebind` 交给终端线程，这个连接之后的输出不再交过去。
+    fn retire(&self, rebind: Input) {
+        let mut retired = self.retired.lock().unwrap();
+        *retired = true;
+        let _ = self.output.send(rebind);
+    }
 }
 
 impl TerminalSink for Sink {
     fn data(&self, bytes: &[u8]) {
-        let _ = self.output.send(Input::Output(bytes.to_vec()));
+        let retired = self.retired.lock().unwrap();
+        if !*retired {
+            let _ = self.output.send(Input::Output(bytes.to_vec()));
+        }
     }
 
     fn closed(&self, code: Option<u32>, reason: String) {
         tracing::info!("terminal closed code={code:?} reason={reason}");
-        let _ = self.ui.unbounded_send(UiMsg::Closed);
+        let _ = self.ui.unbounded_send(UiMsg::Closed(self.connection));
     }
 }
 
@@ -294,7 +319,7 @@ impl TerminalView {
         let handle = engine::spawn(grid, shell.clone(), theme, move |event| {
             let _ = notify_tx.unbounded_send(UiMsg::Engine(event));
         });
-        let sink = Arc::new(Sink { output: handle.sender(), ui: ui_tx });
+        let sink = Arc::new(Sink::new(handle.sender(), ui_tx, 0));
 
         let events_task = cx.spawn(async move |this, cx| {
             while let Some(msg) = ui_rx.next().await {
@@ -316,7 +341,9 @@ impl TerminalView {
                         cx.notify();
                     }
                     UiMsg::Engine(engine::Event::Bell) => {}
-                    UiMsg::Closed => {
+                    // 已经换掉的连接结束了：不关新连接的事
+                    UiMsg::Closed(connection) if connection != view.sink.connection => {}
+                    UiMsg::Closed(_) => {
                         if view.status == Status::Local {
                             // 本机 shell 退出了：工作区直接关掉标签（同 Ghostty / Terminal）
                             view.status = Status::Closed;
@@ -481,13 +508,20 @@ impl TerminalView {
         if matches!(self.status, Status::Connecting) {
             return;
         }
-        let (shell, shell_rx) = ssh::shell_channel();
-        self.shell.close();
-        self.shell = shell.clone();
-        self.handle.send(Input::Rebind(shell));
+        let shell_rx = self.rebind();
         self.notice(tr!("正在重新连接…"));
         self.start_connection(details, shell_rx, window, cx);
         cx.notify();
+    }
+
+    /// 换上新的 shell 通道和输出去处：终端复位模式，之后的输入、应答写到新通道；旧连接晚到的输出、断开都不再算数。
+    fn rebind(&mut self) -> ssh::ShellReceiver {
+        let (shell, shell_rx) = ssh::shell_channel();
+        self.shell.close();
+        self.shell = shell.clone();
+        self.sink.retire(Input::Rebind(shell));
+        self.sink = Arc::new(Sink::new(self.handle.sender(), self.sink.ui.clone(), self.sink.connection + 1));
+        shell_rx
     }
 
     /// 是否已断开（远端关闭、重连失败、没信任主机）：标签还在，按回车可重连。
@@ -1591,6 +1625,53 @@ mod tests {
         };
         assert_eq!(link(0, 0).as_deref(), Some("https://evil.example/x"));
         assert_eq!(link(1, 1), None, "提示那一行没有链接");
+    }
+
+    /// 原地重连之后旧连接才结束（它卡在写一大段粘贴上，断网时要等很久才报错）：已经连好的新会话不能被标成断开
+    /// （打出「连接已断开」、不再收键）；旧连接晚到的输出也不画到新 shell 的屏幕上。
+    #[gpui::test]
+    fn a_replaced_connection_cannot_close_or_write_to_the_new_one(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings::default());
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                let mut view = TerminalView::new(grid, window, cx).0;
+                // 出帧不通知界面的终端线程（见上一个测试），输出去处也接到它上面
+                view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                view.sink = Arc::new(Sink::new(view.handle.sender(), view.sink.ui.clone(), 0));
+                view
+            });
+            Host { terminal, other: cx.focus_handle() }
+        });
+        let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+        let connected = |id: &str| Status::Connected { session_id: id.into() };
+        let (old, new, _shell_rx) = cx.update(|_, cx| {
+            terminal.update(cx, |view, _| {
+                view.status = connected("old");
+                let old = view.sink.clone();
+                let shell_rx = view.rebind();
+                view.status = connected("new");
+                (old, view.sink.clone(), shell_rx)
+            })
+        });
+        old.data(b"late ");
+        old.closed(None, "write_error".into());
+        new.data(b"fresh");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| terminal.read(cx).status.clone()), connected("new"), "旧连接结束不算新连接断开");
+        // 等新连接的输出画出来：旧连接的要是交给了终端线程，排在它前面，这时也画出来了
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut screen = String::new();
+        while !screen.contains("fresh") {
+            assert!(Instant::now() < deadline, "新连接的输出没画出来：{screen}");
+            std::thread::sleep(Duration::from_millis(10));
+            screen = cx.update(|_, cx| terminal.read(cx).handle.take_frame().rows.iter().map(|row| row.text()).collect::<Vec<_>>().join("\n"));
+        }
+        assert!(!screen.contains("late"), "旧连接晚到的输出不画：{screen}");
     }
 
     /// ⌘V：有文字贴文字；没文字但有图片 = 一次空粘贴（程序自己去读图）；什么都没有就不发。
