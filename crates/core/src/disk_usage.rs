@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub use crate::disk_scan::ScanProgress;
 use crate::error::{AppError, AppResult};
 use crate::server_info::{self, Machine};
+use crate::shell_command::quote as shell_quote;
 use crate::state::AppState;
 
 /// 一个分区。大小都是字节。
@@ -173,10 +174,6 @@ async fn run_stoppable(state: &AppState, machine: &Machine, command: &str, progr
             }
         }
     }
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// 扫出来的目录树（只有目录，文件算在「这一层的文件」里）。

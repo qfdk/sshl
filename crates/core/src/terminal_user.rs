@@ -6,6 +6,8 @@
 //! 从登录 shell 顺着通往前台进程的那条链往下走，最深的那个 shell 的有效 uid 就是终端当前用户；
 //! 链上第一个 su / sudo 说明是怎么切过去的（决定要谁的密码）。
 
+use crate::shell_command::{self, quote};
+
 /// 在 exec 通道里跑：第一行是 sshd 会话进程 pid，后面是进程表。
 pub const PROBE_COMMAND: &str = "echo \"$PPID\"; LC_ALL=C ps -eo pid=,ppid=,uid=,tty=,stat=,comm=";
 
@@ -171,19 +173,17 @@ pub const SUDO_PROMPT: &str = "SSHL_PW:";
 /// LC_ALL=C 下 su 的密码提示。
 pub const SU_PROMPT: &str = "Password:";
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// 以 `user` 身份跑 `cmd`，密码从 stdin 给：sudo 要登录用户的密码，su 要目标用户的密码
+/// 以 `user` 身份跑 `cmd`（POSIX sh 脚本），密码从 stdin 给：sudo 要登录用户的密码，su 要目标用户的密码
 /// （util-linux su 没有 tty 也从 stdin 读）。LC_ALL=C 让提示和报错保持英文，便于识别。
+/// 结果本身也是 sh 脚本，经 exec 发出去时同样要包 [`shell_command::remote`]。su 的 `-c` 由目标用户自己的 shell 解析
+/// （可能是 fish，FreeBSD 的 root 是 csh），所以那一层也是 remote。
 pub fn run_as_command(user: &str, via: Via, with_password: bool, cmd: &str) -> String {
     match via {
         Via::Sudo => {
             let auth = if with_password { format!("-S -p {}", quote(SUDO_PROMPT)) } else { "-n".into() };
             format!("LC_ALL=C sudo {auth} -u {} sh -c {}", quote(user), quote(cmd))
         }
-        Via::Su => format!("LC_ALL=C su {} -c {}", quote(user), quote(&format!("sh -c {}", quote(cmd)))),
+        Via::Su => format!("LC_ALL=C su {} -c {}", quote(user), quote(&shell_command::remote(cmd))),
     }
 }
 
@@ -219,13 +219,18 @@ mod tests {
     use super::*;
 
     fn run_with_fakes(cmd: &str, stdin: &[u8]) -> std::process::Output {
+        run_with_fakes_in("sh", "sh", cmd, stdin)
+    }
+
+    /// 同服务器上：登录 shell 是 `login`（`login -c 发出去的命令`），su 过去的用户的 shell 是 `target`（`target -c su 的 -c 参数`）。
+    fn run_with_fakes_in(login: &str, target: &str, cmd: &str, stdin: &[u8]) -> std::process::Output {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let bin = std::env::temp_dir().join(format!("sshl-fake-su-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&bin).unwrap();
-        // 假 su / sudo：只认密码 rootpw / alicepw，然后照常执行 -c 后的命令
+        // 假 su / sudo：只认密码 rootpw / alicepw，然后照常执行 -c 后的命令（su 交给目标用户的 shell）
         let fakes = [
-            ("su", "#!/bin/sh\nread -r pw; [ \"$pw\" = rootpw ] || { echo 'su: Authentication failure' >&2; exit 1; }\nshift; [ \"$1\" = -c ] && exec sh -c \"$2\"\n"),
+            ("su", "#!/bin/sh\nread -r pw; [ \"$pw\" = rootpw ] || { echo 'su: Authentication failure' >&2; exit 1; }\nshift; [ \"$1\" = -c ] && exec \"$SSHL_FAKE_TARGET_SHELL\" -c \"$2\"\n"),
             ("sudo", "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -S) read -r pw; [ \"$pw\" = alicepw ] || exit 1; shift;; -p|-u) shift 2;; -n) shift;; *) break;; esac; done\nexec \"$@\"\n"),
         ];
         for (name, body) in fakes {
@@ -233,13 +238,38 @@ mod tests {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        let mut child = std::process::Command::new("sh").arg("-c").arg(cmd).env("PATH", path)
+        // HOME 指到空目录：不读这台机器上 zsh / fish / csh 的个人配置
+        let mut child = std::process::Command::new(login).arg("-c").arg(crate::shell_command::remote(cmd))
+            .env("PATH", path).env("SSHL_FAKE_TARGET_SHELL", target).env("HOME", &bin).env("XDG_CONFIG_HOME", &bin).current_dir(&bin)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
             .spawn().unwrap();
         child.stdin.take().unwrap().write_all(stdin).unwrap();
         let out = child.wait_with_output().unwrap();
+        let injected = bin.join("pwned").exists();
         let _ = std::fs::remove_dir_all(&bin);
+        assert!(!injected, "{login} → {target}：注入的命令跑了");
         out
+    }
+
+    /// 登录 shell、su 过去的用户的 shell（FreeBSD 的 root 是 csh）都可能不是 POSIX 的：两层都原样，文件名里的东西不会被当成命令。
+    #[test]
+    fn run_as_reads_the_same_whatever_the_shells_are() {
+        use crate::shell_command::{quote, tests::{fish, login_shells, HOSTILE}};
+        let cmd: Vec<String> = HOSTILE.iter().map(|name| format!("printf '%s|' {}", quote(name))).collect();
+        let cmd = cmd.join("; ");
+        let expected: String = HOSTILE.iter().map(|name| format!("{name}|")).collect();
+        let login = fish().unwrap_or("sh");
+        let csh = ["/bin/csh", "/bin/tcsh"].into_iter().filter(|s| std::path::Path::new(s).exists());
+        for target in login_shells().into_iter().chain(csh) {
+            let out = run_with_fakes_in(login, target, &run_as_command("root", Via::Su, true, &cmd), b"rootpw\n");
+            assert!(out.status.success(), "su → {target}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "su → {target}");
+        }
+        for login in login_shells() {
+            let out = run_with_fakes_in(login, "sh", &run_as_command("root", Via::Sudo, true, &cmd), b"alicepw\n");
+            assert!(out.status.success(), "{login} sudo: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{login} sudo");
+        }
     }
 
     #[test]

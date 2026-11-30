@@ -456,4 +456,39 @@ mod tests {
         assert_eq!(cd_command("/data/项目"), "cd -- '/data/项目'");
         assert_eq!(cd_command("-old"), "cd -- '-old'");
     }
+
+    /// 终端里的 shell 可能是 bash、zsh 或 fish：怪名字的目录都 cd 得进去，名字里的东西不会被当成命令
+    /// （fish 的单引号里 `\'` `\\` 是转义，按 POSIX 写的引号在 fish 里会提前结束）。
+    #[test]
+    fn cd_reaches_odd_folders_in_bash_zsh_and_fish() {
+        use std::path::Path;
+        let shells: Vec<&str> = ["/bin/sh", "/bin/bash", "/bin/zsh", "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
+            .into_iter()
+            .filter(|shell| Path::new(shell).exists())
+            .collect();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sshl-cd-{}-{nanos}", std::process::id()));
+        let names = ["x\\';touch pwned;#", "a\\b", "a\\\\b", "it's", "$(touch pwned)", "`touch pwned`", "!x", "new\nline", "~", "-old", "目录 名"];
+        for name in names {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("here"), name).unwrap();
+        }
+        for shell in shells {
+            for name in names {
+                let dir = root.join(name).to_string_lossy().into_owned();
+                let out = std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(format!("{}; cat here", cd_command(&dir)))
+                    .current_dir(&root)
+                    .env("HOME", &root)
+                    .env("XDG_CONFIG_HOME", &root)
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), name, "{shell} {name:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        let injected = root.join("pwned").exists();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!injected, "injected command ran");
+    }
 }

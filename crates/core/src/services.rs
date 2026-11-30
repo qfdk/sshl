@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use crate::error::AppResult;
 use crate::server_info::Machine;
+use crate::shell_command::quote;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,16 +135,13 @@ fn rank(service: &ServiceInfo) -> u8 {
     }
 }
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// 这里执行用的命令。`--no-ask-password`：不是 root 时直接失败，不去等一个没人回答的认证。
 pub fn action_command(action: ServiceAction, unit: &str) -> String {
     format!("systemctl --no-ask-password {} {}", action.verb(), quote(unit))
 }
 
-/// 没权限时发到终端里的命令（用户在那里输 sudo 密码，或点「填充密码」）。
+/// 没权限时发到终端里的命令（用户在那里输 sudo 密码，或点「填充密码」）。终端里的 shell 可能是 fish：单元名用 [`quote`]，
+/// 带反斜杠转义的单元名（`systemd-fsck@dev-disk-by\x2duuid-….service`）fish 也读得对。
 pub fn terminal_command(action: ServiceAction, unit: &str) -> String {
     format!("sudo systemctl {} {}", action.verb(), quote(unit))
 }

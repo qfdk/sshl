@@ -18,6 +18,7 @@ use crate::events::{CoreEvent, Events};
 use tokio::io::AsyncWriteExt;
 
 use crate::config_store::load_secret;
+use crate::shell_command::{self, quote as shell_quote};
 use crate::terminal_user::{self, Elevation, Via};
 use crate::error::{AppError, AppResult};
 use crate::sftp_stall::{self, Sftp};
@@ -193,7 +194,7 @@ async fn wait_for_sftp_ready(
     password: Option<&str>,
 ) -> AppResult<()> {
     let cmd = terminal_user::run_as_command(user, via, password.is_some(), &terminal_user::sftp_server_script());
-    channel.exec(true, cmd.as_bytes()).await
+    channel.exec(true, shell_command::remote(&cmd).as_bytes()).await
         .map_err(|e| AppError::Ssh(format!("exec: {e}")))?;
     let prompt = if via == Via::Sudo { terminal_user::SUDO_PROMPT } else { terminal_user::SU_PROMPT };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -1708,12 +1709,6 @@ pub async fn file_change_owner(
     run_as_file_user(&session, &cmd).await.map(drop)
 }
 
-fn shell_quote(s: &str) -> String {
-    // Single-quote and escape embedded single quotes.
-    let escaped = s.replace('\'', r"'\''");
-    format!("'{}'", escaped)
-}
-
 /// sudo 上传最后一步，一条 exec：把暂存区里的条目 `name` 以**目标目录属主**的身份解包进 `dest_dir`，
 /// 然后无论成败（含 sudo 认证失败）都以登录用户身份删掉暂存区，退出码和 stderr 仍是解包那一步的。
 /// root 读暂存区（0700，属于登录用户），`sudo -u #<属主 uid> tar x` 写入：新文件直接归属主、
@@ -1762,7 +1757,8 @@ fn sudo_failure(stderr: &str) -> &'static str {
     }
 }
 
-/// 跑一条命令：可选写入 stdin（写完即 EOF），收集退出码和 stdout/stderr。
+/// 跑一条命令（POSIX sh 脚本，登录 shell 是 fish / csh 也照样由 sh 跑，见 [`shell_command::remote`]）：
+/// 可选写入 stdin（写完即 EOF），收集退出码和 stdout/stderr。
 pub(crate) async fn exec_capture(
     channel: russh::Channel<russh::client::Msg>,
     cmd: &str,
@@ -1778,7 +1774,7 @@ pub(crate) async fn exec_capture_watching(
     stdin: Option<&[u8]>,
     on_stdout: &mut (dyn FnMut(&[u8]) + Send),
 ) -> AppResult<(u32, String, String)> {
-    channel.exec(true, cmd.as_bytes()).await
+    channel.exec(true, shell_command::remote(cmd).as_bytes()).await
         .map_err(|e| AppError::Ssh(format!("exec: {e}")))?;
     if let Some(input) = stdin {
         channel.data(input).await
@@ -2260,6 +2256,121 @@ mod tests {
         assert_eq!(identify(&alice).await, Some((bob_uid, Some(Via::Su))));
         let sftp = open_sftp_as(channel(&alice).await, "alice", "bob", Via::Su, Some("bobpw")).await.unwrap();
         assert_eq!(sftp.canonicalize(".").await.unwrap(), "/home/bob");
+    }
+
+    /// 登录 shell 是 fish（容器里的 frank）：fish 的单引号里 `\'` `\\` 是转义，以前别人建的 `x\';命令;#` 删的时候
+    /// fish 先删掉 `x''`、再以自己的身份跑后面的命令；服务、磁盘扫描的脚本（if / fi、case）在 fish 里根本跑不了。
+    /// 走真实的代码路径（file_shell、file_change_permissions、file_change_owner、services、disk_usage::scan）：
+    /// 删的 / 改的正好是那个文件，名字里的东西没跑，POSIX 的脚本照样跑得通。三遍：frank 自己；终端里 sudo -i 之后
+    /// （认得出是 root：$PPID 还是 sshd 会话进程）文件管理经 sudo 切成 root；alice 经 su 切成 frank（目标用户的 shell 是 fish）。
+    /// 容器同 sudo_upload_against_real_linux：`SSHL_SUDO_IT=127.0.0.1:2223 cargo test --lib fish_login_shell_against_real_linux -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "需要 SSHL_SUDO_IT=host:port 指向 sudo 测试容器"]
+    async fn fish_login_shell_against_real_linux() {
+        use super::{file_change_owner, file_change_permissions, file_list, file_shell, file_switch_user, file_terminal_user};
+        use crate::server_info::Machine;
+        use crate::ssh::SshSession;
+        use crate::state::AppState;
+        use std::sync::Arc;
+        let Ok(target) = std::env::var("SSHL_SUDO_IT") else { return };
+        let (host, port) = target.split_once(':').unwrap();
+        let port: u16 = port.parse().unwrap();
+        let login = |user: &'static str, pw: &'static str| async move {
+            crate::ssh::do_handshake(host, port, user, crate::ssh::Credentials::Password(pw), crate::known_hosts::HostKeyCheck::trust_any_for_tests()).await.unwrap()
+        };
+        type H = std::sync::Arc<russh::client::Handle<crate::ssh::ClientHandler>>;
+        /// 不经 core、原样发给登录 shell：(退出码, stdout)
+        async fn raw(h: &H, cmd: &str) -> (Option<u32>, String) {
+            let mut ch = h.channel_open_session().await.unwrap();
+            ch.exec(true, cmd).await.unwrap();
+            let (mut status, mut out) = (None, String::new());
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => out.push_str(&String::from_utf8_lossy(&data)),
+                    russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                    russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            (status, out)
+        }
+        // 名字里不能有 /：从家目录（两层以内）走到 /tmp 再建 pwned
+        const PAYLOAD: &str = "cd ..;cd ..;cd tmp;touch pwned";
+        async fn round(state: &AppState, sid: &str, chown_to: &str) {
+            let sh = |cmd: String| file_shell(state, sid.to_string(), cmd);
+            let names = [format!("x\\';{PAYLOAD};#"), format!("nl\n;{PAYLOAD};#"), format!("$({PAYLOAD})"), "`touch pwned`".into(), "a\\b".into(), "it's".into()];
+            let base = sh("mktemp -d /tmp/sshl-fish.XXXXXX".into()).await.unwrap().trim().to_string();
+            let create = names.iter().fold(format!("cd {} && : > \"x''\"", shell_quote(&base)), |cmd, name| format!("{cmd} && : > {}", shell_quote(name)));
+            sh(create).await.unwrap();
+            let listed = || async { file_list(state, sid.to_string(), base.clone()).await.unwrap() };
+            let mut got: Vec<String> = listed().await.into_iter().map(|e| e.name).collect();
+            let mut want: Vec<String> = names.iter().cloned().chain(["x''".to_string()]).collect();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{sid}: 建出来的名字原样");
+
+            let odd = join_remote(&base, &names[0]);
+            file_change_permissions(state, sid.into(), odd.clone(), 0o640).await.unwrap();
+            file_change_owner(state, sid.into(), odd, chown_to.into(), chown_to.into()).await.unwrap();
+            let entry = listed().await.into_iter().find(|e| e.name == names[0]).unwrap();
+            assert_eq!((entry.permissions & 0o7777, entry.owner.as_str()), (0o640, chown_to), "{sid}: 改的就是它");
+
+            // 同界面的删除（files::delete::remote_delete_commands）
+            let rm = names.iter().fold("rm -rf --".to_string(), |cmd, name| format!("{cmd} {}", shell_quote(&join_remote(&base, name))));
+            sh(rm).await.unwrap();
+            let left: Vec<String> = listed().await.into_iter().map(|e| e.name).collect();
+            assert_eq!(left, ["x''"], "{sid}: 只删了点名的，隔壁的 x'' 还在");
+            assert_eq!(sh("if [ -e /tmp/pwned ]; then echo injected; fi".into()).await.unwrap().trim(), "", "{sid}: 名字里的命令没跑");
+
+            let machine = Machine::Remote(sid.into());
+            assert_eq!(crate::services::services(state, &machine).await.unwrap(), None, "{sid}: 服务的脚本跑通了（容器里没有 systemd）");
+            let tree = crate::disk_usage::scan(state, &machine, &base, Default::default()).await.unwrap();
+            assert_eq!(tree.root(), base, "{sid}: 磁盘扫描跑通了");
+            assert!(!crate::server_info::processes(state, &machine).await.unwrap().is_empty());
+            sh(format!("rm -rf -- {}", shell_quote(&base))).await.unwrap();
+        }
+
+        let frank = login("frank", "frankpw").await;
+        let (status, version) = raw(&frank, "echo $FISH_VERSION").await;
+        assert_eq!(status, Some(0));
+        assert!(!version.trim().is_empty(), "前提：frank 的登录 shell 是 fish");
+        assert_ne!(raw(&frank, "if true; then echo x; fi").await.0, Some(0), "前提：不包一层的话 POSIX 脚本在 fish 里跑不了");
+
+        let state = AppState::new();
+        state.insert("frank".into(), Arc::new(SshSession::for_test(frank.clone(), "frank"))).await;
+        round(&state, "frank", "frank").await;
+
+        // 终端里 sudo -i：认得出是 root，文件管理经 sudo（frank 的 fish 解析外层）切过去
+        let mut term = frank.channel_open_session().await.unwrap();
+        term.request_pty(false, "xterm-256color", 120, 40, 0, 0, &[]).await.unwrap();
+        term.request_shell(false).await.unwrap();
+        let mut seen = String::new();
+        for (line, until) in [("echo ready", "ready"), ("sudo -i", "password for frank"), ("frankpw", "# ")] {
+            term.data(format!("{line}\n").as_bytes()).await.unwrap();
+            let wait = async {
+                while let Some(msg) = term.wait().await {
+                    if let russh::ChannelMsg::Data { data } = msg {
+                        seen.push_str(&String::from_utf8_lossy(&data));
+                        if seen.contains(until) {
+                            return;
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("终端里等不到 {until:?}：{seen}"));
+            seen.clear();
+        }
+        let who = file_terminal_user(&state, "frank".into()).await.unwrap();
+        assert_eq!((who.user.as_str(), who.via), ("root", Some("sudo")), "fish 下也认得出终端 sudo -i 了");
+        file_switch_user(&state, "frank".into(), Some("root".into()), Some("sudo".into()), Some("frankpw".into()), None).await.unwrap();
+        assert!(file_list(&state, "frank".into(), "/root".into()).await.is_ok(), "文件管理以 root 运行");
+        round(&state, "frank", "bob").await;
+
+        // alice（bash）经 su 切成 frank：su 的 -c 由 frank 的 fish 解析
+        state.insert("alice".into(), Arc::new(SshSession::for_test(login("alice", "alicepw").await, "alice"))).await;
+        file_switch_user(&state, "alice".into(), Some("frank".into()), Some("su".into()), Some("frankpw".into()), None).await.unwrap();
+        assert_eq!(file_shell(&state, "alice".into(), "id -un".into()).await.unwrap().trim(), "frank");
+        round(&state, "alice", "frank").await;
     }
 
     #[test]

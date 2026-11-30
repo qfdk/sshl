@@ -15,6 +15,7 @@ pub mod local_fs;
 pub mod local_shell;
 pub mod server_info;
 pub mod services;
+pub mod shell_command;
 pub mod sftp;
 pub mod sftp_stall;
 pub mod ssh;

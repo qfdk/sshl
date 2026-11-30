@@ -1,10 +1,8 @@
 //! 删除：确认文案（旧 delete-prompt.ts）和远程删除命令（旧 remote-delete.ts）。
 
-/// 远程删除经 ssh exec 交给远端 shell：路径必须单引号包住（引号内不做任何展开），
-/// 内嵌单引号用 '\'' 闭合-转义-重开，与 core 的 shell_quote 一致。
-pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
+/// 远程删除经 ssh exec 交给远端：core 发出去时包一层 `exec sh -c`（登录 shell 是 fish 也由 sh 跑），
+/// 路径用 core 的引号（sh 和 fish 读出来一样，终端里 cd 收藏的目录也用它）。
+pub use sshl_core::shell_command::quote as shell_quote;
 
 /// RFC 4253 要求实现至少能处理 32768 字节的包；exec 命令按此分批，全选大目录时不至于被服务端拒收。
 const MAX_COMMAND_LENGTH: usize = 30000;
@@ -122,6 +120,67 @@ mod tests {
         assert!(dir.exists(), "the parent directory must not be deleted");
         std::fs::remove_dir_all(&cwd).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 服务器上登录用户的 shell（装了的都试，含 fish）。
+    fn login_shells() -> Vec<&'static str> {
+        ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish", "/bin/csh", "/bin/tcsh"]
+            .into_iter()
+            .filter(|shell| Path::new(shell).exists())
+            .collect()
+    }
+
+    /// 同 exec 发出去的：`登录 shell -c <core 包好的命令>`。
+    fn run_as_sent(shell: &str, command: &str, cwd: &Path) -> std::process::Output {
+        Command::new(shell)
+            .arg("-c")
+            .arg(sshl_core::shell_command::remote(command))
+            .current_dir(cwd)
+            .env("HOME", cwd)
+            .env("XDG_CONFIG_HOME", cwd)
+            .output()
+            .unwrap()
+    }
+
+    /// 登录 shell 是 fish 时，别人建的 `x\';id;#` 以前会让 fish 删掉 `x''`、再以自己的身份跑后面的命令。
+    /// 现在不管登录 shell 是什么，删的都正好是那个文件、名字里的东西不会被当成命令；隔壁的 `x''` 还在。
+    #[test]
+    fn hostile_names_are_deleted_exactly_under_any_login_shell() {
+        let names = [
+            "x\\';touch pwned;#",
+            "a'b",
+            "a\\b",
+            "a\\\\b",
+            "$(touch pwned)",
+            "`touch pwned`",
+            "\"q\"",
+            "-rf",
+            "line\n;touch pwned;#",
+            "; & |",
+            "* ?",
+            "!x",
+            "中文 名字",
+        ];
+        for shell in login_shells() {
+            let (cwd, dir) = (temp_dir("cwd"), temp_dir("rm"));
+            std::fs::write(dir.join("x''"), "keep").unwrap();
+            std::fs::write(dir.join("a"), "keep").unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), "x").unwrap();
+            }
+            let targets: Vec<String> = names.iter().map(|n| path(&dir, n)).collect();
+            for command in remote_delete_commands(&targets) {
+                let out = run_as_sent(shell, &command, &cwd);
+                assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            for name in names {
+                assert!(!dir.join(name).exists(), "{shell}: {name:?} should be deleted");
+            }
+            assert!(dir.join("x''").exists() && dir.join("a").exists(), "{shell}: only the named files are deleted");
+            assert!(!cwd.join("pwned").exists(), "{shell}: injected command ran");
+            std::fs::remove_dir_all(&cwd).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
