@@ -97,6 +97,8 @@ pub enum CursorShape {
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
+    /// 程序藏起了光标（`\e[?25l`，Claude Code / Ink 自己画光标）：不画，但输入法组字、候选框照样跟着它的位置（同 Ghostty）。
+    pub visible: bool,
     pub shape: CursorShape,
     pub blinking: bool,
     pub color: Rgb,

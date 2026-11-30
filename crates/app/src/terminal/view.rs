@@ -344,7 +344,7 @@ impl TerminalView {
                         view.blink_on = true;
                     } else if view.blink_reset.elapsed() < BLINK_INTERVAL {
                         // 刚按过键 / 光标刚动过：这一拍不熄，移动中的光标一直看得见
-                    } else if view.frame.cursor.is_some_and(|c| c.blinking) {
+                    } else if view.frame.cursor.is_some_and(|c| c.visible && c.blinking) {
                         view.blink_on = !view.blink_on;
                         cx.notify();
                     } else if !view.blink_on {
@@ -1057,7 +1057,7 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        // 输入法候选框跟着光标
+        // 输入法候选框跟着光标（程序藏起光标时也是）
         let metrics = self.metrics.as_ref()?;
         let cursor = self.frame.cursor?;
         let origin = self.grid_origin
@@ -1352,7 +1352,7 @@ impl Element for TerminalElement {
             window.paint_quad(fill(b, hsla(cell.fg)));
         }
 
-        // 光标
+        // 光标：程序藏起来的不画，但输入法组字照样画在它的位置上
         if let Some(cursor) = frame.cursor {
             let (cx0, cy0) = (cell_x(usize::from(cursor.x)), cell_y(usize::from(cursor.y)));
             let wide = frame
@@ -1363,7 +1363,9 @@ impl Element for TerminalElement {
             let width = if wide { m.cell_width * 2. } else { m.cell_width };
             let cell_bounds = Bounds::new(point(cx0, cy0), size(width, m.line_height));
             let color = hsla(cursor.color);
-            if !self.focused {
+            if !cursor.visible {
+                // 藏起来了：不画
+            } else if !self.focused {
                 window.paint_quad(fill(Bounds::new(point(cx0, cy0), size(px(1.), m.line_height)), color));
             } else if self.cursor_on || !cursor.blinking {
                 use super::frame::CursorShape;

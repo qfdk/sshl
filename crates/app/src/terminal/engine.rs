@@ -1192,23 +1192,22 @@ impl Painter {
             y += 1;
         }
 
+        // 藏起来的光标也带上位置（输入法用），不在视口里（滚到回滚历史里了）才没有
         let cursor = snapshot.cursor()?;
-        let cursor = match (cursor.visible, cursor.viewport) {
-            (true, Some(at)) => Some(Cursor {
-                x: at.x,
-                y: at.y,
-                shape: match cursor.visual_style {
-                    CursorVisualStyle::Block => CursorShape::Block,
-                    CursorVisualStyle::Underline => CursorShape::Underline,
-                    CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
-                    _ => CursorShape::Bar,
-                },
-                blinking: cursor.blinking,
-                color: palette.cursor.map_or(foreground, rgb),
-                text_color: background,
-            }),
-            _ => None,
-        };
+        let cursor = cursor.viewport.map(|at| Cursor {
+            x: at.x,
+            y: at.y,
+            visible: cursor.visible,
+            shape: match cursor.visual_style {
+                CursorVisualStyle::Block => CursorShape::Block,
+                CursorVisualStyle::Underline => CursorShape::Underline,
+                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
+                _ => CursorShape::Bar,
+            },
+            blinking: cursor.blinking,
+            color: palette.cursor.map_or(foreground, rgb),
+            text_color: background,
+        });
         snapshot.clean()?;
         let mouse_tracking = term.is_mouse_tracking().unwrap_or(false);
         let alternate_screen = term.active_screen().is_ok_and(|s| s == Screen::Alternate);
@@ -1228,6 +1227,7 @@ impl Painter {
         .unwrap_or(background);
         let extension = frame::edge_extension(width, grid.len(), |x, y| at(x, y).and_then(|cell| cell.base_bg));
         let password_prompt = cursor
+            .filter(|c| c.visible)
             .and_then(|c| grid.get(usize::from(c.y)))
             .is_some_and(|row| frame::is_password_prompt(&row.text()));
 
@@ -1332,6 +1332,21 @@ mod tests {
         assert_eq!(cursor_x(&mut engine, &shared, b"\x08\x08"), 3);
         assert_eq!(cursor_x(&mut engine, &shared, b"\x1b[C"), 4);
         assert_eq!(cursor_x(&mut engine, &shared, b"\r"), 0);
+    }
+
+    /// Claude Code（Ink）藏起光标、自己画一个：帧里照样带光标的位置（不画），输入法组字画在那儿，候选框也跟着它（同 Ghostty）。
+    /// 没有位置的话组字不画、候选框不知道放哪儿。
+    #[test]
+    fn a_hidden_cursor_keeps_its_position_for_the_input_method() {
+        let (mut engine, shared) = engine();
+        engine.write_output(b"\x1b[?25l> ni");
+        engine.paint().unwrap();
+        let cursor = shared.frame.lock().unwrap().cursor.expect("藏起来的光标也有位置");
+        assert_eq!((cursor.x, cursor.y, cursor.visible), (4, 0, false));
+        // 只是重新显示出来（格子没变）也要出新帧
+        engine.write_output(b"\x1b[?25h");
+        engine.paint().unwrap();
+        assert!(shared.frame.lock().unwrap().cursor.unwrap().visible);
     }
 
     fn blinking(engine: &mut Engine, shared: &Shared, bytes: &[u8]) -> bool {
@@ -1729,7 +1744,8 @@ mod tests {
         }
         engine.paint().unwrap();
         let frame = shared.frame.lock().unwrap().clone();
-        let cursor = frame.cursor.expect("光标重新显示");
+        let cursor = frame.cursor.unwrap();
+        assert!(cursor.visible, "光标重新显示");
         assert!(cursor.blinking && cursor.shape == CursorShape::Bar, "光标回到默认的闪烁竖线");
         assert_eq!(first_row(&shared), "$ codex", "主屏上的字还在");
         // 新 shell 的输出：没有残留的反色，滚动区也回到整屏（第 24 行换行会滚屏）
