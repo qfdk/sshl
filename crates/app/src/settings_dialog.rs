@@ -1136,6 +1136,9 @@ impl SettingsDialog {
         });
         let update_segment = match (update::is_checking(cx), update::last_outcome(cx)) {
             (true, _) => segment("about-update", ui::MUTED_FOREGROUND, Icon::RefreshCw, tr!("更新").into(), tr!("检查中…").into(), None),
+            (false, Some(update::Outcome::Newer(release))) if update::is_installing(cx) => {
+                segment("about-update", ui::WARNING, Icon::Download, tr!("更新").into(), release.tag.clone().into(), Some((Icon::RefreshCw, tr!("更新中…").into())))
+            }
             (false, None) => segment(
                 "about-update",
                 ui::MUTED_FOREGROUND,
@@ -1154,17 +1157,11 @@ impl SettingsDialog {
                 Some((Icon::RefreshCw, tr!("再检查一次").into())),
             )
             .on_click(check),
+            // 能自己更新就「更新并重启」（同提示框，见 update::install），不能就去发布页
             (false, Some(update::Outcome::Newer(release))) => {
-                let url = release.url.clone();
-                segment(
-                    "about-update",
-                    ui::WARNING,
-                    Icon::Download,
-                    tr!("更新").into(),
-                    release.tag.clone().into(),
-                    Some((Icon::Download, tr!("前往下载").into())),
-                )
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                let label = if update::can_install(&release) { tr!("更新并重启") } else { tr!("前往下载") };
+                segment("about-update", ui::WARNING, Icon::Download, tr!("更新").into(), release.tag.clone().into(), Some((Icon::Download, label.into())))
+                    .on_click(move |_, window, cx| update::install(release.clone(), window, cx))
             }
             (false, Some(update::Outcome::Failed(error))) => segment(
                 "about-update",

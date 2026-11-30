@@ -1,5 +1,6 @@
-//! 检查更新（用户 2026-11-21：「有了更新检测……直接弹一框让他们去 GitHub 去下载」）：不自动下载、不自动装，
-//! 只告诉有新版本、打开 GitHub 的发布页。
+//! 检查更新。有新版本时提示框里点「更新并重启」：SSHL 自己下载、核对、换掉 SSHL.app，再重新打开（用户 2026-11-30 选的，
+//! 取代 11-21 的「直接弹一框让他们去 GitHub 去下载」）；几步怎么做、怎么核对见 `install.rs`。自己更新不了时
+//! （开发版、ad-hoc 签名的包、不在 .app 里跑）和更新失败时照旧给 GitHub 的发布页。不自动下载：点了才下。
 //!
 //! 查的是 GitHub Releases 的 latest（只有正式版，没有草稿和预发布），用系统自带的 curl 在单独的线程上请求：
 //! 为一次请求引入一整套 HTTP / TLS 依赖不值；curl 也照用户的代理环境变量走。
@@ -10,11 +11,18 @@
 //! （终端里正敲着命令、输着 sudo 密码时弹框会抢走焦点，回车按到「前往下载」上）。
 //! 手动：菜单栏「SSHL → 检查更新…」，马上显示结果（有新版本、已是最新、查不到）。
 //! 「以后再说」= 这个版本不再自动提醒（`settings.skipped_update`），手动检查照样显示；更新的版本出来照常提醒。
+//! 「更新并重启」先在提示框里说清楚开着的标签会关闭（同 ⌘Q 的确认），点了就不再问第二次；进度框里能取消，
+//! 换包之前取消什么都不动。
 //! 打开时的检查可以在设置 →「关于」里关掉（`settings.auto_check_updates`），那一页也有「检查更新」按钮。
 
+mod install;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use futures::channel::oneshot;
+use futures::StreamExt;
+use futures::channel::{mpsc, oneshot};
 use gpui::{App, Global, Window};
 
 use crate::prompts::{self, Options};
@@ -36,6 +44,8 @@ pub struct Release {
     pub version: Version,
     /// 发布页。
     pub url: String,
+    /// 给 macOS 的包（「更新并重启」下载它）；发布里没有就只能去发布页。
+    pub asset: Option<install::Asset>,
 }
 
 pub type Version = (u64, u64, u64);
@@ -59,7 +69,8 @@ pub fn parse_latest(json: &str) -> Option<Release> {
     let tag = value["tag_name"].as_str()?;
     let version = parse_version(tag)?;
     let url = value["html_url"].as_str().filter(|url| url.starts_with(RELEASES_PAGE))?;
-    Some(Release { tag: tag.to_string(), version, url: url.to_string() })
+    let asset = install::pick_asset(&value["assets"], tag);
+    Some(Release { tag: tag.to_string(), version, url: url.to_string(), asset })
 }
 
 /// 比现在用的新（按数字比，0.7.10 比 0.7.9 新）。
@@ -124,7 +135,10 @@ fn fetch_blocking(current: &str) -> Result<Release, String> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    parse_latest(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| tr!("GitHub 返回的内容和预期的不一样").to_string())
+    let release = parse_latest(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| tr!("GitHub 返回的内容和预期的不一样").to_string())?;
+    // 能不能自己更新要跑一次 codesign：在这个线程上先问好，界面上显示「更新并重启」时就不用等
+    install::self_updatable();
+    Ok(release)
 }
 
 /// 在单独的线程上请求（最多 15 秒），不占界面线程和后端的 tokio 线程。
@@ -149,6 +163,8 @@ struct UpdateState {
     last_auto: Option<Instant>,
     /// 这次运行里最近一次检查的结果（自动的失败不记：没网时状态行别冒出一句报错）。
     last: Option<Outcome>,
+    /// 正在「更新并重启」：连点不重复开始。
+    installing: bool,
 }
 
 impl Global for UpdateState {}
@@ -190,7 +206,8 @@ pub fn check_on_open(cx: &mut App) {
                     .update(cx, |_, window, cx| {
                         let active = window.is_window_active();
                         if active {
-                            announce(release.clone(), window, cx);
+                            let tabs = crate::workspace::tab_count(window, cx);
+                            announce(release.clone(), tabs, window, cx);
                         }
                         active
                     })
@@ -204,16 +221,27 @@ pub fn check_on_open(cx: &mut App) {
     .detach();
 }
 
-/// 窗口变成激活时（工作区里调）：自动检查查到的新版本这时候弹。
-pub fn show_pending(window: &mut Window, cx: &mut App) {
+/// 窗口变成激活时（工作区里调，`tabs` 是它开着的标签数：这时工作区正在更新，不能再去读它）：自动检查查到的新版本这时候弹。
+pub fn show_pending(tabs: usize, window: &mut Window, cx: &mut App) {
     if let Some(release) = cx.global_mut::<UpdateState>().pending.take() {
-        announce(release, window, cx);
+        announce(release, tabs, window, cx);
     }
 }
 
 /// 正在手动检查（设置 →「关于」的按钮这时写「检查中…」）。
 pub fn is_checking(cx: &App) -> bool {
     cx.global::<UpdateState>().checking
+}
+
+/// 正在「更新并重启」（设置 →「关于」的更新那一段这时写「更新中…」）。
+pub fn is_installing(cx: &App) -> bool {
+    cx.global::<UpdateState>().installing
+}
+
+/// 这个新版本能不能「更新并重启」：发布里有给 macOS 的包，这个 SSHL 也能自己更新（见 `install::self_updatable`）。
+/// 不能的话只能去发布页下载。
+pub fn can_install(release: &Release) -> bool {
+    release.asset.is_some() && install::self_updatable().is_some()
 }
 
 /// 这次运行里最近一次检查的结果，还没查过是 None。
@@ -254,7 +282,10 @@ pub fn check_now(window: &mut Window, cx: &mut App, report: Report) {
             // 窗口可能最小化或藏起来了：拿出来，不然提示框在看不见的地方
             window.activate_window();
             match result {
-                Outcome::Newer(release) => announce(release, window, cx),
+                Outcome::Newer(release) => {
+                    let tabs = crate::workspace::tab_count(window, cx);
+                    announce(release, tabs, window, cx)
+                }
                 Outcome::UpToDate => prompts::alert_later(
                     window,
                     cx,
@@ -267,22 +298,140 @@ pub fn check_now(window: &mut Window, cx: &mut App, report: Report) {
     .detach();
 }
 
-/// 「SSHL v0.7.6 发布了」：前往下载 = 打开发布页；以后再说（和 Esc）= 这个版本不再自动提醒。
-fn announce(release: Release, window: &mut Window, cx: &mut App) {
-    let options = Options::new(tr!("SSHL {} 发布了", release.tag))
-        .message(tr!("你现在用的是 v{}。到 GitHub 下载新版本，替换「应用程序」里的 SSHL 就行。", current_version()))
-        .confirm(tr!("前往下载"))
-        .cancel(tr!("以后再说"));
+/// 「SSHL v0.7.6 发布了」：更新并重启 = 自己下载、换掉、重新打开（[`install`]）；自己更新不了时是前往下载 = 打开发布页；
+/// 以后再说（和 Esc）= 这个版本不再自动提醒。`tabs` 是开着的标签数（重启时会关掉）。
+fn announce(release: Release, tabs: usize, window: &mut Window, cx: &mut App) {
+    let installable = can_install(&release);
+    let options = if installable {
+        // 开着标签时同 ⌘Q 的确认说清楚：点了就不再问第二次
+        let message = match tabs {
+            0 => tr!("你现在用的是 v{}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL。", current_version()),
+            tabs => tr!(
+                "你现在用的是 v{0}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL；开着的 {1} 个标签会关闭，连着的会话会断开。",
+                current_version(),
+                tabs
+            ),
+        };
+        Options::new(tr!("SSHL {} 发布了", release.tag)).message(message).confirm(tr!("更新并重启"))
+    } else {
+        Options::new(tr!("SSHL {} 发布了", release.tag))
+            .message(tr!("你现在用的是 v{}。到 GitHub 下载新版本，替换「应用程序」里的 SSHL 就行。", current_version()))
+            .confirm(tr!("前往下载"))
+    }
+    .cancel(tr!("以后再说"));
     let answer = prompts::confirm(window, cx, options);
+    let window_handle = window.window_handle();
     cx.spawn(async move |cx| {
-        let download = answer.await.unwrap_or(false);
-        cx.update(|cx| {
-            if download {
-                cx.open_url(&release.url);
-            } else {
-                settings::update(cx, |s| s.skipped_update = release.tag.clone());
+        let go = answer.await.unwrap_or(false);
+        if !go {
+            cx.update(|cx| settings::update(cx, |s| s.skipped_update = release.tag.clone()));
+        } else if installable {
+            let _ = window_handle.update(cx, |_, window, cx| install(release, window, cx));
+        } else {
+            cx.update(|cx| cx.open_url(&release.url));
+        }
+    })
+    .detach();
+}
+
+/// 「更新并重启」：进度框里下载、核对、换掉 SSHL.app（`install::run`，在单独的线程上），成功就退出、由小脚本打开新版
+/// （开着的会话随之断开，提示框里说过了）。取消、失败都不动现在的 SSHL；失败时说原因，可以去发布页下载。
+/// 自己更新不了时直接打开发布页。
+pub fn install(release: Release, window: &mut Window, cx: &mut App) {
+    let (Some(asset), Some(target)) = (release.asset.clone(), install::self_updatable()) else {
+        cx.open_url(&release.url);
+        return;
+    };
+    if std::mem::replace(&mut cx.global_mut::<UpdateState>().installing, true) {
+        return;
+    }
+    cx.refresh_windows();
+    let (progress, cancelled) = prompts::progress(window, cx, Options::new(tr!("正在更新到 {}", release.tag)).message(tr!("正在下载…")));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (steps, mut step_rx) = mpsc::unbounded();
+    let (done, result) = oneshot::channel();
+    let version = release.version;
+    let worker = {
+        let cancel = cancel.clone();
+        let asset = asset.clone();
+        std::thread::Builder::new().name("sshl-install".into()).spawn(move || {
+            let outcome = install::run(target, &asset, version, &cancel, &|step| {
+                let _ = steps.unbounded_send(step);
+            });
+            let _ = done.send(outcome);
+        })
+    };
+    if let Err(error) = worker {
+        prompts::progress_close(window, cx, progress);
+        cx.global_mut::<UpdateState>().installing = false;
+        failed(release, error.to_string(), window, cx);
+        return;
+    }
+    // 进度框里点了取消（或 Esc）：下一步之前停，下载中途杀掉 curl。框是我们自己关的话这里收到的是「发送端没了」，不算取消
+    cx.spawn(async move |_| {
+        if cancelled.await.is_ok() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    })
+    .detach();
+    let window_handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        while let Some(step) = step_rx.next().await {
+            let message = match step {
+                install::Step::Download(bytes) => tr!(
+                    "正在下载 {}%（{} / {}）",
+                    (bytes.min(asset.size) * 100 / asset.size.max(1)),
+                    crate::system_panel::format_bytes(bytes),
+                    crate::system_panel::format_bytes(asset.size)
+                ),
+                install::Step::Verify => tr!("正在核对签名…").to_string(),
+                install::Step::Install => tr!("正在安装…").to_string(),
+            };
+            let fraction = match step {
+                install::Step::Download(bytes) => Some(bytes.min(asset.size) as f32 / asset.size.max(1) as f32),
+                _ => None,
+            };
+            // 开始换包就不能取消了（换到一半停下才麻烦）
+            let cancellable = step != install::Step::Install;
+            cx.update(|cx| prompts::progress_set(cx, progress, message.into(), fraction, cancellable));
+        }
+        let outcome = result.await.unwrap_or_else(|_| Err(install::Failure::Error(tr!("更新的线程没有回音").into())));
+        let _ = window_handle.update(cx, |_, window, cx| {
+            if outcome.is_ok() {
+                // 换好了：退出，小脚本等这个进程退出后打开新版。连小脚本都起不来的话新版本已经装好，退出再打开就是新版
+                match install::relaunch_after_exit(&target.app) {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        prompts::progress_close(window, cx, progress);
+                        cx.global_mut::<UpdateState>().installing = false;
+                        prompts::alert_later(
+                            window,
+                            cx,
+                            Options::new(tr!("新版本已经装好")).message(tr!("没能自动重新打开 SSHL（{}）。退出再打开 SSHL 就是新版本。", error)),
+                        );
+                    }
+                }
+                return;
+            }
+            prompts::progress_close(window, cx, progress);
+            cx.global_mut::<UpdateState>().installing = false;
+            cx.refresh_windows();
+            if let Err(install::Failure::Error(error)) = outcome {
+                failed(release, error, window, cx);
             }
         });
+    })
+    .detach();
+}
+
+/// 更新失败：说原因，可以去发布页手动下载。
+fn failed(release: Release, error: String, window: &mut Window, cx: &mut App) {
+    let options = Options::new(tr!("更新失败")).message(error).confirm(tr!("前往下载")).cancel(tr!("关闭"));
+    let answer = prompts::confirm(window, cx, options);
+    cx.spawn(async move |cx| {
+        if answer.await.unwrap_or(false) {
+            cx.update(|cx| cx.open_url(&release.url));
+        }
     })
     .detach();
 }
@@ -292,7 +441,7 @@ mod tests {
     use super::*;
 
     fn release(tag: &str) -> Release {
-        Release { tag: tag.into(), version: parse_version(tag).unwrap(), url: format!("{RELEASES_PAGE}tag/{tag}") }
+        Release { tag: tag.into(), version: parse_version(tag).unwrap(), url: format!("{RELEASES_PAGE}tag/{tag}"), asset: None }
     }
 
     #[test]
@@ -352,7 +501,16 @@ mod tests {
             "html_url":"https://github.com/qfdk/sshl/releases/tag/v0.7.6","assets":[]}"#;
         assert_eq!(
             parse_latest(json),
-            Some(Release { tag: "v0.7.6".into(), version: (0, 7, 6), url: "https://github.com/qfdk/sshl/releases/tag/v0.7.6".into() })
+            Some(Release { tag: "v0.7.6".into(), version: (0, 7, 6), url: "https://github.com/qfdk/sshl/releases/tag/v0.7.6".into(), asset: None })
+        );
+        let with_zip = json.replace(
+            r#""assets":[]"#,
+            r#""assets":[{"name":"SSHL-v0.7.6-macos.zip","size":12345,"browser_download_url":"https://github.com/qfdk/sshl/releases/download/v0.7.6/SSHL-v0.7.6-macos.zip"}]"#,
+        );
+        assert_eq!(
+            parse_latest(&with_zip).and_then(|release| release.asset),
+            Some(install::Asset { url: "https://github.com/qfdk/sshl/releases/download/v0.7.6/SSHL-v0.7.6-macos.zip".into(), size: 12345 }),
+            "「更新并重启」下载的包"
         );
         let with = |field: &str, value: &str| json.replace(field, value);
         assert_eq!(parse_latest(&with(r#""draft":false"#, r#""draft":true"#)), None);

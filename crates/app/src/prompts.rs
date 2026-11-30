@@ -1,8 +1,10 @@
 //! 应用内提示 / 确认 / 密码框（旧 lib/dialogs.ts 的原生版）。多个请求排队，一个一个显示；
 //! 回车 = 确认（默认按钮），Esc = 取消；最后一个关掉后焦点还给弹出前的地方（多半是终端）。
 //! 弹出时选中默认按钮（画焦点框）；Tab / ⇧Tab 在框里的按钮（和密码框、复选框）之间转、出不了框，空格或回车按下选中的那个（同系统对话框）。
+//! 进度框（`progress`，「更新并重启」用）只有「取消」：回车、空格不会误按到它，Esc 取消；说明和进度条由调用方改，做完了由调用方关掉。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::channel::oneshot;
 use gpui::{
@@ -87,6 +89,9 @@ enum Kind {
     /// 带复选框的确认：回（按了确认，勾了复选框）。
     Check { checked: bool, reply: oneshot::Sender<(bool, bool)> },
     Password { choices: Vec<Choice>, choice_focus: Vec<FocusHandle>, input: Entity<InputState>, reply: oneshot::Sender<Option<PasswordAnswer>> },
+    /// 进度框：`id` 认是哪一个（`progress_set` / `progress_close`），说明在 `options.message` 里随时换。
+    /// `cancellable` 为假时（换包中途）没有「取消」，Esc 也不管用。用户取消时 `cancel` 收到。
+    Progress { id: u64, fraction: Option<f32>, cancellable: bool, cancel: oneshot::Sender<()> },
 }
 
 /// Tab 选中的是哪个按钮。
@@ -177,6 +182,50 @@ pub fn password(
     rx
 }
 
+/// 进度框（标题 + 一行会变的说明 + 进度条 + 「取消」）。返回它的标识和取消的接收端：用户点了取消（或 Esc）时收到；
+/// 调用方用 `progress_close` 关掉时接收端收到的是「发送端没了」，不算取消。
+pub fn progress(window: &mut Window, cx: &mut App, options: Options) -> (u64, oneshot::Receiver<()>) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (cancel, rx) = oneshot::channel();
+    push(window, cx, Request { options, kind: Kind::Progress { id, fraction: None, cancellable: true, cancel } });
+    (id, rx)
+}
+
+/// 改进度框的说明和进度条（`fraction` 0–1，None = 不画进度条）；`cancellable` 为假时去掉「取消」。框已经关了就什么都不做。
+pub fn progress_set(cx: &mut App, id: u64, message: SharedString, fraction: Option<f32>, cancellable: bool) {
+    host(cx).update(cx, |host, cx| {
+        let Some(request) = host.queue.iter_mut().find(|request| request.progress_id() == Some(id)) else { return };
+        request.options.message = Some(message);
+        if let Kind::Progress { fraction: shown, cancellable: can, .. } = &mut request.kind {
+            *shown = fraction.map(|f| f.clamp(0., 1.));
+            *can = cancellable;
+        }
+        cx.notify();
+    });
+}
+
+/// 进度框做完了：关掉它（不算取消）。已经关了（用户取消了）就什么都不做。
+pub fn progress_close(window: &mut Window, cx: &mut App, id: u64) {
+    host(cx).update(cx, |host, cx| {
+        let Some(at) = host.queue.iter().position(|request| request.progress_id() == Some(id)) else { return };
+        host.queue.remove(at);
+        if at == 0 {
+            host.head_removed(window, cx);
+        }
+        cx.notify();
+    });
+}
+
+impl Request {
+    fn progress_id(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Progress { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+
 fn push(window: &mut Window, cx: &mut App, request: Request) {
     let host = host(cx);
     host.update(cx, |host, cx| {
@@ -210,6 +259,11 @@ impl PromptHost {
                 let focus = input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
+            // 进度框没有默认按钮：焦点在框本身上，回车、空格不会误按到「取消」（Tab 才选中它）
+            Kind::Progress { .. } => {
+                self._subscriptions.clear();
+                window.focus(&self.focus, cx);
+            }
             // 焦点直接放在默认按钮上（画焦点框）：一眼看出回车 / 空格按的是它，Tab 从它往下转
             _ => {
                 self._subscriptions.clear();
@@ -238,7 +292,17 @@ impl PromptHost {
                 };
                 let _ = reply.send(answer);
             }
+            Kind::Progress { cancel, .. } => {
+                if !ok {
+                    let _ = cancel.send(());
+                }
+            }
         }
+        self.head_removed(window, cx);
+    }
+
+    /// 排在最前面的框没了（回答了、或者进度框做完了）：焦点给下一个框，都没了就还给弹出前的地方。
+    fn head_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.queue.is_empty() {
             self._subscriptions.clear();
             if let Some(restore) = self.restore.take() {
@@ -273,6 +337,17 @@ impl PromptHost {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        // 进度框：Esc、或者 Tab 选中「取消」后按回车 / 空格，才取消；换包中途（没有「取消」）什么键都不管用
+        if let Some(Kind::Progress { cancellable, .. }) = self.queue.front().map(|request| &request.kind) {
+            if !matches!(key, "escape" | "enter" | "space") {
+                return;
+            }
+            if *cancellable && (key == "escape" || self.cancel_focus.is_focused(window)) {
+                self.settle(false, None, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" {
             self.settle(false, None, window, cx);
             cx.stop_propagation();
@@ -324,6 +399,12 @@ impl Render for PromptHost {
             Kind::Check { checked, .. } => options.checkbox.clone().map(|label| (label, *checked)),
             _ => None,
         };
+        let progress = match &head.kind {
+            Kind::Progress { fraction, cancellable, .. } => Some((*fraction, *cancellable)),
+            _ => None,
+        };
+        let show_cancel = !is_alert && progress.is_none_or(|(_, cancellable)| cancellable);
+        let show_ok = progress.is_none();
         let body = div()
             .on_key_down(cx.listener(Self::key_down))
             .child(
@@ -346,6 +427,17 @@ impl Render for PromptHost {
                                 d.child(div().text_size(px(14.)).text_color(theme::color(ui::MUTED_FOREGROUND)).child(message))
                             }),
                     )
+                    // 同终端右下角传输进度的样子
+                    .when_some(progress.and_then(|(fraction, _)| fraction), |d, fraction| {
+                        d.child(
+                            div()
+                                .h(px(4.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(theme::alpha(ui::PRIMARY, 0.2))
+                                .child(div().h_full().w(gpui::relative(fraction)).bg(theme::color(ui::PRIMARY))),
+                        )
+                    })
                     .when_some(password, |d, (choices, choice_focus, input)| {
                         d.when(!choices.is_empty(), |d| {
                             d.child(
@@ -389,9 +481,9 @@ impl Render for PromptHost {
                         )
                     }),
             )
-            .child(
+            .when(show_cancel || show_ok, |d| d.child(
                 kit::modal_footer()
-                    .when(!is_alert, |f| {
+                    .when(show_cancel, |f| {
                         f.child(
                             kit::ring(kit::button("prompt-cancel", Variant::Outline).track_focus(&self.cancel_focus), cancel_ringed)
                                 .aria_label(options.cancel_label.clone())
@@ -399,17 +491,19 @@ impl Render for PromptHost {
                                 .on_click(cx.listener(|host, _, window, cx| host.settle(false, None, window, cx))),
                         )
                     })
-                    .child(
-                        kit::ring(
-                            kit::button("prompt-ok", if options.destructive { Variant::Destructive } else { Variant::Primary })
-                                .track_focus(&self.ok_focus),
-                            ok_ringed,
+                    .when(show_ok, |f| {
+                        f.child(
+                            kit::ring(
+                                kit::button("prompt-ok", if options.destructive { Variant::Destructive } else { Variant::Primary })
+                                    .track_focus(&self.ok_focus),
+                                ok_ringed,
+                            )
+                            .aria_label(options.confirm_label.clone())
+                            .child(options.confirm_label.clone())
+                            .on_click(cx.listener(|host, _, window, cx| host.settle(true, None, window, cx))),
                         )
-                        .aria_label(options.confirm_label.clone())
-                        .child(options.confirm_label.clone())
-                        .on_click(cx.listener(|host, _, window, cx| host.settle(true, None, window, cx))),
-                    ),
-            )
+                    }),
+            ))
             .focus_trap("prompt-trap", &self.focus);
         kit::modal("prompt", 420., body).into_any_element()
     }
@@ -502,6 +596,42 @@ mod tests {
         cx.simulate_keystrokes("space");
         cx.run_until_parked();
         assert_eq!(answer.try_recv().ok().flatten(), Some(true));
+    }
+
+    /// 进度框：回车、空格不会误取消（更新下载到一半），Esc 取消；Tab 选中「取消」再按回车也取消。
+    /// 做完了由调用方关掉，接收端收到的是「发送端没了」，不是取消；换包中途（不能取消）Esc 不管用。
+    #[gpui::test]
+    fn a_progress_prompt_cancels_only_on_purpose(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let open = |cx: &mut VisualTestContext| cx.update(|_, cx| is_open(cx));
+        let (id, mut cancelled) = cx.update(|window, cx| progress(window, cx, Options::new("正在更新到 v9.9.9")));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter space");
+        cx.run_until_parked();
+        assert!(open(cx), "回车、空格不取消");
+        cx.update(|_, cx| progress_set(cx, id, "正在下载 50%".into(), Some(0.5), true));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(cancelled.try_recv().ok().flatten(), Some(()), "Esc 取消");
+        assert!(!open(cx));
+
+        let (_, mut cancelled) = cx.update(|window, cx| progress(window, cx, Options::new("正在更新到 v9.9.9")));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab enter");
+        cx.run_until_parked();
+        assert_eq!(cancelled.try_recv().ok().flatten(), Some(()), "Tab 选中「取消」再回车");
+
+        let (id, mut cancelled) = cx.update(|window, cx| progress(window, cx, Options::new("正在更新到 v9.9.9")));
+        cx.run_until_parked();
+        cx.update(|_, cx| progress_set(cx, id, "正在安装…".into(), None, false));
+        cx.simulate_keystrokes("escape tab enter");
+        cx.run_until_parked();
+        assert!(open(cx), "换包中途不能取消");
+        cx.update(|window, cx| progress_close(window, cx, id));
+        cx.run_until_parked();
+        assert!(cancelled.try_recv().is_err(), "调用方关掉的不算取消");
+        assert!(!open(cx));
+        assert_eq!(answer(cx, "enter"), Some(true), "关掉之后别的提示框照常");
     }
 
     #[gpui::test]

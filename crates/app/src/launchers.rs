@@ -34,7 +34,7 @@ impl Status {
 }
 
 /// 自己所在的 SSHL.app（`…/SSHL.app/Contents/MacOS/sshl`）。
-fn bundle() -> Option<PathBuf> {
+pub(crate) fn bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe.ancestors().nth(3)?;
     (app.extension()? == "app").then(|| app.to_path_buf())
@@ -184,7 +184,7 @@ fn links_to(link: &Path, script: &Path) -> bool {
 }
 
 /// 用系统的授权框以管理员身份跑一条命令。Ok(false) = 用户点了取消。
-fn as_admin(command: &str) -> Result<bool, String> {
+pub(crate) fn as_admin(command: &str) -> Result<bool, String> {
     let source = format!("do shell script \"{}\" with administrator privileges", command.replace('\\', "\\\\").replace('"', "\\\""));
     let output = Command::new("/usr/bin/osascript").arg("-e").arg(source).output().map_err(|e| e.to_string())?;
     if output.status.success() {
@@ -198,7 +198,7 @@ fn as_admin(command: &str) -> Result<bool, String> {
     Err(stderr.trim().to_string())
 }
 
-fn shell_quote(path: &Path) -> String {
+pub(crate) fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 

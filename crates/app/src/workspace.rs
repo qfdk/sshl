@@ -215,7 +215,7 @@ impl Workspace {
                 }
                 // 切回 SSHL 的这一刻：自动检查查到的新版本这时候弹（正敲着字时弹框会抢走回车，见 update.rs）
                 if window.is_window_active() {
-                    crate::update::show_pending(window, cx);
+                    crate::update::show_pending(this.sessions.len(), window, cx);
                 }
                 if !window.is_window_active() {
                     this.hint_task = None;
@@ -1832,6 +1832,15 @@ fn empty_page_hint(sidebar_collapsed: bool, quick_connect: Option<String>) -> St
         (true, Some(keys)) => tr!("按 {} 快速连接，或新建连接开始使用", keys),
         (true, None) => tr!("新建连接开始使用").into(),
     }
+}
+
+/// 主窗口里开着几个标签（「更新并重启」的提示框里说会关掉几个）。别在工作区自己更新的时候调（会去读它）。
+pub(crate) fn tab_count(window: &Window, cx: &App) -> usize {
+    window
+        .root::<gpui_base::Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).view().clone().downcast::<Workspace>().ok())
+        .map_or(0, |workspace| workspace.read(cx).sessions.len())
 }
 
 /// 退出前要不要问：开着标签时问（返回要说的话），没有标签不问。
