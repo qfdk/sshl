@@ -253,13 +253,16 @@ pub fn link_at(rows: &[Arc<Row>], x: usize, y: usize) -> Option<Link> {
     Some(Link { url: line.text(range.clone()), spans: link_spans(&line.cells[range]) })
 }
 
-/// `(x, y)` 所在的逻辑行（软换行接起来的几行）。
+/// `(x, y)` 所在的逻辑行（软换行接起来的几行）；比对超链接时是整屏（`joined`）。
+#[derive(Default)]
 struct LogicalLine {
     /// 字符（宽字符的占位格跳过）和每个字符所在的格子（行, 列）。
     chars: Vec<char>,
     cells: Vec<(u16, u16)>,
     /// `(x, y)` 那一格是第几个字符。
     at: usize,
+    /// 硬换行接上的地方：下一行的第一个字是第几个（只有 `joined` 有）。网址不跨这里认。
+    breaks: Vec<usize>,
 }
 
 impl LogicalLine {
@@ -275,27 +278,75 @@ impl LogicalLine {
         while last + 1 < rows.len() && rows[last].wrapped {
             last += 1;
         }
-        let mut chars = Vec::new();
-        let mut cells = Vec::new();
+        let mut line = Self::default();
         let mut at = None;
         for (row_y, row) in rows.iter().enumerate().take(last + 1).skip(first) {
-            for (col, cell) in row.cells.iter().enumerate() {
-                let here = (row_y, col) == (y, x);
-                if cell.has(flags::SPACER) {
-                    // 点在宽字符的右半边：算点在这个字上
-                    if here {
-                        at = chars.len().checked_sub(1);
-                    }
-                    continue;
-                }
+            line.push(row_y, row, 0..row.cells.len(), (x, y), &mut at);
+        }
+        line.at = at?;
+        Some(line)
+    }
+
+    /// 整屏的字连成一串，比对超链接用（`swallowed_by`）：软换行同 `at`；程序自己折的行（硬换行）也接上——
+    /// Ink 把放不下的长词硬折到下一行，在下一行重新挂上同一个超链接。接口处上一行行尾和下一行行首（缩进）的空白不算。
+    fn joined(rows: &[Arc<Row>], x: usize, y: usize) -> Option<Self> {
+        if x >= rows.get(y)?.cells.len() {
+            return None;
+        }
+        let blank = |cell: &&Cell| cell.ch == ' ' && cell.extra.is_none() && !cell.has(flags::SPACER);
+        let mut line = Self::default();
+        let mut at = None;
+        for (row_y, row) in rows.iter().enumerate() {
+            let mut from = 0;
+            if row_y > 0 && !rows[row_y - 1].wrapped {
+                line.breaks.push(line.chars.len());
+                from = row.cells.iter().take_while(blank).count();
+            }
+            let to = if row.wrapped { row.cells.len() } else { row.cells.len() - row.cells.iter().rev().take_while(blank).count() };
+            line.push(row_y, row, from..to.max(from), (x, y), &mut at);
+        }
+        line.at = at?;
+        Some(line)
+    }
+
+    /// 把第 `row_y` 行的 `cols` 这几格接到后面；点的那一格 `(x, y)` 在里面就记下它是第几个字。
+    fn push(&mut self, row_y: usize, row: &Row, cols: std::ops::Range<usize>, (x, y): (usize, usize), at: &mut Option<usize>) {
+        for col in cols {
+            let cell = &row.cells[col];
+            let here = (row_y, col) == (y, x);
+            if cell.has(flags::SPACER) {
+                // 点在宽字符的右半边：算点在这个字上
                 if here {
-                    at = Some(chars.len());
+                    *at = self.chars.len().checked_sub(1);
                 }
-                chars.push(cell.ch);
-                cells.push((row_y as u16, col as u16));
+                continue;
+            }
+            if here {
+                *at = Some(self.chars.len());
+            }
+            self.chars.push(cell.ch);
+            self.cells.push((row_y as u16, col as u16));
+        }
+    }
+
+    /// `start` 处是网址开头的话，网址的结尾（不含）。网址不跨硬换行：只在 `start` 所在的那一段里认。
+    fn url_end_at(&self, start: usize) -> Option<usize> {
+        let from = self.breaks.iter().rev().find(|&&at| at <= start).copied().unwrap_or(0);
+        let to = self.breaks.iter().find(|&&at| at > start).copied().unwrap_or(self.chars.len());
+        url_end(&self.chars[from..to], start - from).map(|end| from + end)
+    }
+
+    /// 屏幕上从 `start` 起和 `target` 对得上几个字：比到 `target` 完或者屏幕上的字完；在硬换行处下一行接的不是它
+    /// 也算完（超链接剩下的没显示出来）。别处对不上是 0。
+    fn matching(&self, start: usize, target: &[char]) -> usize {
+        for (i, want) in target.iter().enumerate() {
+            match self.chars.get(start + i) {
+                Some(got) if got == want => {}
+                Some(_) if !self.breaks.contains(&(start + i)) => return 0,
+                _ => return i,
             }
         }
-        Some(Self { chars, cells, at: at? })
+        target.len()
     }
 
     /// 从开头起、开头不在 `at` 后面的网址（字符下标区间），从左到右。
@@ -303,7 +354,7 @@ impl LogicalLine {
         let mut start = 0;
         std::iter::from_fn(move || {
             while start <= self.at {
-                match url_end(&self.chars, start) {
+                match self.url_end_at(start) {
                     Some(end) => {
                         let range = start..end;
                         start = end;
@@ -325,24 +376,26 @@ impl LogicalLine {
         self.chars[range].iter().collect()
     }
 
-    /// 程序给网址挂的超链接把后面紧跟着的标点和字也括了进去：返回屏幕上的那个网址（按住 ⌘ 时画下划线的那段）。
+    /// 程序给网址挂的超链接把后面紧跟着的标点和字也括了进去：返回网址。
     /// Claude Code 给回复里的网址自动挂超链接，一直括到下一个空白；中文句子里网址后面直接接「，」「。」、不留空格，
     /// 超链接就成了 `https://a.net，我先用接口确认数字…`，浏览器把整串当成域名，开出来是 `xn--net,,-…` 这样的乱码。
-    /// 认法：超链接 = 屏幕上的一个网址 + 屏幕上紧跟在它后面的字，多出来的那段从标点 / 空白开头，点的那一格落在这一段里
+    /// 认法：超链接 = 网址 + 从标点 / 空白开头的一段字，屏幕上从一个网址开始显示的正是它，点的那一格落在里面
     /// （点在网址后面被括进去的字上也开网址）。多出来的从字开头的不算：路径里直接写中文的网址（维基百科），
-    /// 屏幕上只认得出中文前面那段，照旧开超链接。程序自己折行时超链接接着下一行，只比屏幕上这一行有的那部分。
+    /// 屏幕上只认得出中文前面那段，照旧开超链接。在 `joined` 的整屏上比：程序自己折行时超链接接着下一行，
+    /// 网址本身也可能被折成两截；超链接剩下的没显示出来就只比显示出来的。网址的主机要整个在它开头那一行上，
+    /// 不然那一行上看到的是另一个站（折在主机中间的照旧按超链接、先问）。
     fn swallowed_by(&self, target: &str) -> Option<String> {
         let target: Vec<char> = target.chars().collect();
-        let mut shown_end = self.chars.len();
-        while shown_end > 0 && self.chars[shown_end - 1] == ' ' {
-            shown_end -= 1;
+        let url = url_end(&target, 0)?;
+        if !target.get(url).is_some_and(|c| !c.is_alphanumeric()) {
+            return None;
         }
+        let url_text: String = target[..url].iter().collect();
+        let host = link_host(&url_text)?;
         self.urls_from_start().find_map(|range| {
-            let extra = target.strip_prefix(&self.chars[range.clone()])?;
-            let after = self.chars.get(range.end..shown_end).unwrap_or_default();
-            let overlap = extra.len().min(after.len());
-            let swallowed = extra.first().is_some_and(|c| !c.is_alphanumeric()) && overlap > 0 && extra[..overlap] == after[..overlap];
-            (swallowed && self.at < range.end + overlap).then(|| self.text(range))
+            let matched = self.matching(range.start, &target);
+            let swallowed = matched > url && self.at < range.start + matched && link_host(&self.text(range)).as_ref() == Some(&host);
+            swallowed.then(|| url_text.clone())
         })
     }
 }
@@ -448,12 +501,11 @@ pub enum LinkClick {
 /// 有超链接时以它为准（程序明说的目标，显示的字可能是截断的网址），显示的是一个站、指向另一个站时先问（`disguised`）；
 /// 超链接把网址后面的标点和字也括进去了的，打开屏幕上的网址（`LogicalLine::swallowed_by`）。只开 `openable` 的由打开的地方管。
 pub fn link_click(rows: &[Arc<Row>], x: usize, y: usize, hyperlink: Option<String>) -> Option<LinkClick> {
-    let line = LogicalLine::at(rows, x, y);
-    let shown = line.as_ref().and_then(|line| Some(line.text(line.url_at()?)));
+    let shown = LogicalLine::at(rows, x, y).and_then(|line| Some(line.text(line.url_at()?)));
     let Some(target) = hyperlink else {
         return shown.map(LinkClick::Open);
     };
-    if let Some(url) = line.as_ref().and_then(|line| line.swallowed_by(&target)) {
+    if let Some(url) = LogicalLine::joined(rows, x, y).and_then(|line| line.swallowed_by(&target)) {
         return Some(LinkClick::Open(url));
     }
     Some(match shown {
@@ -868,6 +920,28 @@ mod tests {
         // 英文里网址后面接的是别的标点
         let lines = [("docs: https://a.io/x—see below", false)];
         assert_eq!(click(&lines, 8, 0, Some("https://a.io/x—see")), open("https://a.io/x"));
+    }
+
+    /// Ink 把放不下的长词硬折到下一行，在下一行重新挂上超链接（Claude Code 的回复，续行前面缩进两格）：
+    /// 点下一行被括进去的字也开屏幕上的网址；网址本身被折成两截时开整个网址，不带后面的字。
+    #[test]
+    fn a_swallowing_hyperlink_broken_onto_the_next_row_still_opens_the_url() {
+        let target = "https://dkb-test.nuxman.net，我先用接口确认数字，然后在你的浏览器里打开看看。";
+        let url = open("https://dkb-test.nuxman.net");
+        let lines = [("⏺ 门户地址是 https://dkb-test.nuxman.net，我先用接口", false), ("  确认数字，然后在你的浏览器里打开看看。", false)];
+        assert_eq!(click(&lines, 5, 1, Some(target)), url, "下一行被括进去的字");
+        assert_eq!(click(&lines, 10, 0, Some(target)), url, "网址");
+        let target = "https://docs.google.com/document/d/1AbCd/edit，你看一下。";
+        let url = open("https://docs.google.com/document/d/1AbCd/edit");
+        let lines = [("⏺ 文档在 https://docs.google.com/document/d/1Ab", false), ("  Cd/edit，你看一下。", false)];
+        assert_eq!(click(&lines, 10, 0, Some(target)), url, "网址的前一截");
+        assert_eq!(click(&lines, 3, 1, Some(target)), url, "网址的后一截");
+        assert_eq!(click(&lines, 10, 1, Some(target)), url, "后面被括进去的字");
+        // 折在主机中间：开头那一行看到的是另一个站，照旧先问
+        let target = "https://github.com.evil.example/x，看";
+        let lines = [("⏺ 见 https://github.com", false), ("  .evil.example/x，看", false)];
+        let confirm = Some(LinkClick::Confirm { shown: "https://github.com".into(), target: target.into() });
+        assert_eq!(click(&lines, 6, 0, Some(target)), confirm);
     }
 
     /// 只有超链接多出来的那段正是屏幕上紧跟着的字、而且从标点开头时才算括多了；别的照旧以超链接为准。
