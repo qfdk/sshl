@@ -223,7 +223,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   自己更新不了（开发版 / ad-hoc 签名的包没有 Team ID、不在 .app 里、App Translocation）时按钮照旧是「前往下载」；更新失败说原因，可以去发布页。
   `install::self_updatable` 第一次要跑 codesign，在检查更新的线程上先问好。测试口开着时只记日志 `relaunch: …`、不真的打开新版。
   端到端测法：把发布包拷一份、换上 devhook 的二进制、用 Developer ID 重签（`scripts/sign.sh`），`SSHL_DEV_VERSION=0.7.9` 起它，测试口 `check-update` 后回车。
-  deploy.sh 装的包带自定义图标，自己更新后图标换回包里的（发布包没有自定义图标）。
+  deploy.sh 装的包带访达自定义图标（绕开系统渲染的光环），发布包没有：换包前把它带到新包上（`install::carry_custom_icon`：包里的 `Icon\r` 连资源分支一起拷，
+  目录 FinderInfo 只置「有自定义图标」那一位），放在核对签名之后——带自定义图标的包过不了 `codesign --verify --strict`。
   查 GitHub Releases 的 latest（只有正式版），用系统的 `/usr/bin/curl` 在单独的线程上请求（15 秒超时，照用户的代理环境变量走；
   不为一次请求引入 HTTP / TLS 依赖）。自动：打开 SSHL 时查一次（用户：「不是每天检查一次，打开的时候检查不就好了」）——启动，
   和关窗口后再回来（点程序坞、⌘Tab，`Workspace::reopened`，进程常驻，这也是打开）；窗口出来两秒后在后台查，不在启动路径上；离上次自动检查不满一小时不再查（`due`）。

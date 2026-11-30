@@ -131,6 +131,9 @@ pub fn run(target: &Updatable, asset: &Asset, version: Version, cancel: &AtomicB
             return Err(Failure::Cancelled);
         }
         report(Step::Install);
+        if let Err(error) = carry_custom_icon(&target.app, &new) {
+            tracing::warn!("custom icon not carried over: {error}");
+        }
         replace(&target.app, &new)?;
         Ok(())
     })();
@@ -296,9 +299,44 @@ fn replace(current: &Path, new: &Path) -> Result<(), String> {
 }
 
 fn writable(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    let Some(path) = c_path(dir) else { return false };
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+fn c_path(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// 目录的访达信息里 fdFlags（第 8、9 字节，大端）的 kHasCustomIcon（0x0400）：「有自定义图标」。
+const HAS_CUSTOM_ICON: u8 = 0x04;
+const FINDER_INFO: &std::ffi::CStr = c"com.apple.FinderInfo";
+
+/// 装好的 SSHL 上有访达自定义图标（deploy.sh 设的，绕开系统给深色圆角底渲染的那圈光环）就带到新版本上：
+/// 发布包里没有，不带的话更新后又是系统渲染的那个。只带图标本身：包里的 `Icon\r`（图标在它的资源分支里，
+/// 复制时扩展属性一起拷）和目录上「有自定义图标」那一位。在核对签名之后做（`codesign --strict` 不认包里的这些东西），
+/// 之后 ditto 换包时照样带着。
+fn carry_custom_icon(current: &Path, new: &Path) -> io::Result<()> {
+    let icon = current.join("Icon\r");
+    let custom = finder_info(current).is_some_and(|info| info[8] & HAS_CUSTOM_ICON != 0);
+    if !custom || !icon.is_file() {
+        return Ok(());
+    }
+    std::fs::copy(&icon, new.join("Icon\r"))?;
+    let mut info = finder_info(new).unwrap_or([0; 32]);
+    info[8] |= HAS_CUSTOM_ICON;
+    let path = c_path(new).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    match unsafe { libc::setxattr(path.as_ptr(), FINDER_INFO.as_ptr(), info.as_ptr().cast(), info.len(), 0, 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn finder_info(path: &Path) -> Option<[u8; 32]> {
+    let path = c_path(path)?;
+    let mut info = [0u8; 32];
+    let read = unsafe { libc::getxattr(path.as_ptr(), FINDER_INFO.as_ptr(), info.as_mut_ptr().cast(), info.len(), 0, 0) };
+    (read == 32).then_some(info)
 }
 
 /// 同 [`replace`]，在系统的授权框里以管理员身份做。点了取消算失败（没有换）。
@@ -449,6 +487,62 @@ drwxr-xr-x  2.1 unx        0 bx stor 26-Nov-25 09:28 SSHL.app/Contents/\n\
         assert_eq!(std::fs::read_to_string(current.join("Contents/MacOS/sshl")).unwrap(), "old");
         let left: Vec<_> = std::fs::read_dir(dir.join("Applications")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(left, ["SSHL.app"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+        let (path, name) = (c_path(path).unwrap(), std::ffi::CString::new(name).unwrap());
+        assert_eq!(unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) }, 0);
+    }
+
+    fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        let output = Command::new("/usr/bin/xattr").args(["-px", name]).arg(path).output().unwrap();
+        output.status.success().then(|| {
+            let hex: String = String::from_utf8_lossy(&output.stdout).split_whitespace().collect();
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+        })
+    }
+
+    /// deploy.sh 给装好的 SSHL 设了访达自定义图标：更新后新版本上还是它（包里的 Icon\r 带着资源分支、目录上「有自定义图标」那一位），
+    /// 不会换回系统渲染的那个。
+    #[test]
+    fn the_custom_icon_survives_the_update() {
+        let dir = scratch("icon");
+        let current = dir.join("Applications/SSHL.app");
+        let new = dir.join("cache/new/SSHL.app");
+        fake_app(&current, "old");
+        fake_app(&new, "new");
+        let fork: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(current.join("Icon\r"), b"").unwrap();
+        set_xattr(&current.join("Icon\r"), "com.apple.ResourceFork", &fork);
+        let mut info = [0u8; 32];
+        info[8] = 0x04;
+        info[10] = 0x12;
+        set_xattr(&current, "com.apple.FinderInfo", &info);
+
+        carry_custom_icon(&current, &new).unwrap();
+        replace(&current, &new).unwrap();
+
+        assert_eq!(std::fs::read_to_string(current.join("Contents/MacOS/sshl")).unwrap(), "new");
+        assert_eq!(get_xattr(&current.join("Icon\r"), "com.apple.ResourceFork"), Some(fork), "图标原样带过来");
+        let flags = get_xattr(&current, "com.apple.FinderInfo").expect("目录上有 FinderInfo");
+        assert_eq!(flags[8] & 0x04, 0x04, "「有自定义图标」那一位");
+        assert_eq!(flags[10], 0, "只带图标那一位，不抄旧包的别的访达信息");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没设自定义图标（发布包装的）：新版本上也不多出图标文件和标记。
+    #[test]
+    fn no_custom_icon_is_added_when_there_was_none() {
+        let dir = scratch("no-icon");
+        let current = dir.join("Applications/SSHL.app");
+        let new = dir.join("cache/new/SSHL.app");
+        fake_app(&current, "old");
+        fake_app(&new, "new");
+        std::fs::write(current.join("Icon\r"), b"").unwrap();
+        carry_custom_icon(&current, &new).unwrap();
+        assert!(!new.join("Icon\r").exists(), "目录上没有那一位：留下的 Icon\\r 不算自定义图标");
+        assert_eq!(get_xattr(&new, "com.apple.FinderInfo"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
