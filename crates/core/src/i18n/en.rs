@@ -17,6 +17,10 @@ pub const TABLE: super::Table = &[
     ),
     ("服务器给出了不合法的文件名：{}", "The server sent an invalid file name: {}"),
     ("「{}」已被占用，请换一个名字。", "“{}” is already taken. Please choose a different name."),
+    (
+        "主密钥文件 {} 已损坏（{} 字节，应为 32 字节），保存的密码解不开。把它移走后会生成新的密钥，密码要重新保存。",
+        "The master key file {} is damaged ({} bytes instead of 32), so saved passwords can't be decrypted. Move it away and a new key will be created; passwords will need to be saved again.",
+    ),
     ("命令不能为空", "The command can't be empty"),
     ("账号名不能为空", "The account name can't be empty"),
     ("需要 {} 的密码", "The password for {} is required"),
