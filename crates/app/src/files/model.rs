@@ -228,45 +228,53 @@ pub fn format_date(millis: Option<u64>) -> String {
     )
 }
 
+/// 模式位 → 八进制。有 setuid / setgid / sticky（`ls` 里的 s、t）时写成四位（1777、4755），不然三位：
+/// 改权限的框从这个值开始改，「应用」时特殊位跟着带过去。以前只取后三位，/tmp 这类 1777 的目录一个字不改点「应用」
+/// 也跑 chmod 777，sticky 位就没了。
 pub fn format_permissions(mode: Option<u32>) -> String {
     match mode {
         Some(mode) if mode != 0 => {
-            let octal = format!("{mode:o}");
-            octal[octal.len().saturating_sub(3)..].to_string()
+            let bits = mode & 0o7777;
+            if bits > 0o777 { format!("{bits:04o}") } else { format!("{bits:03o}") }
         }
         _ => "-".into(),
     }
 }
 
+/// 三位（rwx）或四位（第一位是 setuid 4 / setgid 2 / sticky 1）八进制。
 pub fn valid_octal(value: &str) -> bool {
-    value.len() == 3 && value.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    matches!(value.len(), 3 | 4) && value.bytes().all(|b| (b'0'..=b'7').contains(&b))
 }
 
-/// 八进制 → `rwxr-xr-x`；不合法时 `Invalid`。
+/// 八进制 → `rwxr-xr-x`（同 `ls -l`：setuid / setgid 画在所有者 / 组的 x 上是 s，sticky 画在其他用户的 x 上是 t，
+/// 底下没有 x 时大写）；不合法时 `Invalid`。
 pub fn readable_permissions(octal: &str) -> String {
-    if !valid_octal(octal) {
+    let Some(mode) = valid_octal(octal).then(|| u32::from_str_radix(octal, 8).ok()).flatten() else {
         return "Invalid".into();
-    }
-    octal
-        .bytes()
-        .map(|digit| {
-            let v = digit - b'0';
-            format!(
-                "{}{}{}",
-                if v & 4 != 0 { 'r' } else { '-' },
-                if v & 2 != 0 { 'w' } else { '-' },
-                if v & 1 != 0 { 'x' } else { '-' }
-            )
+    };
+    [(0o4000, 's'), (0o2000, 's'), (0o1000, 't')]
+        .into_iter()
+        .enumerate()
+        .map(|(group, (special, mark))| {
+            let v = (mode >> (6 - group * 3)) & 7;
+            let x = match (mode & special != 0, v & 1 != 0) {
+                (true, true) => mark,
+                (true, false) => mark.to_ascii_uppercase(),
+                (false, true) => 'x',
+                (false, false) => '-',
+            };
+            format!("{}{}{x}", if v & 4 != 0 { 'r' } else { '-' }, if v & 2 != 0 { 'w' } else { '-' })
         })
         .collect()
 }
 
+/// 九个勾（所有者 / 组 / 其他用户的读写执行）：看后三位。
 pub fn permissions_to_checks(octal: &str) -> [bool; 9] {
     let mut checks = [false; 9];
     if !valid_octal(octal) {
         return checks;
     }
-    for (group, digit) in octal.bytes().enumerate() {
+    for (group, digit) in octal.bytes().skip(octal.len() - 3).enumerate() {
         let v = digit - b'0';
         checks[group * 3] = v & 4 != 0;
         checks[group * 3 + 1] = v & 2 != 0;
@@ -275,13 +283,15 @@ pub fn permissions_to_checks(octal: &str) -> [bool; 9] {
     checks
 }
 
-pub fn checks_to_permissions(checks: &[bool; 9]) -> String {
-    (0..3)
+/// 九个勾 → 八进制。`current` 是框里原来的值：四位的（带特殊位）第一位照留，点勾不会把 setuid / sticky 去掉。
+pub fn checks_to_permissions(checks: &[bool; 9], current: &str) -> String {
+    let rwx: String = (0..3)
         .map(|group| {
             let v = u8::from(checks[group * 3]) * 4 + u8::from(checks[group * 3 + 1]) * 2 + u8::from(checks[group * 3 + 2]);
             char::from(b'0' + v)
         })
-        .collect()
+        .collect();
+    if current.len() == 4 && valid_octal(current) { format!("{}{rwx}", &current[..1]) } else { rwx }
 }
 
 /// 最近用过的目录列表缓存（LRU），切回刚看过的目录先显示缓存、后台再刷新。
@@ -441,8 +451,31 @@ mod tests {
         assert_eq!(readable_permissions("78"), "Invalid");
         let checks = permissions_to_checks("640");
         assert_eq!(checks, [true, true, false, true, false, false, false, false, false]);
-        assert_eq!(checks_to_permissions(&checks), "640");
+        assert_eq!(checks_to_permissions(&checks, "640"), "640");
         assert_eq!(permissions_to_checks("9x"), [false; 9]);
+    }
+
+    /// setuid / setgid / sticky（四位数的第一位）要一路带着：以前框里只有后三位，1777 的目录一个字不改点「应用」
+    /// 就跑 chmod 777、sticky 位没了；4755 的程序改成 751 也丢了 setuid。
+    #[test]
+    fn special_permission_bits_are_carried_through() {
+        assert_eq!(format_permissions(Some(0o41777)), "1777");
+        assert_eq!(format_permissions(Some(0o104755)), "4755");
+        assert_eq!(format_permissions(Some(0o42775)), "2775");
+        assert!(valid_octal("1777") && valid_octal("0755"));
+        assert!(!valid_octal("17777") && !valid_octal("8755") && !valid_octal("75"));
+        assert_eq!(readable_permissions("1777"), "rwxrwxrwt");
+        assert_eq!(readable_permissions("1776"), "rwxrwxrwT");
+        assert_eq!(readable_permissions("4755"), "rwsr-xr-x");
+        assert_eq!(readable_permissions("4644"), "rwSr--r--");
+        assert_eq!(readable_permissions("2770"), "rwxrws---");
+        assert_eq!(readable_permissions("0755"), "rwxr-xr-x");
+        assert_eq!(permissions_to_checks("1777"), [true; 9]);
+        // 点掉「其他用户执行」：特殊位照留
+        let mut checks = permissions_to_checks("4755");
+        checks[8] = false;
+        assert_eq!(checks_to_permissions(&checks, "4755"), "4754");
+        assert_eq!(checks_to_permissions(&checks, "755"), "754");
     }
 
     #[test]

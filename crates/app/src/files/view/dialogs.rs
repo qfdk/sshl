@@ -70,7 +70,8 @@ impl FileManager {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
             if let (InputEvent::Change, Some(dialog)) = (event, this.permission.as_mut()) {
-                dialog.value = input.read(cx).value().trim().chars().take(3).collect();
+                // 四位：第一位是 setuid / setgid / sticky
+                dialog.value = input.read(cx).value().trim().chars().take(4).collect();
                 dialog.checks = permissions_to_checks(&dialog.value);
                 cx.notify();
             }
@@ -115,7 +116,7 @@ impl FileManager {
         let Some(dialog) = self.permission.as_mut() else { return };
         let mut checks = dialog.checks;
         checks[index] = !checks[index];
-        let value = checks_to_permissions(&checks);
+        let value = checks_to_permissions(&checks, &dialog.value);
         self.set_permission_value(value, window, cx);
     }
 
