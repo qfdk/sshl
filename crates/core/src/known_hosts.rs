@@ -78,6 +78,20 @@ fn names_host(pattern: &str, field: &str) -> bool {
     })
 }
 
+/// 密钥类型（known_hosts 的第二栏，同 OpenSSH）：RSA 的是 `ssh-rsa`。russh 的 name() 给的是这次握手协商的签名算法
+/// （rsa-sha2-256 / rsa-sha2-512），同一把 RSA 密钥每次可能不一样，记成那个的话 [`records_algorithm`] 认不出。
+fn key_type(key: &PublicKey) -> &'static str {
+    match key {
+        PublicKey::RSA { .. } => "ssh-rsa",
+        _ => key.name(),
+    }
+}
+
+/// 记录里的密钥类型：以前的版本把 RSA 记成了签名算法 `rsa-sha2-*`，按 `ssh-rsa` 认。
+fn recorded_kind(kind: &str) -> String {
+    if kind.starts_with("rsa-sha2-") { "ssh-rsa".into() } else { kind.into() }
+}
+
 /// 一份记录里这台主机的各行：(密钥类型, base64 的密钥)。`@revoked` / `@cert-authority` 行不算。
 fn records(host: &str, port: u16, path: &Path) -> Vec<(String, String)> {
     let Ok(content) = fs::read_to_string(path) else { return Vec::new() };
@@ -87,7 +101,7 @@ fn records(host: &str, port: u16, path: &Path) -> Vec<(String, String)> {
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let (hosts, kind, key) = (parts.next()?, parts.next()?, parts.next()?);
-            (!hosts.starts_with(['#', '@']) && names_host(hosts, &field)).then(|| (kind.to_string(), key.to_string()))
+            (!hosts.starts_with(['#', '@']) && names_host(hosts, &field)).then(|| (recorded_kind(kind), key.to_string()))
         })
         .collect()
 }
@@ -144,14 +158,14 @@ pub fn question(host: &str, port: u16, key: &PublicKey, changed: bool) -> HostKe
     HostKeyQuestion {
         host: host.to_string(),
         port,
-        key_type: key.name().to_string(),
+        key_type: key_type(key).to_string(),
         fingerprint: format!("SHA256:{}", key.fingerprint()),
         changed,
     }
 }
 
 fn entry(field: &str, key: &PublicKey) -> String {
-    format!("{field} {} {}\n", key.name(), key.public_key_base64())
+    format!("{field} {} {}\n", key_type(key), key.public_key_base64())
 }
 
 fn host_field(host: &str, port: u16) -> String {
@@ -170,7 +184,7 @@ pub fn trust(host: &str, port: u16, key: &PublicKey, ours: &Path) -> std::io::Re
         .filter(|line| {
             let mut parts = line.split_whitespace();
             let (Some(hosts), Some(kind)) = (parts.next(), parts.next()) else { return true };
-            !(hosts.split(',').any(|h| h == field) && kind == key.name())
+            !(hosts.split(',').any(|h| h == field) && recorded_kind(kind) == key_type(key))
         })
         .collect();
     let mut content = kept.join("\n");
@@ -322,6 +336,32 @@ mod tests {
         assert_eq!(recorded, ["ecdsa-sha2-nistp256", "ssh-ed25519", "ssh-rsa"]);
         assert!(records_algorithm(&recorded, "rsa-sha2-512") && records_algorithm(&recorded, "ssh-ed25519"));
         assert!(!records_algorithm(&recorded, "ecdsa-sha2-nistp521"));
+    }
+
+    /// RSA 主机密钥记成密钥类型 `ssh-rsa`（同 OpenSSH）。russh 的 name() 给的是这次握手协商的签名算法（rsa-sha2-512）：
+    /// 记成那个的话下次握手 RSA 排不到前面，服务器先给 ed25519，就被当成「密钥变了」。以前记下的 rsa-sha2-* 行照 ssh-rsa 认。
+    #[test]
+    fn rsa_host_keys_are_recorded_as_ssh_rsa() {
+        use russh_keys::key::{parse_public_key, SignatureHash};
+        let dir = Dir::new();
+        let ours = dir.0.join("known_hosts");
+        let rsa = KeyPair::generate_rsa(2048, SignatureHash::SHA2_512).unwrap().clone_public_key().unwrap();
+        assert_eq!(rsa.name(), "rsa-sha2-512", "前提");
+        trust("rsa.example", 22, &rsa, &ours).unwrap();
+        let recorded = recorded_types("rsa.example", 22, &ours, None);
+        assert_eq!(recorded, ["ssh-rsa"]);
+        assert!(records_algorithm(&recorded, "rsa-sha2-512") && records_algorithm(&recorded, "rsa-sha2-256"));
+        assert_eq!(question("rsa.example", 22, &rsa, false).key_type, "ssh-rsa");
+        // 下次协商成 rsa-sha2-256：还是同一把；再确认一次也只留一行
+        let same = parse_public_key(&rsa.public_key_bytes(), Some(SignatureHash::SHA2_256)).unwrap();
+        assert_eq!(verdict("rsa.example", 22, &same, &ours, None), Verdict::Known);
+        trust("rsa.example", 22, &same, &ours).unwrap();
+        assert_eq!(fs::read_to_string(&ours).unwrap().lines().count(), 1);
+        // 以前记下的 `rsa-sha2-512 AAAA…`：照 ssh-rsa 认，再确认时换成 ssh-rsa 的那行
+        fs::write(&ours, format!("old.example rsa-sha2-512 {}\n", rsa.public_key_base64())).unwrap();
+        assert!(records_algorithm(&recorded_types("old.example", 22, &ours, None), "rsa-sha2-512"));
+        trust("old.example", 22, &rsa, &ours).unwrap();
+        assert_eq!(fs::read_to_string(&ours).unwrap(), format!("old.example ssh-rsa {}\n", rsa.public_key_base64()));
     }
 
     #[test]
