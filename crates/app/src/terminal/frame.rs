@@ -384,6 +384,8 @@ impl LogicalLine {
     /// 屏幕上只认得出中文前面那段，照旧开超链接。在 `joined` 的整屏上比：程序自己折行时超链接接着下一行，
     /// 网址本身也可能被折成两截；超链接剩下的没显示出来就只比显示出来的。网址的主机要整个在它开头那一行上，
     /// 不然那一行上看到的是另一个站（折在主机中间的照旧按超链接、先问）。
+    /// 括进去的字里还有别的网址（「官网https://a.net，文档https://docs.a.net。」整句一个超链接），点在它上面开它：
+    /// ⌘ 悬停时下划线画的就是它。
     fn swallowed_by(&self, target: &str) -> Option<String> {
         let target: Vec<char> = target.chars().collect();
         let url = url_end(&target, 0)?;
@@ -394,8 +396,11 @@ impl LogicalLine {
         let host = link_host(&url_text)?;
         self.urls_from_start().find_map(|range| {
             let matched = self.matching(range.start, &target);
-            let swallowed = matched > url && self.at < range.start + matched && link_host(&self.text(range)).as_ref() == Some(&host);
-            swallowed.then(|| url_text.clone())
+            let swallowed = matched > url && self.at < range.start + matched && link_host(&self.text(range.clone())).as_ref() == Some(&host);
+            swallowed.then(|| match self.url_at() {
+                Some(clicked) if clicked.start > range.start => self.text(clicked),
+                _ => url_text.clone(),
+            })
         })
     }
 }
@@ -942,6 +947,20 @@ mod tests {
         let lines = [("⏺ 见 https://github.com", false), ("  .evil.example/x，看", false)];
         let confirm = Some(LinkClick::Confirm { shown: "https://github.com".into(), target: target.into() });
         assert_eq!(click(&lines, 6, 0, Some(target)), confirm);
+    }
+
+    /// 一句话里两个网址，超链接从第一个一直括到句尾（Claude Code 括到下一个空白）：⌘ 悬停第二个网址时下划线画在它上面，
+    /// 点下去开的也要是它，不是第一个。
+    #[test]
+    fn a_second_url_inside_a_swallowing_hyperlink_opens_itself() {
+        let target = "https://x.com，文档https://docs.x.com。";
+        let lines = [("官网https://x.com，文档https://docs.x.com。", false)];
+        // 「官网」占 0、1，第一个网址 2–14，「，文档」15–17，第二个网址 18–35，「。」36
+        assert_eq!(link(&lines, 20, 0).unwrap().0, "https://docs.x.com", "悬停时下划线在第二个网址上");
+        assert_eq!(click(&lines, 20, 0, Some(target)), open("https://docs.x.com"), "点第二个网址");
+        assert_eq!(click(&lines, 35, 0, Some(target)), open("https://docs.x.com"));
+        assert_eq!(click(&lines, 3, 0, Some(target)), open("https://x.com"), "点第一个网址");
+        assert_eq!(click(&lines, 16, 0, Some(target)), open("https://x.com"), "两个网址中间被括进去的字");
     }
 
     /// 只有超链接多出来的那段正是屏幕上紧跟着的字、而且从标点开头时才算括多了；别的照旧以超链接为准。
