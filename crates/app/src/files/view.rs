@@ -60,7 +60,7 @@ use dialogs::{NewFolderDialog, PermissionDialog};
 use dragging::DragState;
 use open::OpenedFile;
 use rename::RenameState;
-use transfer::{Job, WaitingUpload};
+use transfer::{Finished, Job, WaitingUpload};
 
 /// 文件管理用的会话：切会话 / 断开时由工作区设置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,8 +233,8 @@ pub struct FileManager {
     queue: VecDeque<Job>,
     /// 队列在跑。
     worker: bool,
-    /// 这一轮（队列从空到空）传完了几个：传完的提示说「3 个已上传到 …」。
-    finished: usize,
+    /// 这一轮（队列从空到空）连着传完的同一批有几个：传完的提示说「3 个已上传到 …」。
+    finished: Finished,
     /// 这一轮里同名冲突勾了「后面也这样」：Some(true) 都覆盖，Some(false) 都跳过。
     on_conflict: Option<bool>,
     /// 正在传的那一个的停止开关；None = 没在传。
@@ -314,7 +314,7 @@ impl FileManager {
             after_sync: Vec::new(),
             queue: VecDeque::new(),
             worker: false,
-            finished: 0,
+            finished: Finished::default(),
             on_conflict: None,
             current: None,
             speed: SpeedMeter::default(),

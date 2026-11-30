@@ -108,7 +108,7 @@ impl FileManager {
             return;
         }
         self.worker = true;
-        self.finished = 0;
+        self.finished = Finished::default();
         self.on_conflict = None;
         cx.spawn_in(window, async move |this, cx| {
             // 取下一个和「队列空了就停」在同一次 update 里：中间不会有新加的任务被漏掉
@@ -316,8 +316,33 @@ pub(super) async fn destination_exists(session: &FileSession, op: Op, destinatio
     }
 }
 
+/// 这一轮传完了几个（传完的提示说「3 个已上传到 …」）。只数连着的同一批：同是上传或下载、落在同一个目录
+/// （上传还要是同一台服务器），换了就从 1 重新数：提示说的是「几个已上传 / 下载到这个目录」，别把别的算进来。
+#[derive(Default)]
+pub(super) struct Finished {
+    /// （是不是上传，上传到的会话，落在的目录）。
+    batch: Option<(bool, String, String)>,
+    count: usize,
+}
+
+impl Finished {
+    /// 又传完一个，返回提示里该说的个数。
+    pub(super) fn add(&mut self, op: Op, session_id: &str, destination: &str) -> usize {
+        let upload = op.is_upload();
+        // 下载都落在本机：从哪台服务器下的都算同一批
+        let session = if upload { session_id.to_string() } else { String::new() };
+        let batch = (upload, session, parent_path(destination, op.target_side()));
+        if self.batch.as_ref() != Some(&batch) {
+            self.batch = Some(batch);
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count
+    }
+}
+
 /// 传完的提示写明落在哪个目录：从终端拖文件上传时，看这一句就知道传到哪了。
-/// 一次排了好几个时说一共几个（`count` = 这一轮传完的个数，含这一个）。
+/// 一次排了好几个时说一共几个（`count` = 同一批传完的个数，含这一个，见 `Finished`）。
 pub(super) fn finished_message(op: Op, destination: &str, count: usize) -> String {
     let place = parent_path(destination, op.target_side());
     match (op.is_upload(), count > 1) {
@@ -398,8 +423,8 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
         this.current = None;
         match &finished {
             Outcome::Ok => {
-                this.finished += 1;
-                this.status = TransferStatus::show(100, finished_message(op, &destination_for_message, this.finished));
+                let count = this.finished.add(op, &session.session_id, &destination_for_message);
+                this.status = TransferStatus::show(100, finished_message(op, &destination_for_message, count));
                 this.transfer_finished(op, window, cx);
             }
             // 用户在 sudo 确认或密码框里取消：不算失败，不弹报错
@@ -531,7 +556,7 @@ pub(super) async fn ask_password(cx: &mut AsyncWindowContext, options: Options, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Op, conflict_text, finished_message};
+    use super::{Finished, Op, conflict_text, finished_message};
 
     #[test]
     fn finished_transfers_say_where_the_file_went() {
@@ -539,6 +564,25 @@ mod tests {
         assert_eq!(finished_message(Op::UploadDir, "/srv/app", 1), "app 已上传到 /srv");
         assert_eq!(finished_message(Op::DownloadFile, "/Users/me/Downloads/log.txt", 1), "log.txt 已下载到 /Users/me/Downloads");
         assert_eq!(finished_message(Op::UploadFile, "/home/q/b.txt", 3), "3 个已上传到 /home/q", "排了好几个时说一共几个");
+    }
+
+    fn done(finished: &mut Finished, op: Op, session: &str, destination: &str) -> String {
+        let count = finished.add(op, session, destination);
+        finished_message(op, destination, count)
+    }
+
+    /// 「N 个已上传到 …」只数连着的同一批：同是上传或下载、落在同一个目录（上传还要是同一台服务器）。
+    /// 以前数的是这一轮所有传完的：先上传两个再下载一个，提示「3 个已下载到 …」。
+    #[test]
+    fn finished_count_only_covers_the_same_kind_and_place() {
+        let mut finished = Finished::default();
+        assert_eq!(done(&mut finished, Op::UploadFile, "a", "/srv/www/a.zip"), "a.zip 已上传到 /srv/www");
+        assert_eq!(done(&mut finished, Op::UploadDir, "a", "/srv/www/assets"), "2 个已上传到 /srv/www");
+        assert_eq!(done(&mut finished, Op::DownloadFile, "a", "/Users/me/Downloads/log.txt"), "log.txt 已下载到 /Users/me/Downloads", "前两个是上传");
+        assert_eq!(done(&mut finished, Op::DownloadDir, "b", "/Users/me/Downloads/conf"), "2 个已下载到 /Users/me/Downloads", "下载落在本机，哪台服务器的都算");
+        assert_eq!(done(&mut finished, Op::DownloadFile, "a", "/Users/me/Desktop/c.txt"), "c.txt 已下载到 /Users/me/Desktop", "换了目录");
+        assert_eq!(done(&mut finished, Op::UploadFile, "a", "/root/x"), "x 已上传到 /root");
+        assert_eq!(done(&mut finished, Op::UploadFile, "b", "/root/y"), "y 已上传到 /root", "同一个目录、另一台服务器");
     }
 
     #[test]
