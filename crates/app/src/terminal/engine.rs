@@ -17,7 +17,7 @@ use libghostty_vt::selection::gesture::{DragEvent, Gesture, Geometry, PressEvent
 use libghostty_vt::search::{MatchBuffer, Search, Status as SearchStatus};
 use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use libghostty_vt::screen::{CellWide, Screen};
+use libghostty_vt::screen::{CellWide, Screen, TrackedGridRef};
 use libghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
 use libghostty_vt::terminal::{CursorStyle, Mode, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
@@ -214,6 +214,9 @@ struct SearchDriver {
     /// 当前选中的匹配：它第一格的位置（整个屏幕含回滚历史里的行、列）。选中由我们自己记，不用 libghostty 的
     /// select_next / select_prev——它的列表顺序在屏幕跨内部页时是乱的（见 `frame::newest_first_segments`），而且只能一步步走。
     selected: Option<(u32, u16)>,
+    /// 钉在 `selected` 那一格上、跟着它走的锚（libghostty 的 tracked grid ref）。回滚历史到了上限时最早的一页整页丢掉，
+    /// 整个屏幕的行号都往前挪几百行，`selected` 每次用之前按它对回去（`follow_anchor`）；不然选中项会跳到更新的匹配上。
+    anchor: Option<TrackedGridRef>,
     /// 它是从新到旧第几个。
     rank: Option<usize>,
 }
@@ -915,7 +918,9 @@ impl Engine {
         }
         if self.search.is_none() {
             match Search::new(&mut self.term) {
-                Ok(search) => self.search = Some(SearchDriver { search, storage: MatchBuffer::new(), autoselect: false, selected: None, rank: None }),
+                Ok(search) => {
+                    self.search = Some(SearchDriver { search, storage: MatchBuffer::new(), autoselect: false, selected: None, anchor: None, rank: None })
+                }
                 Err(error) => {
                     tracing::warn!("terminal search failed to start: {error}");
                     return;
@@ -990,6 +995,7 @@ impl SearchDriver {
     /// 先在已经取到的数据里 tick，再用一份快照（它会 feed）同时算编号、取屏幕上的匹配。
     fn refresh(&mut self, term: &mut Terminal<'static, 'static>, size: GridSize) -> libghostty_vt::error::Result<frame::SearchInfo> {
         let started = Instant::now();
+        self.follow_anchor();
         let mut status = self.search.status()?;
         while status == SearchStatus::Running && started.elapsed() < SEARCH_SLICE {
             status = self.search.tick()?;
@@ -1030,8 +1036,31 @@ impl SearchDriver {
 }
 
 impl SearchDriver {
+    /// 回滚历史丢了最早的几页、行号都变了：按锚把 `selected` 对回原来那个匹配。它本身也被丢掉了就落在最早的位置上，
+    /// `select` 再把它对到剩下的最早那个匹配。
+    fn follow_anchor(&mut self) {
+        if let (Some(anchor), Some(_)) = (&self.anchor, self.selected) {
+            self.selected = Some(anchor.point(PointSpace::Screen).ok().flatten().map_or((0, 0), |p| (p.y, p.x)));
+        }
+    }
+
+    /// 把锚钉到 `selected` 那一格上。钉不上就不要锚（照旧只按行号记），免得之后被对回到上一个选中的匹配。
+    fn anchor_selected(&mut self, term: &mut Terminal<'static, 'static>) {
+        let Some((row, col)) = self.selected else { return };
+        let point = Point::Screen(PointCoordinate { x: col, y: row });
+        let anchored = match self.anchor.as_mut() {
+            Some(anchor) => anchor.set(term, point).is_ok(),
+            None => term.track_grid_ref(point).map(|anchor| self.anchor = Some(anchor)).is_ok(),
+        };
+        if !anchored {
+            self.anchor = None;
+        }
+    }
+
     /// 定出选中项（位置和「第几个」）；选了新的就把视口滚到看得见它的地方。
     fn select(&mut self, term: &mut Terminal<'static, 'static>, size: GridSize, select: Select) -> libghostty_vt::error::Result<()> {
+        self.follow_anchor();
+        let before = self.selected;
         let rows = usize::from(size.rows.max(1));
         let active_top = term.total_rows()?.saturating_sub(rows) as u32;
         // 一页大约能放 46000 / 列数 行（80 列约 570 行、180 列约 256 行）；比活动区顶上再早这么多行的肯定是回滚历史
@@ -1071,6 +1100,9 @@ impl SearchDriver {
             };
             self.selected = at(rank);
             self.rank = Some(rank);
+        }
+        if self.selected != before {
+            self.anchor_selected(term);
         }
         if select != Select::Keep
             && let Some((row, _)) = self.selected
@@ -1610,6 +1642,42 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "（行数, 首次选中的行, 第一次乱跳的位置）：{bad:?}");
+    }
+
+    /// 回滚历史到了上限，最早的一页被丢掉，整个屏幕的行号都往前挪几百行：选中的还是原来那一个匹配，编号不变。
+    /// 按行号记选中项的话，它会跳到更新的匹配上去。
+    #[test]
+    fn the_selected_match_survives_scrollback_pruning() {
+        let (mut engine, shared) = engine();
+        // 上限设得很小：libghostty 至少留两页左右，写过一千多行就开始整页丢最早的
+        engine.term.set_scrollback_max_bytes(Some(1)).unwrap();
+        for i in 0..1000 {
+            let line = if i % 10 == 0 { format!("needle {i}\r\n") } else { format!("line {i}\r\n") };
+            engine.write_output(line.as_bytes());
+        }
+        searched(&mut engine, &shared, Input::Search("needle".into()));
+        searched(&mut engine, &shared, Input::SearchStep { older: true });
+        let info = searched(&mut engine, &shared, Input::SearchStep { older: true }).unwrap();
+        assert_eq!(info.selected, Some(2), "needle 970");
+        let mut rows = engine.term.total_rows().unwrap();
+        let mut pruned = false;
+        for _ in 0..2000 {
+            engine.write_output(b"filler\r\n");
+            let now = engine.term.total_rows().unwrap();
+            if now < rows {
+                pruned = true;
+                break;
+            }
+            rows = now;
+        }
+        assert!(pruned, "最早的一页被丢掉了");
+        while engine.refresh_search().1 {}
+        engine.paint().unwrap();
+        let info = search(&shared);
+        assert_eq!(info.selected, Some(2), "还是第 3 个");
+        let selected = info.spans.iter().find(|span| span.selected).expect("选中的匹配还在屏幕上");
+        let text = shared.frame.lock().unwrap().rows[usize::from(selected.y)].text();
+        assert_eq!(text.trim_end(), "needle 970");
     }
 
     /// 搜索开着时新输出里的匹配跟着算进来；没有结果时是 0；关掉（空串）后帧里不再带搜索状态。
