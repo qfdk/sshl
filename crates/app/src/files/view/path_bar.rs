@@ -11,12 +11,13 @@ impl FileManager {
         match event {
             InputEvent::Change => {
                 let value = self.pane(kind).input.read(cx).value().to_string();
-                // 跳转后程序写回地址栏（set_path）也会触发 Change：值没变就不是用户在输入，不重新弹补全
-                if value == self.pane(kind).path {
+                // 值没变就不是用户在输入（程序写回地址栏），不重新弹补全
+                if value == self.pane(kind).typed {
                     return;
                 }
+                // 敲的字只是地址栏里的字：当前目录不变，回车才过去
                 let pane = self.pane_mut(kind);
-                pane.path = value;
+                pane.typed = value;
                 pane.suggesting = true;
                 pane.highlight = None;
                 // 一敲字就是在输路径：收藏列表让位给子目录补全
@@ -35,8 +36,7 @@ impl FileManager {
                 if let Some(entry) = self.pane(kind).highlight.and_then(|i| suggestions.get(i)).cloned() {
                     self.open_suggestion(kind, &entry, window, cx);
                 } else {
-                    self.pane_mut(kind).suggesting = false;
-                    self.load(kind, None, true, window, cx);
+                    self.go_to_typed(kind, window, cx);
                 }
             }
             InputEvent::Focus => {
@@ -47,6 +47,11 @@ impl FileManager {
                 let pane = self.pane_mut(kind);
                 pane.input_focused = false;
                 pane.suggesting = false;
+                // 敲了字没回车就离开：地址栏换回当前目录，别让它显示一个并没有列出来的目录
+                if pane.typed != pane.path {
+                    let path = pane.path.clone();
+                    self.set_typed(kind, path, window, cx);
+                }
                 if kind == PaneKind::Remote {
                     self.bookmark_list = false;
                 }
@@ -81,6 +86,14 @@ impl FileManager {
             });
         })
         .detach();
+    }
+
+    /// 回车 / 点 →：去地址栏里敲的那个目录（空的就是重新列当前目录）。
+    pub(super) fn go_to_typed(&mut self, kind: PaneKind, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane_mut(kind);
+        pane.suggesting = false;
+        let typed = pane.typed.clone();
+        self.load(kind, Some(typed), true, window, cx);
     }
 
     pub(super) fn open_suggestion(&mut self, kind: PaneKind, entry: &FileEntry, window: &mut Window, cx: &mut Context<Self>) {
@@ -121,7 +134,7 @@ impl FileManager {
             return;
         };
         if let Some(completed) = tab_completion(&query, &suggestions, pane.highlight) {
-            self.set_path(kind, completed, window, cx);
+            self.set_typed(kind, completed, window, cx);
             let pane = self.pane_mut(kind);
             pane.highlight = None;
             pane.suggesting = true;

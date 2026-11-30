@@ -365,7 +365,7 @@ impl FileManager {
                     }),
             )
             .child(if remote {
-                self.pane_button(("pane-go", 1), Icon::ChevronRight, tr!("转到路径"), disabled, move |this, w, cx| this.load(PaneKind::Remote, None, true, w, cx), cx).into_any_element()
+                self.pane_button(("pane-go", 1), Icon::ChevronRight, tr!("转到路径"), disabled, move |this, w, cx| this.go_to_typed(PaneKind::Remote, w, cx), cx).into_any_element()
             } else {
                 self.pane_button(("pane-browse", 0), Icon::FolderOpen, tr!("选择目录"), false, |this, w, cx| this.browse_local(w, cx), cx).into_any_element()
             })

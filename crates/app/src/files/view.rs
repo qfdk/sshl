@@ -116,8 +116,11 @@ impl RemoteEmpty {
 
 struct Pane {
     kind: PaneKind,
-    /// 地址栏里的路径（敲字时就跟着变）。
+    /// 当前目录：列表、上传下载、新建文件夹、收藏、「..」都对着它。
     path: String,
+    /// 地址栏里的字：敲字时跟着变，回车（或点 →）才去那里；没回车就离开地址栏时换回 `path`。
+    /// 和 `path` 分开放：以前敲字直接改 `path`，敲了一半点到别处再拖文件进来，就传到了敲的那个目录。
+    typed: String,
     files: Vec<FileEntry>,
     loading: bool,
     error: Option<String>,
@@ -144,6 +147,7 @@ impl Pane {
         Self {
             kind,
             path: String::new(),
+            typed: String::new(),
             files: Vec::new(),
             loading: false,
             error: None,
@@ -184,7 +188,7 @@ impl Pane {
         if !self.suggesting {
             return None;
         }
-        split_completion_path(&self.path, self.kind)
+        split_completion_path(&self.typed, self.kind)
     }
 
     fn suggestions(&self) -> Vec<FileEntry> {
@@ -453,9 +457,15 @@ impl FileManager {
     }
 
     fn set_path(&mut self, kind: PaneKind, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_mut(kind).path = path.clone();
+        self.set_typed(kind, path, window, cx);
+    }
+
+    /// 只换地址栏里的字（Tab 补全、离开地址栏时换回当前目录），当前目录不动。
+    fn set_typed(&mut self, kind: PaneKind, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane_mut(kind);
-        pane.path = path.clone();
-        pane.input.update(cx, |input, cx| input.set_value(path, window, cx));
+        pane.typed = text.clone();
+        pane.input.update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     fn cache_key(&self, kind: PaneKind, path: &str) -> String {
@@ -750,9 +760,67 @@ impl Render for FileManager {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke, Modifiers};
+    use gpui::{
+        AppContext, Context, Entity, IntoElement, KeyBinding, KeyContext, Keymap, Keystroke, Modifiers, Render, TestAppContext,
+        VisualTestContext, Window, div,
+    };
+    use gpui_base::input::InputEvent;
 
-    use super::{FILE_LIST_CONTEXT, ToggleHiddenFiles, key_bindings};
+    use super::{DragSource, DropTarget, FILE_LIST_CONTEXT, FileManager, PaneKind, ToggleHiddenFiles, key_bindings, plan_drop};
+
+    /// 测试窗口里的文件管理（不画出来：画要用到后端）。
+    struct Holder(Entity<FileManager>);
+
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn file_manager(cx: &mut TestAppContext) -> (Entity<FileManager>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+        });
+        let (holder, cx) = cx.add_window_view(|window, cx| Holder(cx.new(|cx| FileManager::new(window, cx))));
+        let files = cx.update(|_, cx| holder.read(cx).0.clone());
+        (files, cx)
+    }
+
+    /// 地址栏里敲了路径没回车：当前目录不变（拖下来的文件、上传下载、新建文件夹、收藏都还对着列出来的那个），
+    /// 补全照样按敲的字列；离开地址栏时字换回当前目录。以前敲的字直接当了当前目录：
+    /// 敲了 /etc/nginx/ 点到别处，列表还是原来的目录，拖个文件进来却传进了 /etc/nginx/。
+    #[gpui::test]
+    fn typing_a_path_without_enter_keeps_the_listed_directory(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        let input = cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.set_path(PaneKind::Local, "/Users/me".into(), window, cx);
+                // 补全要列的那一层已经有了：不去后端列目录
+                files.local.listing = Some(("/etc".into(), Vec::new()));
+                files.local.input.clone()
+            })
+        });
+        // 同用户敲字：发 Change
+        cx.update(|window, cx| input.update(cx, |input, cx| input.replace_all("/etc/ngi", window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let files = files.read(cx);
+            assert_eq!(files.local.path, "/Users/me", "敲字不换当前目录");
+            assert_eq!(files.local.parent_offset(), 1, "「..」还是当前目录的上一级");
+            assert_eq!(files.local.query().map(|query| query.directory).as_deref(), Some("/etc"), "补全按敲的字列");
+            let target = DropTarget { pane: PaneKind::Local, directory: None };
+            let drop = plan_drop(DragSource::Pane(PaneKind::Remote), Some(&target), &files.local.path, &files.remote.path);
+            assert_eq!(drop.map(|action| action.directory).as_deref(), Some("/Users/me"), "拖下来的落在列出来的目录");
+        });
+        // 没回车就离开地址栏
+        cx.update(|window, cx| files.update(cx, |files, cx| files.path_event(PaneKind::Local, &InputEvent::Blur, window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(input.read(cx).value(), "/Users/me", "地址栏换回当前目录");
+            assert_eq!(files.read(cx).local.typed, "/Users/me");
+        });
+    }
 
     /// macOS 上按 ⌘⇧. 送来的按键：Shift 并进字符，key 是「>」、只剩 ⌘（gpui-pre-macos 的 parse_keystroke）。
     /// 绑定写成 cmd-shift-. 永远对不上。
