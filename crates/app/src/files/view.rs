@@ -60,7 +60,7 @@ use dialogs::{NewFolderDialog, PermissionDialog};
 use dragging::DragState;
 use open::OpenedFile;
 use rename::RenameState;
-use transfer::Job;
+use transfer::{Job, WaitingUpload};
 
 /// 文件管理用的会话：切会话 / 断开时由工作区设置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,8 +227,8 @@ pub struct FileManager {
     remote_empty_connection: Option<String>,
     active: bool,
     syncing: bool,
-    /// 身份同步完成后要接着做的事（如拖到终端的上传）：文件身份和终端一致了才做，取消 / 失败就丢掉。
-    after_sync: Vec<AfterSync>,
+    /// 拖到终端、等着身份同步的上传：各自等拖进去的那个会话同步完，文件身份和终端一致了才传，取消 / 失败就丢掉。
+    after_sync: Vec<WaitingUpload>,
     /// 排队等着传的：一次只传一个，后加的接在后面（多批同时传会抢带宽、进度条来回跳）。
     queue: VecDeque<Job>,
     /// 队列在跑。
@@ -287,9 +287,6 @@ fn alert(cx: &mut AsyncWindowContext, title: impl Into<SharedString>, message: i
     let options = Options::new(title).message(message);
     let _ = cx.update(|window, cx| prompts::alert_later(window, cx, options));
 }
-
-/// 身份同步完成后接着做的事（见 `FileManager::after_sync`）。
-type AfterSync = Box<dyn FnOnce(&mut FileManager, &mut Window, &mut Context<FileManager>)>;
 
 impl FileManager {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -425,9 +422,11 @@ impl FileManager {
         cx.notify();
     }
 
-    /// 会话被移除（断开 / 远端关闭 / 失效丢弃）：丢掉它的文件管理身份、拒绝记录和远程目录。
+    /// 会话被移除（断开 / 远端关闭 / 失效丢弃）：丢掉它的文件管理身份、拒绝记录和远程目录，
+    /// 还在等它身份同步的上传也不传了（身份对不上了）。
     pub fn forget_session(&mut self, session_id: &str) {
         self.records.remove(session_id);
+        self.after_sync.retain(|upload| upload.session.session_id != session_id);
         self.forget_opened(session_id);
     }
 
@@ -766,7 +765,10 @@ mod tests {
     };
     use gpui_base::input::InputEvent;
 
-    use super::{DragSource, DropTarget, FILE_LIST_CONTEXT, FileManager, PaneKind, ToggleHiddenFiles, key_bindings, plan_drop};
+    use super::{
+        DragSource, DropTarget, FILE_LIST_CONTEXT, FileManager, FileSession, PaneKind, SyncStatus, ToggleHiddenFiles, WaitingUpload,
+        key_bindings, plan_drop,
+    };
 
     /// 测试窗口里的文件管理（不画出来：画要用到后端）。
     struct Holder(Entity<FileManager>);
@@ -819,6 +821,77 @@ mod tests {
         cx.update(|_, cx| {
             assert_eq!(input.read(cx).value(), "/Users/me", "地址栏换回当前目录");
             assert_eq!(files.read(cx).local.typed, "/Users/me");
+        });
+    }
+
+    fn session(id: &str) -> FileSession {
+        FileSession { session_id: id.into(), connection_id: id.into(), name: id.to_string().into() }
+    }
+
+    fn uploads(ready: &[WaitingUpload]) -> Vec<(&str, Vec<String>)> {
+        ready.iter().map(|upload| (upload.session.session_id.as_str(), upload.paths.clone())).collect()
+    }
+
+    /// 拖到终端的上传要等身份同步：记着拖在哪个会话上，只等那个会话同步完、只传到那个会话。
+    /// 以前排着的是「到时候传到当前会话」：在 A 的终端上拖了 x，切到 B 又拖了 y（A 还在同步，y 只是排着），
+    /// A 同步完之前切回 A，两个都传到了 A；停在 B 上的话两个都悄悄丢了。
+    #[gpui::test]
+    fn uploads_dropped_on_a_terminal_go_to_that_session(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                // A 的身份同步正在跑：拖进来的都只是排着（不碰后端）
+                files.syncing = true;
+                files.session = Some(session("a"));
+                files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                files.session = Some(session("b"));
+                files.upload_to_terminal_cwd(vec!["/tmp/y".into()], window, cx);
+                files.session = Some(session("a"));
+
+                // A 同步完（此刻在看 A）：只传 x，y 接着等 B
+                let (ready, next) = files.settle_waiting("a", Some(SyncStatus::Same), true);
+                assert_eq!(uploads(&ready), [("a", vec!["/tmp/x".to_string()])]);
+                assert_eq!(next, Some(session("b")), "接着同步 B");
+                // B 同步完（此刻还在看 A）：y 传到 B
+                let (ready, next) = files.settle_waiting("b", Some(SyncStatus::Switched), true);
+                assert_eq!(uploads(&ready), [("b", vec!["/tmp/y".to_string()])]);
+                assert_eq!(next, None);
+
+                // 停在 B 上：A 同步完照样传 x，不丢
+                files.session = Some(session("a"));
+                files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                files.session = Some(session("b"));
+                let (ready, _) = files.settle_waiting("a", Some(SyncStatus::Same), true);
+                assert_eq!(uploads(&ready), [("a", vec!["/tmp/x".to_string()])]);
+            })
+        });
+    }
+
+    /// 同步没对上身份时：问过被取消、切换失败、会话没了就不传；不弹框的同步被取消（之前拒绝过这个用户）时接着等，
+    /// 为这次上传正式问一次。
+    #[gpui::test]
+    fn uploads_wait_for_an_asked_sync(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.syncing = true;
+                files.session = Some(session("a"));
+                files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                let (ready, next) = files.settle_waiting("a", Some(SyncStatus::Cancelled), false);
+                assert!(ready.is_empty());
+                assert_eq!(next, Some(session("a")), "安静同步被取消：再正式问一次");
+                let (ready, next) = files.settle_waiting("a", Some(SyncStatus::Cancelled), true);
+                assert!(ready.is_empty() && next.is_none(), "问过、用户取消了：不传");
+                for status in [Some(SyncStatus::Failed), None] {
+                    files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                    let (ready, next) = files.settle_waiting("a", status, true);
+                    assert!(ready.is_empty() && next.is_none(), "{status:?}");
+                }
+                // 关掉的会话：等着的上传一起丢掉，不去同步它
+                files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                files.forget_session("a");
+                assert!(files.after_sync.is_empty());
+            })
         });
     }
 

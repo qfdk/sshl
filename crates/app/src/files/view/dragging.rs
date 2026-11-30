@@ -117,14 +117,12 @@ impl FileManager {
     }
 
     pub(super) fn drop_external(&mut self, paths: &ExternalPaths, directory: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
-            return;
-        }
+        let Some(session) = self.session.clone() else { return };
         let target = DropTarget { pane: PaneKind::Remote, directory };
         let Some(action) = plan_drop(DragSource::Finder, Some(&target), &self.local.path, &self.remote.path) else { return };
         let paths: Vec<String> = paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if !paths.is_empty() {
-            self.upload_paths(paths, action.directory, window, cx);
+            self.upload_paths(session, paths, action.directory, window, cx);
         }
     }
 }

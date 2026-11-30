@@ -35,6 +35,12 @@ impl FileManager {
     /// 没变就看终端是否 cd 到了别处，跟过去。`interactive`：点徽标。
     pub(super) fn sync_identity(&mut self, interactive: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
+        self.sync_session(session, interactive, window, cx);
+    }
+
+    /// 同步 `session` 的身份：一般是正在看的会话；拖到终端的上传排着队时，也可能是拖进去的那个（用户已切到别的标签）。
+    /// 一次只同步一个会话，正在同步时新来的上传排着，同步完接着同步它们的会话。
+    fn sync_session(&mut self, session: FileSession, interactive: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.syncing {
             return;
         }
@@ -86,44 +92,67 @@ impl FileManager {
             let (login_user, terminal_user) = names.borrow().clone();
             let _ = this.update_in(cx, |this, window, cx| {
                 this.syncing = false;
-                // 等着这次同步的事先取出来：下面提前返回时也一并丢掉，不会留给别的会话去做
-                let pending = std::mem::take(&mut this.after_sync);
                 // 会话在等密码时已被移除：丢弃结果，不写记录、不刷新、不弹报错
-                if !record_sync_result(&mut this.records, &sid, &result, &login_user, &terminal_user, record.declined.as_deref()) {
-                    return;
-                }
-                match result.status {
-                    // 第一次打开时 remote.path 还空着：load_remote_initial 会去终端目录
-                    SyncStatus::Same if this.session_id().as_deref() == Some(sid.as_str()) && !this.remote.path.is_empty() => {
-                        this.follow_terminal_cwd(sid.clone(), window, cx);
-                    }
-                    SyncStatus::Switched => {
-                        if this.session_id().as_deref() == Some(sid.as_str()) {
-                            this.remote_cache.clear();
-                            if let Some(record) = this.records.get_mut(&sid) {
-                                record.remote_path.clear();
-                            }
-                            this.remote.path.clear();
-                            this.load_remote_initial(window, cx);
+                let alive = record_sync_result(&mut this.records, &sid, &result, &login_user, &terminal_user, record.declined.as_deref());
+                let (ready, next) = this.settle_waiting(&sid, alive.then_some(result.status), interactive);
+                if alive {
+                    match result.status {
+                        // 第一次打开时 remote.path 还空着：load_remote_initial 会去终端目录
+                        SyncStatus::Same if this.session_id().as_deref() == Some(sid.as_str()) && !this.remote.path.is_empty() => {
+                            this.follow_terminal_cwd(sid.clone(), window, cx);
                         }
+                        SyncStatus::Switched => {
+                            if this.session_id().as_deref() == Some(sid.as_str()) {
+                                this.remote_cache.clear();
+                                if let Some(record) = this.records.get_mut(&sid) {
+                                    record.remote_path.clear();
+                                }
+                                this.remote.path.clear();
+                                this.load_remote_initial(window, cx);
+                            }
+                        }
+                        SyncStatus::Failed => prompts::alert_later(
+                            window,
+                            cx,
+                            Options::new(tr!("无法以 {} 身份管理文件", terminal_user)).message(sudo_error_message(result.error.as_deref())),
+                        ),
+                        _ => {}
                     }
-                    SyncStatus::Failed => prompts::alert_later(
-                        window,
-                        cx,
-                        Options::new(tr!("无法以 {} 身份管理文件", terminal_user)).message(sudo_error_message(result.error.as_deref())),
-                    ),
-                    _ => {}
                 }
-                // 等着这次同步的事：身份对上了（没变或刚切过去）且还在这个会话上才做，否则丢掉
-                if matches!(result.status, SyncStatus::Same | SyncStatus::Switched) && this.session_id().as_deref() == Some(sid.as_str()) {
-                    for then in pending {
-                        then(this, window, cx);
-                    }
+                for upload in ready {
+                    this.upload_to_terminal_cwd_now(upload.session, upload.paths, window, cx);
+                }
+                // 还有别的会话的上传在等（同步途中又拖到了别的标签的终端上）：接着同步那个会话
+                if let Some(next) = next {
+                    this.sync_session(next, true, window, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 一个会话的身份同步完了，取出等着它的上传：返回（现在传的，下一个要同步的会话）。
+    /// 只看上传是拖在哪个会话上的，不看此刻在看哪个标签；别的会话的接着等它们的会话同步。
+    /// `status` 为 None = 会话在同步途中被移除了。
+    pub(super) fn settle_waiting(&mut self, session_id: &str, status: Option<SyncStatus>, interactive: bool) -> (Vec<WaitingUpload>, Option<FileSession>) {
+        let mut ready = Vec::new();
+        for upload in std::mem::take(&mut self.after_sync) {
+            if upload.session.session_id != session_id {
+                self.after_sync.push(upload);
+                continue;
+            }
+            match status {
+                // 身份对上了（没变或刚切过去）
+                Some(SyncStatus::Same | SyncStatus::Switched) => ready.push(upload),
+                // 不弹框的同步被取消了（用户之前拒绝过这个用户）：为这次上传正式问一次
+                Some(SyncStatus::Cancelled) if !interactive => self.after_sync.push(upload),
+                // 问过、用户取消了；切换失败（已弹报错）；会话没了：不传
+                _ => {}
+            }
+        }
+        let next = self.after_sync.first().map(|upload| upload.session.clone());
+        (ready, next)
     }
 
     pub(super) fn render_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

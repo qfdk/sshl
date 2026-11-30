@@ -77,8 +77,8 @@ impl FileManager {
         self.enqueue(jobs, window, cx);
     }
 
-    pub(super) fn upload_paths(&mut self, paths: Vec<String>, directory: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
+    /// 本机文件传到 `session` 的 `directory`：会话由调用方给，不取此刻的（目录是在那个会话上定的）。
+    pub(super) fn upload_paths(&mut self, session: FileSession, paths: Vec<String>, directory: String, window: &mut Window, cx: &mut Context<Self>) {
         let kinds = backend::spawn(local_fs::file_local_kinds(paths.clone()));
         cx.spawn_in(window, async move |this, cx| {
             let kinds = kinds.await.unwrap_or_else(|| vec![false; paths.len()]);
@@ -128,9 +128,7 @@ impl FileManager {
     }
 
     pub(super) fn select_folder_to_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
-            return;
-        }
+        let Some(session) = self.session.clone() else { return };
         let directory = self.remote.path.clone();
         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn_in(window, async move |this, cx| {
@@ -138,7 +136,7 @@ impl FileManager {
                 && let Some(path) = paths.first()
             {
                 let path = path.to_string_lossy().into_owned();
-                let _ = this.update_in(cx, |this, window, cx| this.upload_paths(vec![path], directory, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.upload_paths(session, vec![path], directory, window, cx));
             }
         })
         .detach();
@@ -157,17 +155,16 @@ impl FileManager {
 
     /// 文件拖到终端上：传到终端此刻所在的目录（读不到就传到文件管理的远程目录，再不行传到主目录）。
     /// 先对一下终端此刻是谁：root 登录后 su 成别人，传上去的文件要归那个人，不能还是 root 的。
+    /// 记着拖在哪个会话上：等身份同步时切了标签，也只传到这个会话（见 `settle_waiting`）。
     pub fn upload_to_terminal_cwd(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
-            return;
-        }
-        self.after_sync.push(Box::new(move |this, window, cx| this.upload_to_terminal_cwd_now(paths, window, cx)));
+        let Some(session) = self.session.clone() else { return };
+        self.after_sync.push(WaitingUpload { session, paths });
         self.sync_identity(true, window, cx);
     }
 
-    pub(super) fn upload_to_terminal_cwd_now(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
-        let fallback = self.remote.path.clone();
+    pub(super) fn upload_to_terminal_cwd_now(&mut self, session: FileSession, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // 这个会话的文件管理停着的目录（不一定是正在看的会话）
+        let fallback = self.records.get(&session.session_id).map(|record| record.remote_path.clone()).unwrap_or_default();
         let sid = session.session_id.clone();
         let directory = backend::spawn(async move {
             let state = &backend::get().state;
@@ -179,13 +176,13 @@ impl FileManager {
         });
         cx.spawn_in(window, async move |this, cx| {
             let directory = directory.await.flatten();
+            // 等目录期间切了标签也照样传：会话是拖进去的那个，不是此刻在看的；只有会话被移除了（断开、关了标签）才不传
             let _ = this.update_in(cx, |this, window, cx| {
-                // 等目录期间切走了会话：不往别的服务器传
-                if this.session_id().as_deref() != Some(session.session_id.as_str()) {
+                if !this.records.contains_key(&session.session_id) {
                     return;
                 }
                 match directory {
-                    Some(directory) => this.upload_paths(paths, directory, window, cx),
+                    Some(directory) => this.upload_paths(session, paths, directory, window, cx),
                     None => prompts::alert_later(window, cx, Options::new(tr!("上传失败")).message(tr!("读不到终端当前目录，也拿不到远程主目录。"))),
                 }
             });
@@ -243,6 +240,12 @@ impl FileManager {
             })
             .into_any_element()
     }
+}
+
+/// 拖到终端上、等着身份同步的上传：只传到拖进去的那个会话。
+pub(super) struct WaitingUpload {
+    pub(super) session: FileSession,
+    pub(super) paths: Vec<String>,
 }
 
 /// 传输队列里的一项。
