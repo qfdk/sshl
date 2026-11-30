@@ -18,15 +18,17 @@ use objc2::{class, msg_send};
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
-/// 最前面窗口的目录；窗口没有目录（「最近使用」、搜索结果）或者没有窗口时是桌面（同访达新建文件夹的位置）。
+/// 最前面窗口的目录；窗口没有目录（「最近使用」、搜索结果，「电脑」「网络」这类转不成路径的）或者没有窗口时是桌面
+/// （同访达新建文件夹的位置）。转路径也要在 try 里：「电脑」窗口的 target 拿得到，`as alias` 才出错（-2763）。
+/// 没允许控制访达（-1743）照样报出去，好告诉用户去哪儿打开。
 const FINDER_FOLDER: &str = r#"
 tell application "Finder"
 	try
-		set here to target of front Finder window
-	on error
-		set here to desktop
+		return POSIX path of ((target of front Finder window) as alias)
+	on error message number code
+		if code is -1743 then error message number code
+		return POSIX path of (desktop as alias)
 	end try
-	return POSIX path of (here as alias)
 end tell
 "#;
 
