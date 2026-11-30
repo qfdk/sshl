@@ -367,6 +367,9 @@ impl TerminalView {
         .detach();
         cx.on_blur(&focus, window, |view, _, cx| {
             view.handle.send(Input::Focus(false));
+            // 组字到一半焦点走了（⌘F、切标签、点了别处）：这次组字作废。GPUI 不替我们收掉，留着的话回来后它一直当作
+            // 还在组字，回车、^C、方向键先交给输入法、再被 key_down 丢掉，直到敲一个能上屏的字
+            view.marked = None;
             cx.notify();
         })
         .detach();
@@ -1504,6 +1507,56 @@ mod tests {
         assert!(visible_composition("ni hao"));
         assert!(visible_composition("你好"));
         assert!(visible_composition("\u{3000}a"));
+    }
+
+    /// 终端旁边一个能拿焦点的地方（真实界面里是 ⌘F 的搜索条、侧栏、别的标签）。
+    struct Host {
+        terminal: Entity<TerminalView>,
+        other: FocusHandle,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(div().track_focus(&self.other).size(px(10.))).child(div().size(px(400.)).child(self.terminal.clone()))
+        }
+    }
+
+    /// 拼音组字到一半按了 ⌘F / ⌘2、点了别处：焦点走了，这次组字就作废。留着的话回到终端后 GPUI 一直当作还在组字，
+    /// 回车、^C、方向键先交给输入法、再被 key_down 丢掉，直到敲一个能上屏的字。
+    #[gpui::test]
+    fn leaving_the_terminal_drops_an_unfinished_composition(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings::default());
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                let mut view = TerminalView::new(grid, window, cx).0;
+                // 终端线程出帧时从它自己的线程叫醒界面，GPUI 的测试调度器不许：换一个出帧不通知的
+                view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                view
+            });
+            Host { terminal, other: cx.focus_handle() }
+        });
+        let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+        // 焦点事件只在窗口在前台时发；测试窗口建出来不在前台
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = terminal.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| terminal.update(cx, |view, cx| view.replace_and_mark_text_in_range(None, "ni", None, window, cx)));
+        assert_eq!(cx.update(|_, cx| terminal.read(cx).marked.clone()).as_deref(), Some("ni"));
+        cx.update(|window, cx| {
+            let other = host.read(cx).other.clone();
+            window.focus(&other, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| terminal.read(cx).marked.clone()), None, "焦点走了，组字作废");
     }
 
     /// ⌘V：有文字贴文字；没文字但有图片 = 一次空粘贴（程序自己去读图）；什么都没有就不发。
