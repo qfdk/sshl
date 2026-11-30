@@ -341,6 +341,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   本机标签（`Local`）看这台 Mac，命令以 SSHL 自己的身份用 /bin/sh 跑，结束进程直接 kill(2)（`local_pid`：0 和负数是进程组，不发），
   有进程 / 端口 / 磁盘（`system_panel::views_for`，macOS 没有 systemd）。没权限（`services::needs_root`）时不只报错，
   而是提议「在终端里用 sudo 执行」，把 sudo 命令发到终端（`SystemPanelEvent::RunInTerminal`），密码在终端里输或点填充密码。
+  终端是当前标签的，所以只对出错的那台机器（`offer_sudo` 带着它）：等结果时换了标签就不问、只报错，框开着时换了点确定也不发。
   看服务日志（journalctl -f）也发到终端。只在这页显示时每 3 秒刷新。
   外观是用户在 Claude Design 画布上从五个方案里挑的（2026-11-16，「上面 B 的卡片、下面 C 的表格」；嫌原来「太白」，A 的表格首字母方块 + 数据条又「太密」）：
   四项指标在一张卡片里，每项一段同色浅底 + 圆环（`paint_ring`，PathBuilder 画弧、两头补圆点；用量 ≥75% / ≥90% 整段换橙 / 红，`usage_color`）；

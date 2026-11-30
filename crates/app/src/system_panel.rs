@@ -864,18 +864,17 @@ impl SystemPanel {
             if !answer.await.unwrap_or(false) {
                 return;
             }
-            let result = backend::spawn(async move { server_info::kill(&backend::get().state, &machine, pid, force).await }).await;
+            let target = machine.clone();
+            let result = backend::spawn(async move { server_info::kill(&backend::get().state, &target, pid, force).await }).await;
             // 给进程一点时间退出，再刷新列表
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                match result {
-                    Some(Ok(())) => {}
-                    Some(Err(error)) if services::needs_root(&error.to_string()) => {
-                        let command = format!("sudo {}", server_info::kill_command(pid, force));
-                        this.offer_sudo(tr!("结束 {} 需要 root 权限", name), None, command, window, cx);
+                if let Some(Err(error)) = result {
+                    let error = error.to_string();
+                    let command = format!("sudo {}", server_info::kill_command(pid, force));
+                    if !services::needs_root(&error) || !this.offer_sudo(machine, tr!("结束 {} 需要 root 权限", name), None, command, window, cx) {
+                        prompts::alert_later(window, cx, Options::new(tr!("没能结束 {}", name)).message(kill_error_message(&error)));
                     }
-                    Some(Err(error)) => prompts::alert_later(window, cx, Options::new(tr!("没能结束 {}", name)).message(kill_error_message(&error.to_string()))),
-                    None => {}
                 }
                 this.refresh(cx);
             });
@@ -883,8 +882,12 @@ impl SystemPanel {
         .detach();
     }
 
-    /// 没权限：问要不要改在终端里用 sudo 执行（终端里输密码，或点「填充密码」）。
-    fn offer_sudo(&mut self, title: String, note: Option<&str>, command: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// 没权限：问要不要改在终端里用 sudo 执行（终端里输密码，或点「填充密码」）。命令发到当前标签的终端，
+    /// 所以只对出错的那台 `machine`：已经换到别的标签就不问、回 false（调用方照常报错），框开着时换了点确定也不发。
+    fn offer_sudo(&mut self, machine: Machine, title: String, note: Option<&str>, command: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.machine.as_ref() != Some(&machine) {
+            return false;
+        }
         let mut options = Options::new(title).detail(command.clone()).confirm(tr!("在终端里用 sudo 执行"));
         if let Some(note) = note {
             options = options.message(note.to_string());
@@ -892,10 +895,15 @@ impl SystemPanel {
         let answer = prompts::confirm(window, cx, options);
         cx.spawn(async move |this, cx| {
             if answer.await.unwrap_or(false) {
-                let _ = this.update(cx, |_, cx| cx.emit(SystemPanelEvent::RunInTerminal(command)));
+                let _ = this.update(cx, |this, cx| {
+                    if this.machine.as_ref() == Some(&machine) {
+                        cx.emit(SystemPanelEvent::RunInTerminal(command));
+                    }
+                });
             }
         })
         .detach();
+        true
     }
 
     /// 启动 / 停止 / 重启 / 开关开机启动。停止和重启先确认（停错了可能把正在用的东西断掉）。
@@ -922,16 +930,18 @@ impl SystemPanel {
                 this.busy = Some(unit.clone());
                 cx.notify();
             });
-            let result = backend::spawn(async move { services::act(&backend::get().state, &machine, action, unit).await }).await;
+            let target = machine.clone();
+            let result = backend::spawn(async move { services::act(&backend::get().state, &target, action, unit).await }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
-                match result {
-                    Some(Ok(())) | None => {}
-                    Some(Err(error)) if services::needs_root(&error.to_string()) => {
-                        let command = services::terminal_command(action, &service.unit);
-                        this.offer_sudo(tr!("{} {} 需要 root 权限", action_label(action), name), None, command, window, cx);
+                if let Some(Err(error)) = result {
+                    let error = error.to_string();
+                    let command = services::terminal_command(action, &service.unit);
+                    if !services::needs_root(&error)
+                        || !this.offer_sudo(machine, tr!("{} {} 需要 root 权限", action_label(action), name), None, command, window, cx)
+                    {
+                        prompts::alert_later(window, cx, Options::new(tr!("没能{}{}", action_label(action), name)).message(error.trim().to_string()));
                     }
-                    Some(Err(error)) => prompts::alert_later(window, cx, Options::new(tr!("没能{}{}", action_label(action), name)).message(error.to_string().trim().to_string())),
                 }
                 this.refresh(cx);
             });
@@ -2160,6 +2170,76 @@ mod tests {
         assert_eq!(process_name("[kworker/u4:0-events_unbound]", None), "[kworker/u4:0-events_unbound]");
         assert!(kill_error_message("kill: (1) - Operation not permitted").contains("sudo -i"));
         assert_eq!(kill_error_message("kill: (99999) - No such process"), "进程已经不在了。");
+    }
+
+    /// 测试窗口里只画提示框（确认框要画出来才收得到回车）；系统页本身不画（画要用到后端）。
+    struct Prompts(Entity<prompts::PromptHost>);
+
+    impl Render for Prompts {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// 没权限时提议「在终端里用 sudo 执行」，命令发到当前标签的终端：只能是出错的那台机器。结果回来前换了标签就不问，
+    /// 框开着时换了（远端断开、从访达开了本机终端）点确定也不发——不然 `sudo kill -TERM 1234` 跑在另一台服务器上，
+    /// 结束的是那边碰巧同号的进程。
+    #[gpui::test]
+    fn sudo_commands_only_go_to_the_terminal_of_the_machine_that_failed(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+
+        use gpui::{AppContext, VisualTestContext};
+
+        let host = cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+            prompts::init(cx)
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|_| Prompts(host));
+            gpui_base::Root::new(page, window, cx)
+        });
+        let panel = cx.update(|window, cx| cx.new(|cx| SystemPanel::new(window, cx)));
+        let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = sent.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SystemPanelEvent, _| {
+                if let SystemPanelEvent::RunInTerminal(command) = event {
+                    seen.borrow_mut().push(command.clone());
+                }
+            })
+            .detach()
+        });
+        let switch = |cx: &mut VisualTestContext, machine: &Machine| {
+            let machine = machine.clone();
+            cx.update(|_, cx| panel.update(cx, |panel, cx| panel.set_machine(Some(machine), None, cx)));
+        };
+        let offer = |cx: &mut VisualTestContext, failed_on: &Machine| {
+            let machine = failed_on.clone();
+            let offered = cx.update(|window, cx| {
+                panel.update(cx, |panel, cx| panel.offer_sudo(machine, "结束 nginx 需要 root 权限".into(), None, "sudo kill -TERM 1234".into(), window, cx))
+            });
+            cx.run_until_parked();
+            offered
+        };
+        let confirm = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+        let (a, b) = (Machine::Remote("a".into()), Machine::Remote("b".into()));
+
+        switch(cx, &a);
+        assert!(offer(cx, &a));
+        confirm(cx);
+        assert_eq!(*sent.borrow(), ["sudo kill -TERM 1234"], "还停在这台机器上：发到它的终端");
+
+        assert!(offer(cx, &a));
+        switch(cx, &b);
+        confirm(cx);
+        assert_eq!(sent.borrow().len(), 1, "框开着时换到了 b：不发到 b 的终端");
+
+        assert!(!offer(cx, &a), "结果回来时已经在 b 上：不问，调用方照常报错");
+        assert!(!cx.update(|_, cx| prompts::is_open(cx)));
     }
 
     /// node / bun / python 跑的脚本是认得出的软件时，名字用脚本的（图标跟着名字认）：Gemini CLI、Qwen Code 不改进程名，
