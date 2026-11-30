@@ -3251,7 +3251,7 @@ mod tests {
                 let part_name = part.path.file_name().unwrap().to_string_lossy().into_owned();
                 assert!(part_name.len() <= 255 && part_name.ends_with(".sshl-part"), "{} 字节", part_name.len());
                 part.commit(&target).await.unwrap();
-                assert_eq!(dir_names(&dir), [name.clone()]);
+                assert_eq!(dir_names(&dir), std::slice::from_ref(&name));
                 std::fs::remove_file(&target).unwrap();
             }
             std::fs::remove_dir_all(&dir).unwrap();
