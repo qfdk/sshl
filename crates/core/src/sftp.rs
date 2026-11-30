@@ -716,7 +716,8 @@ pub async fn file_upload_sudo(
 /// 读本地文件、写远端或收尾任一步出错，远端句柄照样关掉（见 close_in_background）。
 /// 上传一个文件。先写同目录的隐藏临时文件 `.<名字>.<随机>.sshl-part`，传完再换成目标名：中途断线、出错、
 /// 点停止，服务器上原有的同名文件都还是完整的旧内容，临时文件删掉。覆盖时沿用原文件的权限位。
-/// 换名得到的是一个新文件、属主是自己：目标是符号链接（要写进它指向的文件）、不归自己所有（属主不能变）、
+/// 换名得到的是一个新文件、属主是自己、属组是自己的主组：属组不一样时先把临时文件改到原来的组（见 [`Swap`]）。
+/// 目标是符号链接（要写进它指向的文件）、不归自己所有（属主不能变）、属组改不过去（自己不在那个组里），
 /// 或者目录里建不了临时文件（目录不可写但文件本身可写、名字太长）时，照旧直接写进目标。
 async fn upload_file(
     sftp: &SftpSession,
@@ -736,8 +737,16 @@ async fn upload_file(
         return upload_in_place(sftp, local_path, remote_path, on_progress).await;
     };
     if let Some(meta) = &existing {
-        let mine = file.metadata().await.ok().and_then(|m| m.uid);
-        if meta.uid.is_none() || meta.uid != mine {
+        let ready = match swap_for(meta, file.metadata().await.ok().as_ref()) {
+            Swap::Ready => true,
+            // 在写内容之前改：传的途中新内容也只有原来那个组读得到
+            Swap::Regroup { uid, gid } => {
+                let attrs = russh_sftp::protocol::FileAttributes { uid: Some(uid), gid: Some(gid), ..Default::default() };
+                file.set_metadata(attrs).await.is_ok()
+            }
+            Swap::InPlace => false,
+        };
+        if !ready {
             close_in_background(file);
             let _ = sftp.remove_file(&part).await;
             return upload_in_place(sftp, local_path, remote_path, on_progress).await;
@@ -769,6 +778,31 @@ async fn upload_file(
     // 旧文件已经删了：换名失败时留着临时文件（里面是完整的新内容），报错里给出它的位置
     sftp.rename(&part, remote_path).await
         .map_err(|e| AppError::Sftp(format!("rename {part} -> {remote_path}: {e}")))
+}
+
+/// 覆盖上传时，临时文件能不能换过去顶替原文件：换过去的就是这个新文件，属主、属组都要和原来一样
+/// （/var/www/app/.env 是 deploy:www-data 0640，换成 deploy:deploy 的话网站就读不了了）。
+#[derive(Debug, PartialEq, Eq)]
+enum Swap {
+    /// 已经一样了。
+    Ready,
+    /// 属主一样、属组不一样：先把临时文件改到原来的组（自己不在那个组里就改不了，改为直接写进目标）。
+    /// uid 一起给（就是原来的属主）：SFTP 里属主、属组是同一个字段，只给 gid 的话 uid 会按 0 发出去。
+    Regroup { uid: u32, gid: u32 },
+    /// 属主不一样（或者看不到）：属主改不了，只能直接写进目标。
+    InPlace,
+}
+
+/// `existing` 是原文件，`created` 是刚建好的临时文件（读不到为 None）。
+fn swap_for(existing: &Metadata, created: Option<&Metadata>) -> Swap {
+    let (Some(uid), Some(created)) = (existing.uid, created) else { return Swap::InPlace };
+    if created.uid != Some(uid) {
+        return Swap::InPlace;
+    }
+    match existing.gid {
+        Some(gid) if created.gid != Some(gid) => Swap::Regroup { uid, gid },
+        _ => Swap::Ready,
+    }
 }
 
 /// 在目标旁边新建临时文件（不覆盖已有的）；建不了返回 None，调用方改为直接写目标。
@@ -1767,6 +1801,21 @@ mod tests {
         SFTP_STALL, TRANSFER_CHUNK, UPLOAD_IN_FLIGHT_BYTES,
     };
     use super::{staging_from_prepare, su_needs_password, sudo_prepare_command, Via};
+
+    /// 覆盖上传：临时文件的属主、属组和原文件一样才能直接换过去；属组不一样先改组，属主不一样只能直接写进目标。
+    #[test]
+    fn an_overwrite_swap_keeps_the_owner_and_the_group() {
+        use super::{swap_for, Swap};
+        let meta = |uid, gid| russh_sftp::client::fs::Metadata { uid, gid, ..Default::default() };
+        // deploy:www-data 的 .env，临时文件建出来是 deploy:deploy
+        assert_eq!(swap_for(&meta(Some(1000), Some(33)), Some(&meta(Some(1000), Some(1000)))), Swap::Regroup { uid: 1000, gid: 33 });
+        // 目录带 setgid（或 BSD）：临时文件本来就是那个组
+        assert_eq!(swap_for(&meta(Some(1000), Some(33)), Some(&meta(Some(1000), Some(33)))), Swap::Ready);
+        // 别人的文件、看不到属主、读不到临时文件：直接写
+        assert_eq!(swap_for(&meta(Some(33), Some(33)), Some(&meta(Some(1000), Some(33)))), Swap::InPlace);
+        assert_eq!(swap_for(&meta(None, None), Some(&meta(Some(1000), Some(1000)))), Swap::InPlace);
+        assert_eq!(swap_for(&meta(Some(1000), Some(33)), None), Swap::InPlace);
+    }
 
     /// 假 sudo：按真 sudo 的参数形态吃掉 -S（读一行密码，"wrong" 按密码错处理）/-p ''/-n/-u 用户，然后原样执行命令。
     /// 用来在本机跑通 sudo_prepare_command / sudo_extract_command 生成的整条 shell（引号、tar、stat 回落）。
@@ -3794,6 +3843,29 @@ mod tests {
                 assert_eq!(exec(&h, &format!("stat -c %a {target}")).await.trim(), mode);
                 assert_eq!(exec(&h, &format!("ls -A {base} | grep -c sshl-part || true")).await.trim(), "0");
             }
+            exec(&h, &format!("rm -rf {base}")).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 覆盖属组不是自己主组的文件（/var/www/app/.env 是 deploy:www-data 0640）：属组、权限、属主都不变。
+        /// 自己在那个组里：照样先写临时文件再换过去；不在那个组里（临时文件改不过去）：直接写进目标。都不留临时文件。
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "需要 SSHL_SFTP_IT=host:port 指向 sshd 测试容器"]
+        async fn overwriting_keeps_the_files_group() {
+            let Some((h, sftp)) = connect().await else { return };
+            let base = exec(&h, "mktemp -d /home/alice/sshl-it.XXXXXXXX").await.trim().to_string();
+            let dir = temp_dir("group");
+            let new = dir.join("new.env");
+            write(&new, b"NEW=1\n");
+            // alice 在 sudo 组里，不在 bob 组里
+            for (group, setup) in [("sudo", "chgrp sudo"), ("bob", "echo alicepw | sudo -S chgrp bob")] {
+                let target = format!("{base}/{group}.env");
+                exec(&h, &format!("printf old > {target} && {setup} {target} && chmod 640 {target}")).await;
+                upload_file(&sftp, &new.to_string_lossy(), &target, |_| {}).await.unwrap();
+                assert_eq!(exec(&h, &format!("stat -c '%U:%G %a' {target}")).await.trim(), format!("alice:{group} 640"));
+                assert_eq!(exec(&h, &format!("cat {target}")).await, "NEW=1\n");
+            }
+            assert_eq!(exec(&h, &format!("ls -A {base} | grep -c sshl-part || true")).await.trim(), "0");
             exec(&h, &format!("rm -rf {base}")).await;
             std::fs::remove_dir_all(&dir).unwrap();
         }

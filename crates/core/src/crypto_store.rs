@@ -164,7 +164,6 @@ mod tests {
     use super::{load_or_create_key, write_key};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
     fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("sshl-master-key-{}", uuid::Uuid::new_v4()))
