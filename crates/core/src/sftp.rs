@@ -114,29 +114,48 @@ fn live(cache: &Option<Arc<Sftp>>) -> Option<Arc<Sftp>> {
 }
 
 async fn sftp_for(session: &Arc<SshSession>) -> AppResult<Arc<Sftp>> {
-    if let Some(s) = live(&*session.sftp.lock().await) {
-        return Ok(s);
-    }
-    // Open new SFTP subsystem channel and cache it.
-    let channel = open_exec_channel(session).await?;
-    let elevation = session.elevation.lock().await.clone();
-    let sftp = match elevation {
-        // 终端切换了用户：以他的身份起 sftp-server（缓存的会话断了也按同一身份重开）
-        Some(e) => open_sftp_as(channel, &session.username, &e.user, e.via, e.password.as_deref()).await?,
-        None => {
-            channel.request_subsystem(true, "sftp").await
-                .map_err(|e| AppError::Sftp(format!("request sftp subsystem: {e}")))?;
-            new_sftp(channel).await?
+    loop {
+        if let Some(s) = live(&*session.sftp.lock().await) {
+            return Ok(s);
         }
-    };
-    let sftp = Arc::new(sftp);
-    let mut cache = session.sftp.lock().await;
-    // 打开期间别人已放好新会话（并发的 sftp_for，或 file_switch_user 刚切换过身份）：以缓存里的为准
-    if let Some(existing) = live(&cache) {
-        return Ok(existing);
+        // Open new SFTP subsystem channel and cache it.
+        let channel = open_exec_channel(session).await?;
+        // 身份和它的代数一起读（file_switch_user 在身份的锁里加代数）
+        let (generation, elevation) = {
+            let elevation = session.elevation.lock().await;
+            (session.identity_generation.load(Ordering::SeqCst), elevation.clone())
+        };
+        let sftp = match elevation {
+            // 终端切换了用户：以他的身份起 sftp-server（缓存的会话断了也按同一身份重开）
+            Some(e) => open_sftp_as(channel, &session.username, &e.user, e.via, e.password.as_deref()).await?,
+            None => {
+                channel.request_subsystem(true, "sftp").await
+                    .map_err(|e| AppError::Sftp(format!("request sftp subsystem: {e}")))?;
+                new_sftp(channel).await?
+            }
+        };
+        let mut cache = session.sftp.lock().await;
+        let now = session.identity_generation.load(Ordering::SeqCst);
+        if let Some(sftp) = settle_opened(&mut cache, Arc::new(sftp), generation, now, |s| !s.is_dead()) {
+            return Ok(sftp);
+        }
+        // 打开期间文件管理换了身份：这个是换之前的身份的，扔掉，按现在的身份重来
     }
-    *cache = Some(sftp.clone());
-    Ok(sftp)
+}
+
+/// sftp_for 打开的新会话放不放进缓存、这次用哪个。打开要 0.1–20 秒（以别人的身份起 sftp-server 还要等 su / sudo），
+/// 这期间：别人已放好能用的会话（并发的 sftp_for，或 file_switch_user 刚切换过身份）→ 以缓存里的为准；
+/// 文件管理换了身份（代数 `opened_for` ≠ `now`）→ 不放、返回 None 重来：放进去的话之后列目录、上传都以旧身份跑
+/// （比如切回登录用户后还是 root），界面却以为已经换过来了。
+fn settle_opened<T: Clone>(cache: &mut Option<T>, opened: T, opened_for: u64, now: u64, live: impl Fn(&T) -> bool) -> Option<T> {
+    if let Some(existing) = cache.as_ref().filter(|s| live(s)) {
+        return Some(existing.clone());
+    }
+    if opened_for != now {
+        return None;
+    }
+    *cache = Some(opened.clone());
+    Some(opened)
 }
 
 async fn new_sftp(channel: russh::Channel<russh::client::Msg>) -> AppResult<Sftp> {
@@ -611,16 +630,23 @@ pub async fn file_switch_user(
     let session = state.get(&session_id).await
         .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
     let Some(user) = user.filter(|u| *u != session.username) else {
-        *session.elevation.lock().await = None;
-        *session.sftp.lock().await = None;
+        set_identity(&session, None, None).await;
         return Ok(());
     };
     let via = if via.as_deref() == Some("sudo") { Via::Sudo } else { Via::Su };
     let password = pick_sudo_password(session.connection_id.as_deref(), credential.as_deref(), password, load_secret)?;
     let sftp = open_sftp_as(open_exec_channel(&session).await?, &session.username, &user, via, password.as_deref()).await?;
-    *session.elevation.lock().await = Some(Arc::new(Elevation { user, via, password }));
-    *session.sftp.lock().await = Some(Arc::new(sftp));
+    set_identity(&session, Some(Arc::new(Elevation { user, via, password })), Some(Arc::new(sftp))).await;
     Ok(())
+}
+
+/// 身份、代数、缓存的 SFTP 会话一起换（先拿缓存的锁、再拿身份的锁）：sftp_for 在缓存的锁里比代数，
+/// 看到的要么全是旧的、要么全是新的（见 [`settle_opened`]）。
+async fn set_identity(session: &SshSession, elevation: Option<Arc<Elevation>>, sftp: Option<Arc<Sftp>>) {
+    let mut cache = session.sftp.lock().await;
+    *session.elevation.lock().await = elevation;
+    session.identity_generation.fetch_add(1, Ordering::SeqCst);
+    *cache = sftp;
 }
 
 /// 以文件管理当前身份跑命令（远程删除用）。
@@ -1817,6 +1843,34 @@ pub fn emit_upload_progress(events: &Events, payload: UploadProgress) {
 
 #[cfg(test)]
 mod tests {
+    /// 以 root 打开 SFTP 要等 sudo（最多 20 秒），这期间用户切回了登录用户（file_switch_user(None) 清了缓存、代数加一）：
+    /// 打开好的 root 会话不能放进缓存，否则之后列目录、上传都以 root 跑，界面却以为是登录用户。
+    #[test]
+    fn a_session_opened_for_an_old_identity_is_not_cached() {
+        use super::settle_opened;
+        let live = |s: &&str| !s.ends_with("dead");
+        // 身份没换：放进缓存、这次就用它
+        let mut cache = None;
+        assert_eq!(settle_opened(&mut cache, "plain", 3, 3, live), Some("plain"));
+        assert_eq!(cache, Some("plain"));
+        // 打开期间换了身份、缓存已清空：不放，重来
+        let mut cache = None;
+        assert_eq!(settle_opened(&mut cache, "root", 3, 4, live), None);
+        assert_eq!(cache, None, "root 的会话没进缓存");
+        // 换身份时已放好新身份的会话：用它
+        let mut cache = Some("login");
+        assert_eq!(settle_opened(&mut cache, "root", 3, 4, live), Some("login"));
+        assert_eq!(cache, Some("login"));
+        // 缓存里的已失效、身份没换：换成新打开的
+        let mut cache = Some("old dead");
+        assert_eq!(settle_opened(&mut cache, "plain", 5, 5, live), Some("plain"));
+        assert_eq!(cache, Some("plain"));
+        // 缓存里的已失效、身份也换了：都不用
+        let mut cache = Some("old dead");
+        assert_eq!(settle_opened(&mut cache, "root", 5, 6, live), None);
+        assert_eq!(cache, Some("old dead"));
+    }
+
     #[test]
     fn su_without_password_is_only_blocked_for_non_root_logins() {
         // 普通用户登录：su 不给密码先拦下（免得服务器记一次认证失败）
@@ -2371,6 +2425,39 @@ mod tests {
         file_switch_user(&state, "alice".into(), Some("frank".into()), Some("su".into()), Some("frankpw".into()), None).await.unwrap();
         assert_eq!(file_shell(&state, "alice".into(), "id -un".into()).await.unwrap().trim(), "frank");
         round(&state, "alice", "frank").await;
+    }
+
+    /// 文件管理正以 root 的身份重开 SFTP（缓存的会话断了；sudo 要等一会儿）时用户切回了 alice：打开好的 root 会话不进缓存，
+    /// 之后列目录还是以 alice 的身份（读不了 /root）。
+    /// 容器同 sudo_upload_against_real_linux：`SSHL_SUDO_IT=127.0.0.1:2223 cargo test --lib switching_back_while_root_opens -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "需要 SSHL_SUDO_IT=host:port 指向 sudo 测试容器"]
+    async fn switching_back_while_root_opens_against_real_linux() {
+        use super::{file_list, file_switch_user};
+        use crate::ssh::SshSession;
+        use crate::state::AppState;
+        use std::sync::Arc;
+        let Ok(target) = std::env::var("SSHL_SUDO_IT") else { return };
+        let (host, port) = target.split_once(':').unwrap();
+        let alice = crate::ssh::do_handshake(host, port.parse().unwrap(), "alice", crate::ssh::Credentials::Password("alicepw"), crate::known_hosts::HostKeyCheck::trust_any_for_tests()).await.unwrap();
+        let state = Arc::new(AppState::new());
+        let session = Arc::new(SshSession::for_test(alice, "alice"));
+        state.insert("it".into(), session.clone()).await;
+        // 容器里以 root 重开约 30–40ms：在这之间的几个时刻切回去
+        for delay in [2, 5, 10, 15, 20] {
+            file_switch_user(&state, "it".into(), Some("root".into()), Some("sudo".into()), Some("alicepw".into()), None).await.unwrap();
+            assert!(file_list(&state, "it".into(), "/root".into()).await.is_ok(), "以 root 运行");
+            // 缓存的 root 会话断了：下一次列目录按当前身份（root）重开，开到一半时切回 alice
+            *session.sftp.lock().await = None;
+            let listing = tokio::spawn({
+                let state = state.clone();
+                async move { file_list(&state, "it".into(), "/tmp".into()).await }
+            });
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            file_switch_user(&state, "it".into(), None, None, None, None).await.unwrap();
+            listing.await.unwrap().unwrap();
+            assert!(file_list(&state, "it".into(), "/root".into()).await.is_err(), "{delay}ms 时切回：切回 alice 之后不能还以 root 列目录");
+        }
     }
 
     #[test]

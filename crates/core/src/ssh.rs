@@ -4,6 +4,7 @@
 // （界面的终端线程，由 libghostty-vt 解析），这里不解码、不缓冲。
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,6 +124,9 @@ pub struct SshSession {
     /// 终端切换了用户（su / sudo -i）后，文件管理以该用户身份运行：SFTP 换成以他身份起的
     /// sftp-server，删除 / chmod / chown 也以他身份执行。None = SSH 登录用户。
     pub elevation: Mutex<Option<Arc<crate::terminal_user::Elevation>>>,
+    /// 文件管理的身份换了几次（file_switch_user 拿着 sftp、elevation 两把锁时加一）：sftp_for 打开会话要好几秒，
+    /// 放进缓存前看它变没变，换之前的身份的会话不放进去。
+    pub identity_generation: AtomicU64,
     shell: ShellHandle,
 }
 
@@ -141,6 +145,7 @@ impl SshSession {
             passwd_cache: Mutex::new(None),
             group_cache: Mutex::new(None),
             elevation: Mutex::new(None),
+            identity_generation: AtomicU64::new(0),
             shell: shell_channel().0,
         }
     }
@@ -491,6 +496,7 @@ async fn connect_session(
         sftp: Mutex::new(None),
         passwd_cache: Mutex::new(None),
         elevation: Mutex::new(None),
+        identity_generation: AtomicU64::new(0),
         group_cache: Mutex::new(None),
         shell,
     });
