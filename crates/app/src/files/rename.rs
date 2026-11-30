@@ -76,6 +76,9 @@ mod tests {
         assert_eq!(rename_target("/Users/me/下载/报告.pdf", PaneKind::Local, "报告 终版.pdf"), Ok(Some("/Users/me/下载/报告 终版.pdf".into())));
         assert_eq!(rename_target("/srv/it's", PaneKind::Remote, "  it is  "), Ok(Some("/srv/it is".into())), "去掉首尾空白");
         assert_eq!(rename_target("/srv/a.txt", PaneKind::Remote, "A.txt"), Ok(Some("/srv/A.txt".into())), "只改大小写也算改了");
+        // `\` 是名字里的普通字符：改名留在原来的目录里，原名带 `\` 的不改就是没改
+        assert_eq!(rename_target("/srv/a\\b/x.txt", PaneKind::Remote, "y.txt"), Ok(Some("/srv/a\\b/y.txt".into())));
+        assert_eq!(rename_target("/srv/report\\2024.csv", PaneKind::Remote, "report\\2024.csv"), Ok(None));
     }
 
     #[test]

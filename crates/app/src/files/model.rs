@@ -104,13 +104,10 @@ pub fn normalize_remote_path(value: &str) -> String {
     collapse_slashes(&format!("/{value}"))
 }
 
+/// 本机（macOS）和服务器（SFTP）的路径都只用 `/` 分隔：`\` 是名字里的普通字符（systemd 转义的 `mnt-data\x2d1.mount.d`），
+/// 当成分隔符的话传进这样的目录会落到上一级、改名会把文件挪出去（`join_path`、`basename`、`parent_path` 都是）。
 pub fn join_path(directory: &str, name: &str) -> String {
-    let separator = if directory.contains('\\') { '\\' } else { '/' };
-    if directory.ends_with(separator) {
-        format!("{directory}{name}")
-    } else {
-        format!("{directory}{separator}{name}")
-    }
+    if directory.ends_with('/') { format!("{directory}{name}") } else { format!("{directory}/{name}") }
 }
 
 fn is_drive(value: &str) -> bool {
@@ -119,24 +116,11 @@ fn is_drive(value: &str) -> bool {
 }
 
 pub fn parent_path(path: &str, kind: PaneKind) -> String {
-    if kind == PaneKind::Remote {
-        let normalized = normalize_remote_path(path);
-        let clean = normalized.trim_end_matches('/');
-        if clean.is_empty() {
-            return "/".into();
-        }
-        return match clean.rfind('/') {
-            Some(index) if index > 0 => clean[..index].to_string(),
-            _ => "/".into(),
-        };
-    }
-    let separator = if path.contains('\\') { '\\' } else { '/' };
-    let clean = path.trim_end_matches(['/', '\\']);
-    let index = clean.rfind(['/', '\\']);
-    match index {
-        None | Some(0) => separator.to_string(),
-        Some(index) if is_drive(&clean[..index]) => format!("{}{separator}", &clean[..index]),
-        Some(index) => clean[..index].to_string(),
+    let normalized = if kind == PaneKind::Remote { normalize_remote_path(path) } else { path.to_string() };
+    let clean = normalized.trim_end_matches('/');
+    match clean.rfind('/') {
+        Some(index) if index > 0 => clean[..index].to_string(),
+        _ => "/".into(),
     }
 }
 
@@ -173,7 +157,7 @@ pub fn bookmark_lines(bookmark: &Bookmark) -> (String, String) {
 }
 
 pub fn basename(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
+    path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
 }
 
 pub fn format_file_size(bytes: u64) -> String {
@@ -406,8 +390,19 @@ mod tests {
         assert_eq!(parent_path("/var/log/", PaneKind::Remote), "/var");
         assert_eq!(parent_path("/Users/me/Downloads", PaneKind::Local), "/Users/me");
         assert_eq!(parent_path("/Users", PaneKind::Local), "/");
-        assert_eq!(parent_path("C:\\Users\\me", PaneKind::Local), "C:\\Users");
-        assert_eq!(parent_path("C:\\Users", PaneKind::Local), "C:\\");
+        assert_eq!(parent_path("/", PaneKind::Local), "/");
+    }
+
+    /// 路径只用 `/` 分隔，`\` 是名字里的普通字符。以前当成了分隔符：传进 systemd 的 `mnt-data\x2d1.mount.d` 落在了
+    /// /etc/systemd/system 里、在 /srv/a\b 里改名把文件挪了出去、下载 report\2024.csv 存成了 2024.csv。
+    #[test]
+    fn a_backslash_is_part_of_the_name() {
+        let dir = "/etc/systemd/system/mnt-data\\x2d1.mount.d";
+        assert_eq!(join_path(dir, "override.conf"), format!("{dir}/override.conf"));
+        assert_eq!(parent_path(&format!("{dir}/override.conf"), PaneKind::Remote), dir);
+        assert_eq!(basename("/srv/report\\2024.csv"), "report\\2024.csv");
+        assert_eq!(basename("/Users/me/a\\b.txt"), "a\\b.txt");
+        assert_eq!(parent_path("/Users/me/a\\b", PaneKind::Local), "/Users/me");
     }
 
     #[test]
@@ -424,7 +419,7 @@ mod tests {
     fn join_uses_the_directory_separator() {
         assert_eq!(join_path("/home/bob", "a.txt"), "/home/bob/a.txt");
         assert_eq!(join_path("/", "a.txt"), "/a.txt");
-        assert_eq!(join_path("C:\\Users", "a.txt"), "C:\\Users\\a.txt");
+        assert_eq!(join_path("/home/bob/", "a.txt"), "/home/bob/a.txt");
     }
 
     #[test]
