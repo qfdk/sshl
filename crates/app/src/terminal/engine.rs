@@ -288,6 +288,7 @@ struct Painter {
 ///    nvim 退出前按 xterm-256color 的 terminfo（Se=`\e[2 q`）发「不闪的方块」，然后才离开备用屏，不恢复的话之后 shell 里光标一直不闪
 ///    （用户 2026-11-23 报过；Ghostty 的 terminfo 里 Se 是 `\e[0 q`，它那里没这个问题。服务器上的 terminfo 我们改不了，所以在这边处理）。
 ///
+/// 软复位（DECSTR，`CSI ! p`）在 libghostty 里也把光标样式回到默认，这里当作 DECSCUSR 0 记下（GNU screen 的 is2 就以它打头）。
 /// 状态跨输出切片保留，序列被切成两片也认得出。
 #[derive(Default)]
 struct CursorPolicy {
@@ -312,6 +313,8 @@ enum Scan {
     Esc,
     Csi,
     CsiSpace,
+    /// `CSI !` 之后（DECSTR）。
+    CsiBang,
     /// `CSI ?` 之后（DEC 私有模式）。
     CsiPrivate,
 }
@@ -359,6 +362,11 @@ impl CursorPolicy {
                 (Scan::Csi, b' ') => Scan::CsiSpace,
                 (Scan::CsiSpace, b'q') => {
                     self.set_style(self.param);
+                    Scan::Ground
+                }
+                (Scan::Csi, b'!') => Scan::CsiBang,
+                (Scan::CsiBang, b'p') => {
+                    self.set_style(0);
                     Scan::Ground
                 }
                 _ => Scan::Ground,
@@ -1401,6 +1409,20 @@ mod tests {
         // reset（RIS）回到默认、回到主屏：之后在主屏上设的不当成备用屏里的
         assert_eq!(cursor(&mut engine, &shared, b"\x1b[?1049h\x1bc"), (CursorShape::Bar, true), "RIS 回到默认");
         assert_eq!(cursor(&mut engine, &shared, b"\x1b[2 q\x1b[?1049h\x1b[5 q\x1b[?1049l"), (CursorShape::Block, false), "RIS 之后主屏上设的照旧算主屏");
+    }
+
+    /// 软复位（DECSTR，`CSI ! p`）在 libghostty 里也把光标样式回到默认（同 xterm）：之后不能再按软复位前的 DECSCUSR
+    /// 把闪烁关掉，那样成了不闪的竖线。在备用屏里软复位只算备用屏的，离开时照旧回到主屏上设的。
+    /// （一片输出以 DECSTR 结尾时 `GnuScreen` 先留着它，看后面是不是 screen 的 smcup，所以后面都带点字。）
+    #[test]
+    fn a_soft_reset_brings_back_the_default_cursor() {
+        let (mut engine, shared) = engine();
+        assert_eq!(cursor(&mut engine, &shared, b"\x1b[2 q"), (CursorShape::Block, false));
+        assert_eq!(cursor(&mut engine, &shared, b"\x1b[!p$ "), (CursorShape::Bar, true), "软复位：回到闪烁竖线");
+        assert_eq!(cursor(&mut engine, &shared, b"\x1b[2 q\x1b[!"), (CursorShape::Block, false), "还没收完");
+        assert_eq!(cursor(&mut engine, &shared, b"p$ "), (CursorShape::Bar, true), "软复位分两片到");
+        assert_eq!(cursor(&mut engine, &shared, b"\x1b[2 q\x1b[?1049h\x1b[!p~"), (CursorShape::Bar, true), "备用屏里软复位");
+        assert_eq!(cursor(&mut engine, &shared, b"\x1b[?1049l"), (CursorShape::Block, false), "回到主屏上设的不闪方块");
     }
 
     /// GNU screen 连上时先发 is2（DECSTR 打头）再发 smcup：不进备用屏，它滚出去的行进回滚历史（滚轮、⌘F 都能用），
