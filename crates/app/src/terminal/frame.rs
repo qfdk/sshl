@@ -404,10 +404,19 @@ pub fn openable(url: &str) -> bool {
         .any(|scheme| url.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)))
 }
 
-/// 网址里的主机（小写，不带用户名和端口）；不是 `协议://主机…` 的形式是 None。
+/// 浏览器按主机找站的网址（http / https / ftp，ASCII 不分大小写）。
+fn web_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| ["http", "https", "ftp"].iter().any(|web| scheme.eq_ignore_ascii_case(web)))
+}
+
+/// 网址里的主机（小写，不带用户名和端口），照浏览器（WHATWG URL）的认法：协议后面的 / 和 \ 不管几个都跳过，
+/// 主机到下一个 / \ ? # 为止。不是 `web_scheme` 的、主机是空的是 None。
 fn link_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    if !web_scheme(url) {
+        return None;
+    }
+    let rest = url.split_once(':')?.1.trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let host = authority.rsplit('@').next()?;
     // IPv6 写在方括号里，里面的冒号不是端口
     let host = match host.strip_prefix('[').and_then(|v6| v6.split_once(']')) {
@@ -419,8 +428,12 @@ fn link_host(url: &str) -> Option<String> {
 
 /// 屏幕上显示的是网址 `shown`，程序给它挂的超链接（OSC 8）却指向另一个站 `target`：打开前要让用户看到真正的目标。
 /// 悬停时看不到 OSC 8 的目标，服务器的输出可以写着 github.com、点下去开的是别处。同一个站（显示的是截断的网址）不算。
+/// 是网页地址却认不出主机的（`https:///`）也算：浏览器会开到哪儿说不准。
 pub fn disguised(shown: &str, target: &str) -> bool {
-    matches!((link_host(shown), link_host(target)), (Some(shown), Some(target)) if shown != target)
+    match (link_host(shown), link_host(target)) {
+        (Some(shown), Some(target)) => shown != target,
+        (shown_host, target_host) => (shown_host.is_none() && web_scheme(shown)) || (target_host.is_none() && web_scheme(target)),
+    }
 }
 
 /// ⌘ 点击链接之后做什么。
@@ -811,6 +824,23 @@ mod tests {
         assert!(!disguised("https://[::1]:8080/a", "https://[::1]/b"));
         // 邮件地址没有主机可比
         assert!(!disguised("mailto:me@example.com", "https://example.com"));
+    }
+
+    /// 浏览器（WHATWG）把协议后面的 / 和 \ 不管几个都跳过，\ 也算路径的开头：`https:///evil.example` 开的是 evil.example。
+    /// 主机照同样的规矩认，不然显示 github.com、指向 evil.example 的超链接不弹框就开了。
+    #[test]
+    fn hosts_are_read_the_way_browsers_read_them() {
+        assert!(disguised("https://github.com/login", "https:///evil.example/login"));
+        assert!(disguised("https://github.com/login", "https://\\evil.example/login"));
+        assert!(disguised("https://github.com/", "https://evil.example\\@github.com/"), "\\ 后面是路径，@ 后面的不是主机");
+        assert!(disguised("https:///github.com/login", "https://evil.example/login"), "屏幕上的也一样认");
+        assert!(!disguised("https:///github.com/a", "https://github.com/b"), "多几个斜杠还是同一个站");
+        // 是网页地址却认不出主机：浏览器会开到哪儿说不准，先问
+        assert!(disguised("https://github.com", "https:///"));
+        assert!(disguised("https://github.com", "https://user@:443/"));
+        let lines = [("https://github.com/login", false)];
+        let confirm = Some(LinkClick::Confirm { shown: "https://github.com/login".into(), target: "https:///evil.example/login".into() });
+        assert_eq!(click(&lines, 3, 0, Some("https:///evil.example/login")), confirm);
     }
 
     fn click(lines: &[(&str, bool)], x: usize, y: usize, hyperlink: Option<&str>) -> Option<LinkClick> {
