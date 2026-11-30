@@ -152,6 +152,7 @@ fn main() {
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        fullscreen::no_system_menu_item();
         set_menus(cx);
 
         // 主窗口直接按主屏可用区域创建

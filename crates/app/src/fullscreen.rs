@@ -1,3 +1,5 @@
+//! 原生全屏。菜单栏「窗口」里只要我们自己那一项（[`no_system_menu_item`]）。
+//!
 //! 原生全屏里关窗口（红点、没有标签时 ⌘W）。关窗口只是把应用藏起来（`Workspace::close_window`），
 //! 可 macOS 不藏原生全屏里的应用：`hide:` 直接被忽略，红点看着没反应（用户 2026-11-25 报）。
 //! 退出全屏的动画途中藏也不行：系统先报「已隐藏」，动画结束时又把窗口拿回来。
@@ -10,8 +12,21 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
+
+/// 系统自己往「窗口」菜单里加的「Enter Full Screen」不要：我们有自己的一项（跟着应用里的语言，显示设置里改过的快捷键）。
+/// GPUI 只在菜单名正好是 Window 时把它登记成系统的窗口菜单，所以英文界面里会多出这一项，两个全屏挨着。
+/// 关它的开关同 Electron / Chromium；只登记在内存里（registerDefaults），不写进偏好设置文件。建菜单之前调。
+pub fn no_system_menu_item() {
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSFullScreenMenuItemEverywhere".as_ptr()];
+        let no: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+        let entry: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: no, forKey: key];
+        let _: () = msg_send![defaults, registerDefaults: entry];
+    }
+}
 
 /// 退出失败时 AppKit 只告诉窗口代理（GPUI 占着），不发通知，请求会一直留着。
 /// 超过这么久才退出的不算，免得之后用户自己退出全屏时应用突然藏起来。

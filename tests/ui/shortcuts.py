@@ -343,6 +343,23 @@ def w_full_screen_cmd_w_hides():
     return expect(s0["fullscreen"] and alive() and s1["hidden"] and not s1["fullscreen"], f"{s0} / {s1}")
 
 
+def menu_items(index):
+    p = f"(first process whose unix id is {pid})"
+    out = subprocess.run(["osascript", "-e", f'tell application "System Events" to tell {p} to get name of every menu item of menu 1 of menu bar item {index} of menu bar 1'],
+                         capture_output=True, text=True).stdout.strip()
+    return [item.strip() for item in out.split(",")]
+
+
+def w_english_window_menu_one_full_screen_item():
+    # GPUI 只在菜单名正好是 Window（英文界面）时把它登记成系统的窗口菜单，系统就自己加一项 Enter Full Screen，
+    # 和我们的 Enter / Exit Full Screen 重复（fullscreen.rs 的 no_system_menu_item 关掉了系统那一项）
+    dh("language en")
+    time.sleep(0.8)
+    items = menu_items(4)
+    full = [item for item in items if "Full Screen" in item and "Tile" not in item]
+    return expect(full == ["Enter / Exit Full Screen"], f"{items}")
+
+
 def m_prompt_blocks(shortcut, mods, check):
     def run():
         local_tab(7020)
@@ -470,6 +487,7 @@ CASES = [
     ("没有标签 ⌘Q → 直接退", q_no_tabs),
     ("🌐F / ⌃⌘F → 进出全屏", full_screen_case(w_full_screen_keys)),
     ("全屏、没有标签 ⌘W → 退出全屏并藏起来", full_screen_case(w_full_screen_cmd_w_hides)),
+    ("英文界面 Window 菜单只有一个全屏项", w_english_window_menu_one_full_screen_item),
     ("关标签确认框开着时 ⌘Q → 不叠退出框", q_while_close_prompt),
     ("确认框开着 ⌘N → 不开新建连接",
      m_prompt_blocks("n", "cmd", lambda b, s: s["conn_dialog"])),
