@@ -360,15 +360,10 @@ pub(crate) fn normalize(path: &str) -> String {
 }
 
 /// 一个目录里直接放着的文件（不含子目录）：(名字, 大小)，从大到小。磁盘页每一层把它们和子目录放在一起排，看得出是哪个文件占的。
-/// 远程走文件管理的 SFTP（当前身份，大小是文件长度）；本机按实际占的块算（同扫描）。
+/// 远程走文件管理的 SFTP（当前身份，大小是文件长度）；本机按实际占的块算（同扫描）。符号链接都只算它自己，不跟随（同 du）。
 pub async fn files_in(state: &AppState, machine: &Machine, path: &str) -> AppResult<Vec<(String, u64)>> {
     let mut files: Vec<(String, u64)> = match machine {
-        Machine::Remote(session_id) => crate::sftp::file_list(state, session_id.clone(), path.to_string())
-            .await?
-            .into_iter()
-            .filter(|entry| !entry.is_directory)
-            .map(|entry| (entry.name, entry.size))
-            .collect(),
+        Machine::Remote(session_id) => crate::sftp::file_sizes(state, session_id.clone(), path.to_string()).await?,
         Machine::Local => {
             let path = path.to_string();
             tokio::task::spawn_blocking(move || local_files(&path)).await.map_err(|e| AppError::Other(format!("list: {e}")))??

@@ -1696,6 +1696,27 @@ async fn download_tree(
     Ok(())
 }
 
+/// 磁盘页：目录里直接放着的、不是目录的东西（名字, 大小）。符号链接不跟随（同 du、本机的扫描）：只算链接自己，
+/// 不然指向大文件的链接（`/boot/vmlinuz`、`/usr/lib` 里的 .so）按目标的大小排进「最大的文件」，其实几乎不占地方。
+/// 以文件管理当前身份列。
+pub async fn file_sizes(state: &AppState, session_id: String, path: String) -> AppResult<Vec<(String, u64)>> {
+    let session = state.get(&session_id).await
+        .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
+    let sftp = sftp_for(&session).await?;
+    list_file_sizes(&sftp, &path).await
+}
+
+async fn list_file_sizes(sftp: &SftpSession, path: &str) -> AppResult<Vec<(String, u64)>> {
+    let entries = sftp.read_dir(path).await
+        .map_err(|e| AppError::Sftp(format!("read_dir {path}: {e}")))?;
+    Ok(entries
+        .filter_map(|e| {
+            let (name, meta) = (e.file_name(), e.metadata());
+            (plain_name(&name) && !meta.is_dir()).then(|| (name, meta.size.unwrap_or(0)))
+        })
+        .collect())
+}
+
 /// 服务器上一个文件此刻的样子（大小 + 修改时间，秒）：打开编辑的文件传回去之前比一比，看这期间有没有被别人改过。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteStamp {
@@ -4674,7 +4695,7 @@ mod tests {
     /// 本机自带的 OpenSSH sftp-server（macOS 的 /usr/libexec/sftp-server）经管道接上：真实的服务端、真实的文件系统，
     /// 不要 Docker。测符号链接、权限这类要看服务端真实行为的。找不到 sftp-server 的机器上这些测试直接跳过。
     mod local_server {
-        use super::super::{create_remote_dir_all, download_tree, upload_tree};
+        use super::super::{create_remote_dir_all, download_tree, list_file_sizes, upload_tree};
         use russh_sftp::client::SftpSession;
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -4730,6 +4751,22 @@ mod tests {
                 assert!(!locked.join("new").exists());
             }
             std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// 磁盘页的「这一层的文件」：指向大文件的链接只算链接自己（同 du），不按目标的大小排进最大的文件里；
+        /// 指向目录的链接也是这一层的一项（不是子目录），子目录不列。
+        #[tokio::test]
+        async fn folder_file_sizes_count_a_symlink_as_itself() {
+            let Some((sftp, _server)) = serve().await else { return };
+            let root = temp_dir("sizes");
+            std::fs::create_dir(root.join("sub")).unwrap();
+            std::fs::write(root.join("big.bin"), vec![0u8; 300_000]).unwrap();
+            std::os::unix::fs::symlink("big.bin", root.join("link")).unwrap();
+            std::os::unix::fs::symlink("sub", root.join("to-sub")).unwrap();
+            let mut files = list_file_sizes(&sftp, &text(&root)).await.unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            files.sort();
+            assert_eq!(files, [("big.bin".to_string(), 300_000), ("link".to_string(), 7), ("to-sub".to_string(), 3)]);
         }
 
         /// 一个目录里放上各种不是普通文件的东西：指向文件的链接（传它指向的内容）、指向目录的链接、坏链接、命名管道。
