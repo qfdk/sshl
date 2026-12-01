@@ -355,9 +355,11 @@ impl SettingsDialog {
             }
             Recorded::Set(keys) => {
                 self.stop_recording(cx);
-                match keymap::conflict(id, &keys, keymap::active(cx)) {
-                    None => self.set_keys(id, vec![keys], cx),
-                    Some(other) => self.confirm_takeover(command, other, keys, window, cx),
+                let others = keymap::conflicts(id, &keys, keymap::active(cx));
+                if others.is_empty() {
+                    self.set_keys(id, vec![keys], cx);
+                } else {
+                    self.confirm_takeover(command, others, keys, window, cx);
                 }
             }
         }
@@ -373,9 +375,17 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// 录的键已经给了别的命令：问一下，改用的话那条命令去掉这个键（它还有别的键就留着别的）。
-    fn confirm_takeover(&mut self, command: &'static Command, other: &'static Command, keys: String, window: &mut Window, cx: &mut Context<Self>) {
-        let (label, other_label) = (command.label(), other.label());
+    /// 录的键已经给了别的命令（可能不止一条：⌘A 是终端和文件管理各自的「全选」）：问一下，
+    /// 改用的话那些命令都去掉这个键（还有别的键就留着别的）。
+    fn confirm_takeover(&mut self, command: &'static Command, others: Vec<&'static Command>, keys: String, window: &mut Window, cx: &mut Context<Self>) {
+        let mut other_labels: Vec<String> = Vec::new();
+        for other in &others {
+            let label = other.label();
+            if !other_labels.contains(&label) {
+                other_labels.push(label);
+            }
+        }
+        let (label, other_label) = (command.label(), other_labels.join(" / "));
         let options = prompts::Options::new(tr!("{} 已经是「{}」的快捷键", keymap::display(&keys), other_label))
             .message(tr!("改给「{}」后，「{}」就不再用这个快捷键。", label, other_label))
             .confirm(tr!("改用"));
@@ -385,10 +395,8 @@ impl SettingsDialog {
                 return;
             }
             let _ = this.update(cx, |_, cx| {
-                let remaining: Vec<String> = keymap::active(cx).get(other.id).into_iter().flatten().filter(|k| **k != keys).cloned().collect();
                 let mut overrides = settings::get(cx).key_bindings.clone();
-                keymap::assign_in(cx, &mut overrides, other.id, remaining);
-                keymap::assign_in(cx, &mut overrides, command.id, vec![keys]);
+                keymap::take_over_in(cx, &mut overrides, command.id, &keys, &others);
                 settings::preview(cx, |s| s.key_bindings = overrides);
                 cx.notify();
             });

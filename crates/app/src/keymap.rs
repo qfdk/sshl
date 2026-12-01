@@ -225,15 +225,35 @@ fn scope(group: Group) -> Scope {
     }
 }
 
-/// 把 `keys` 给 `id` 的话会和哪条命令撞上：同一个键，管用的地方有重叠。
-pub fn conflict(id: &str, keys: &str, active: &Active) -> Option<&'static Command> {
-    let command = find(id)?;
+/// 把 `keys` 给 `id` 的话会和哪些命令撞上：同一个键，管用的地方有重叠。可能不止一条：
+/// ⌘A 是终端和文件管理各自的「全选」，给一条哪儿都管用的命令时两条都撞。
+pub fn conflicts(id: &str, keys: &str, active: &Active) -> Vec<&'static Command> {
+    let Some(command) = find(id) else { return Vec::new() };
     let mine = scope(command.group);
-    COMMANDS.iter().filter(|other| other.id != id).find(|other| {
-        let theirs = scope(other.group);
-        let overlap = mine == Scope::Everywhere || theirs == Scope::Everywhere || mine == theirs;
-        overlap && active.get(other.id).is_some_and(|set| set.iter().any(|k| k == keys))
-    })
+    COMMANDS
+        .iter()
+        .filter(|other| other.id != id)
+        .filter(|other| {
+            let theirs = scope(other.group);
+            let overlap = mine == Scope::Everywhere || theirs == Scope::Everywhere || mine == theirs;
+            overlap && active.get(other.id).is_some_and(|set| set.iter().any(|k| k == keys))
+        })
+        .collect()
+}
+
+/// 撞上了、用户点了「改用」：`keys` 给 `id`，撞上的每一条（`others`）都去掉这个键（还有别的键就留着别的）。
+/// 只去掉第一条的话另一条还绑着它：文件管理里 ⌘A 照旧是全选，新给的命令在那儿不管用。
+pub fn take_over(overrides: &mut Overrides, id: &str, keys: &str, others: &[&Command], active: &Active, layout: Layout) {
+    for other in others {
+        let remaining: Vec<String> = active.get(other.id).into_iter().flatten().filter(|k| *k != keys).cloned().collect();
+        assign(overrides, other.id, remaining, layout);
+    }
+    assign(overrides, id, vec![keys.to_string()], layout);
+}
+
+/// 按当前键盘布局做 [`take_over`]。
+pub fn take_over_in(cx: &App, overrides: &mut Overrides, id: &str, keys: &str, others: &[&Command]) {
+    with_layout(cx, |layout| take_over(overrides, id, keys, others, active(cx), layout));
 }
 
 /// 录快捷键时按下的一个键怎么算。
@@ -508,15 +528,35 @@ mod tests {
     #[test]
     fn conflicts_only_where_both_shortcuts_work() {
         let active = resolve(&Overrides::new(), &us);
-        assert_eq!(conflict("new-connection", "cmd-k", &active).map(|c| c.id), Some("quick-connect"));
-        assert_eq!(conflict("new-connection", "cmd-c", &active).map(|c| c.id), Some("terminal-copy"), "工作区的键在终端里也管用");
-        assert_eq!(conflict("terminal-copy", "cmd-a", &active).map(|c| c.id), Some("terminal-select-all"));
-        assert_eq!(conflict("terminal-copy", "cmd-d", &active).map(|c| c.id), None, "终端和文件管理是两页，各用各的");
-        assert_eq!(conflict("files-toggle-bookmark", "cmd-a", &active).map(|c| c.id), Some("files-select-all"));
-        assert_eq!(conflict("files-toggle-bookmark", "cmd-c", &active).map(|c| c.id), None);
-        assert_eq!(conflict("quick-connect", "cmd-k", &active).map(|c| c.id), None, "自己不算");
-        assert_eq!(conflict("quick-connect", "ctrl-alt-k", &active).map(|c| c.id), None);
-        assert_eq!(conflict("new-connection", "ctrl-tab", &active).map(|c| c.id), Some("next-tab"), "第二个默认键也算");
+        let ids = |id: &str, keys: &str| conflicts(id, keys, &active).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids("new-connection", "cmd-k"), ["quick-connect"]);
+        assert_eq!(ids("new-connection", "cmd-c"), ["terminal-copy"], "工作区的键在终端里也管用");
+        assert_eq!(ids("terminal-copy", "cmd-a"), ["terminal-select-all"]);
+        assert!(ids("terminal-copy", "cmd-d").is_empty(), "终端和文件管理是两页，各用各的");
+        assert_eq!(ids("files-toggle-bookmark", "cmd-a"), ["files-select-all"]);
+        assert!(ids("files-toggle-bookmark", "cmd-c").is_empty());
+        assert!(ids("quick-connect", "cmd-k").is_empty(), "自己不算");
+        assert!(ids("quick-connect", "ctrl-alt-k").is_empty());
+        assert_eq!(ids("new-connection", "ctrl-tab"), ["next-tab"], "第二个默认键也算");
+        assert_eq!(ids("new-connection", "cmd-a"), ["terminal-select-all", "files-select-all"], "终端、文件管理的全选都撞上");
+    }
+
+    /// ⌘A 给「新建连接」（点了「改用」）：终端和文件管理的「全选」都去掉 ⌘A。以前只去掉第一条，
+    /// 文件管理里 ⌘A 照旧是全选（文件管理的上下文更深，压过工作区的），新给的快捷键在那儿不管用。
+    #[test]
+    fn taking_over_a_shortcut_removes_it_from_every_command_that_had_it() {
+        let active = resolve(&Overrides::new(), &us);
+        let others = conflicts("new-connection", "cmd-a", &active);
+        let mut overrides = Overrides::new();
+        take_over(&mut overrides, "new-connection", "cmd-a", &others, &active, &us);
+        let after = resolve(&overrides, &us);
+        let holders: Vec<&str> = COMMANDS.iter().filter(|c| after[c.id].iter().any(|k| k == "cmd-a")).map(|c| c.id).collect();
+        assert_eq!(holders, ["new-connection"]);
+        // 还有别的键的命令留着别的
+        let others = conflicts("quick-connect", "ctrl-tab", &active);
+        let mut overrides = Overrides::new();
+        take_over(&mut overrides, "quick-connect", "ctrl-tab", &others, &active, &us);
+        assert_eq!(resolve(&overrides, &us)["next-tab"], ["cmd-}"]);
     }
 
     #[test]
