@@ -41,7 +41,9 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 - Find (⌘F): searches the screen and the whole scrollback, highlights matches, Enter jumps through them
 - GNU screen output goes into the normal scrollback, so the mouse wheel and ⌘F work inside `screen` without touching `~/.screenrc` on the server
 - ⌘-click a URL to open it in the browser (wrapped long links and program-declared hyperlinks both work); ⌘+ / ⌘- / ⌘0 change the font size
-- Switch tabs with ⌘1 … ⌘9, ⌘⇧[ / ⌘⇧] (or ⌃Tab / ⌃⇧Tab); double-click or right-click a tab to rename it
+- Mac editing keys, as in Ghostty: ⌘← / ⌘→ go to the start / end of the line, ⌘⌫ deletes to the start, ⌥← / ⌥→ move by word
+- Pasting several lines into a program that would run each line as it arrives (no bracketed paste) asks first
+- Switch tabs with ⌘1 … ⌘9, ⌘⇧[ / ⌘⇧] (or ⌃Tab / ⌃⇧Tab); double-click or right-click a tab to rename it. Full screen with 🌐F or ⌃⌘F
 - Switch between Terminal / Files / System with ⌘I / ⌘O / ⌘P
 - Snippets (⌘⇧P): save frequent commands and run them with Enter. A snippet can be shared by all servers or belong to one
 - Directory favorites (⌘⇧D): star the directories you use often and `cd` there with Enter (in the file manager it jumps directly). Each server has its own list, and so does the local terminal; favorites can be named
@@ -53,12 +55,15 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 - Groups, with drag-and-drop to reorder and move between groups in the sidebar. The sidebar can be hidden entirely (⌘B) so the terminal takes the full width
 - Each connection shows its server's OS logo (Ubuntu, Debian, CentOS, Alpine, macOS…), detected automatically when you log in; Settings → Appearance can switch to a plain server icon
 - A background pool of pre-warmed connections plus `TCP_NODELAY` make the first connection fast, and the first screen of output is never lost or reordered
+- Closing the window keeps SSHL and every session running in the background; click the Dock icon to come back. ⌘Q asks first while tabs are open
 
 **File manager**
 - Local and remote panes side by side; drag the divider to resize
 - Upload and download files and directories: transfers queue up one at a time, show speed and time remaining, and can be stopped midway. If a file with the same name exists, SSHL asks whether to overwrite or skip
 - Follows the terminal: wherever you `cd` in the terminal, the file manager goes too. After `sudo -i` in the terminal, the file manager also works as root
 - Drop a file onto the terminal to upload it to the terminal's current directory; star remote directories you use often (⌘D)
+- Double-click a file to open it. A remote text file opens in your local editor (images, PDFs and media in Preview or QuickTime), and every save is uploaded back; if the file changed on the server in the meantime, SSHL asks first. Saves made while the connection is down are uploaded once it reconnects
+- Rename in place: select an item and press Enter, or right-click › Rename
 - Create remote directories, change permissions (common modes in one click) and ownership
 - SFTP reuses the existing SSH session, so no extra connection is made
 
@@ -76,11 +81,11 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 
 ### Download
 
-Download the macOS build from [Releases](https://github.com/qfdk/sshl/releases), unzip it, and drag it into Applications.
+Download the macOS build from [Releases](https://github.com/qfdk/sshl/releases), unzip it, drag it into Applications, and open it from there.
 
 The app is signed with a Developer ID and notarized by Apple, so it opens with a double-click.
 
-Each time you open SSHL it checks GitHub for a new release and, when there is one, offers to open its download page; SSHL → Check for Updates… checks right away, and Settings → About turns the check off. Nothing is downloaded or installed automatically, and apart from your own servers this is the only request SSHL makes.
+Each time you open SSHL it checks GitHub for a new release. When there is one, click Update and Restart: SSHL downloads it, checks that it is signed by the same developer and is exactly that version, replaces itself and reopens. Nothing is downloaded until you click. SSHL → Check for Updates… checks right away, and Settings → About turns the automatic check off. Apart from your own servers, GitHub is the only place SSHL connects to.
 
 When you connect to a host on your local network, macOS asks for the "Local Network" permission — allow it. If you get `No route to host`, enable SSHL in System Settings → Privacy & Security → Local Network.
 
