@@ -348,6 +348,14 @@ impl TerminalView {
                         cx.notify();
                     }
                     UiMsg::Engine(engine::Event::Bell) => {}
+                    // 程序往剪贴板写（OSC 52）；测试口开着时只记日志、不碰系统剪贴板（同点链接）
+                    UiMsg::Engine(engine::Event::Clipboard(text)) => {
+                        if crate::test_hook_on() {
+                            tracing::info!("clipboard write: {text}");
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
                     // 已经换掉的连接结束了：不关新连接的事
                     UiMsg::Closed(connection) if connection != view.sink.connection => {}
                     UiMsg::Closed(_) => {

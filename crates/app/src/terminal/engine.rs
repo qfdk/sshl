@@ -20,7 +20,7 @@ use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator}
 use libghostty_vt::screen::{CellWide, GridRef, Screen, TrackedGridRef};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
-use libghostty_vt::terminal::{CursorStyle, Mode, ScrollViewport};
+use libghostty_vt::terminal::{ClipboardLocation, ClipboardWriteError, CursorStyle, Mode, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
 use sshl_core::ssh::ShellHandle;
 
@@ -126,6 +126,8 @@ pub enum Event {
     Frame,
     /// 程序响铃（BEL）。
     Bell,
+    /// 程序要往剪贴板里写这段文字（OSC 52，见 [`clipboard_text`]）。
+    Clipboard(String),
 }
 
 struct Shared {
@@ -424,6 +426,17 @@ fn is_alternate_screen(mode: u16) -> bool {
     matches!(mode, 47 | 1047 | 1049)
 }
 
+/// 程序要写进剪贴板的文字：系统剪贴板（OSC 52 的 `c`）或选区（`s`，macOS 没有单独的选区剪贴板，同样写系统剪贴板），
+/// 取第一份纯文字（`text/plain`，UTF-8）。primary、图片这类、清空剪贴板的请求不理。
+fn clipboard_text<'a>(location: ClipboardLocation, contents: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<String> {
+    if location == ClipboardLocation::Primary {
+        return None;
+    }
+    contents
+        .filter(|(mime, _)| mime.len() >= 10 && mime[..10].eq_ignore_ascii_case(b"text/plain"))
+        .find_map(|(_, data)| std::str::from_utf8(data).ok().map(str::to_string))
+}
+
 impl Engine {
     fn new(
         size: GridSize,
@@ -445,6 +458,20 @@ impl Engine {
         term.on_pty_write(move |_, data| reply.lock().unwrap().write(data.to_vec()))?;
 
         let notify: Rc<dyn Fn(Event) + Send> = Rc::from(notify);
+        // 程序往剪贴板写（OSC 52：远程的 vim / tmux / Mistral Vibe 复制时都这么做）：同 Ghostty 默认的 clipboard-write = allow，
+        // 写进系统剪贴板。不接的话 libghostty 直接丢掉，在这些程序里复制什么都进不了剪贴板。
+        // 读剪贴板（OSC 52 `?`）不接：远程的程序读不到这台机器的剪贴板（Ghostty 默认也要先问）。
+        let clipboard = notify.clone();
+        term.on_clipboard_write(move |_, write| {
+            let text = clipboard_text(write.location(), write.contents().map(|content| (content.mime, content.data)));
+            match text {
+                Some(text) => {
+                    clipboard(Event::Clipboard(text));
+                    write.reply(Ok(()), false);
+                }
+                None => write.reply(Err(ClipboardWriteError::Unsupported), false),
+            }
+        })?;
         let painter = Rc::new(RefCell::new(Painter {
             render: RenderState::new()?,
             row_it: RowIterator::new()?,
@@ -1492,6 +1519,40 @@ mod tests {
         let shared = Arc::new(Shared { frame: Mutex::new(Arc::new(Frame::default())), notified: AtomicBool::new(false) });
         let size = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
         (Engine::new(size, shell, term::find(term::DEFAULT_ID), shared.clone(), Box::new(|_| {})).unwrap(), shared)
+    }
+
+    /// 程序用 OSC 52 往剪贴板写（Mistral Vibe 复制时发 `ESC ] 52 ; c ; base64 BEL`，远程 vim / tmux 也是）：
+    /// 文字交给界面写进系统剪贴板；primary、空的（清空请求）、不是文字的不理。
+    #[test]
+    fn programs_can_write_text_to_the_clipboard() {
+        let (shell, _rx) = sshl_core::ssh::shell_channel();
+        let shared = Arc::new(Shared { frame: Mutex::new(Arc::new(Frame::default())), notified: AtomicBool::new(false) });
+        let size = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = written.clone();
+        let mut engine = Engine::new(
+            size,
+            shell,
+            term::find(term::DEFAULT_ID),
+            shared,
+            Box::new(move |event| {
+                if let Event::Clipboard(text) = event {
+                    sink.lock().unwrap().push(text);
+                }
+            }),
+        )
+        .unwrap();
+        // "hello 世界" 的 base64；第二条用 ST 结尾；p 是 primary，空的是清空
+        engine.term.vt_write(b"\x1b]52;c;aGVsbG8g5LiW55WM\x07");
+        engine.term.vt_write(b"\x1b]52;c;c2Vjb25k\x1b\\");
+        engine.term.vt_write(b"\x1b]52;p;cHJpbWFyeQ==\x07");
+        engine.term.vt_write(b"\x1b]52;c;\x07");
+        assert_eq!(*written.lock().unwrap(), ["hello 世界", "second"]);
+
+        let text = |location, mime: &'static [u8], data: &'static [u8]| clipboard_text(location, [(mime, data)].into_iter());
+        assert_eq!(text(ClipboardLocation::Selection, b"text/plain;charset=utf-8", b"s").as_deref(), Some("s"), "选区同样写系统剪贴板");
+        assert_eq!(text(ClipboardLocation::Standard, b"image/png", b"\x89PNG"), None);
+        assert_eq!(text(ClipboardLocation::Standard, b"text/plain", b"\xff\xfe"), None, "不是 UTF-8 的不要");
     }
 
     fn cursor_x(engine: &mut Engine, shared: &Shared, bytes: &[u8]) -> u16 {

@@ -90,6 +90,9 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   粘贴图片（⌘V / 右键粘贴，`view.rs` 的 `clipboard_paste`）：剪贴板里没有文字但有图片时发一次空粘贴——开了括号粘贴的程序收到一对空括号，
   Claude Code 在 macOS 上据此自己去读剪贴板里的图（同它的 Ctrl+V）；图片不经过终端，没开括号粘贴的程序什么都收不到。只对本机终端有用，
   SSH 那头的程序读不到这台机器的剪贴板。
+  程序往剪贴板写（OSC 52：远程的 vim / tmux、Mistral Vibe 里复制都走这条）照写系统剪贴板（`engine.rs` 的 `on_clipboard_write` → `Event::Clipboard`，
+  同 Ghostty 默认的 clipboard-write = allow；只收纯文字，primary 和清空请求不理；测试口开着时只记日志 `clipboard write: …`）。以前没接，libghostty 直接丢掉，
+  在这些程序里复制什么都进不了剪贴板。读剪贴板（OSC 52 `?`）不接：远程的程序读不到这台机器的剪贴板。
   粘贴保护（同 Ghostty 的 clipboard-paste-protection）：程序没开括号粘贴（帧里的 `bracketed_paste`；CentOS 7 的 bash 4、sh、读输入的 cat）、
   字里又有换行时先问（`paste_needs_confirmation`）——换行就是回车，一粘就逐行执行。开了括号粘贴的照常贴；括号粘贴里的 ESC 由 libghostty 换成空格，提前结束不了。
   ⌥← / ⌥→ 发 ESC b / ESC f（按词移动），⌘← / ⌘→ 发 ^A / ^E、⌘⌫ 发 ^U，同 Ghostty 在 macOS 上的默认键位（`keys::text_shortcut`，Kitty 键盘协议开着也一样）；
