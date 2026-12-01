@@ -227,6 +227,8 @@ pub struct FileManager {
     remote_empty_connection: Option<String>,
     active: bool,
     syncing: bool,
+    /// 同步途中又要同步（切到了别的会话的文件管理、点了徽标、刷新）：(会话, 是不是点徽标)，这一次完了接着同步。只留最新的一个。
+    sync_again: Option<(FileSession, bool)>,
     /// 拖到终端、等着身份同步的上传：各自等拖进去的那个会话同步完，文件身份和终端一致了才传，取消 / 失败就丢掉。
     after_sync: Vec<WaitingUpload>,
     /// 排队等着传的：一次只传一个，后加的接在后面（多批同时传会抢带宽、进度条来回跳）。
@@ -313,6 +315,7 @@ impl FileManager {
             remote_empty_connection: None,
             active: false,
             syncing: false,
+            sync_again: None,
             after_sync: Vec::new(),
             queue: VecDeque::new(),
             worker: false,
@@ -980,6 +983,35 @@ mod tests {
         assert_eq!(super::dialogs::new_folder_path("", "logs"), None);
         assert_eq!(super::dialogs::new_folder_path("/", "logs").as_deref(), Some("/logs"));
         assert_eq!(super::dialogs::new_folder_path("/srv", "logs").as_deref(), Some("/srv/logs"));
+    }
+
+    /// 身份同步途中又要同步：记着，这一次完了接着同步正在看的那个会话。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，
+    /// B 的终端是 root、文件管理一直以登录用户跑；点「切到 root」赶上后台同步也没反应。
+    #[gpui::test]
+    fn a_sync_asked_for_during_another_runs_afterwards(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                // A 正在同步
+                files.syncing = true;
+                files.session = Some(session("b"));
+                files.sync_identity(false, window, cx);
+                files.sync_identity(true, window, cx);
+                files.sync_identity(false, window, cx);
+                assert_eq!(files.sync_again, Some((session("b"), true)), "点过徽标：接着同步时也要问");
+                assert_eq!(files.take_sync_again(), Some((session("b"), true)));
+                assert_eq!(files.take_sync_again(), None);
+
+                // 又切到了 C：只同步 C；切走了的 B 不在背后同步（不弹 B 的密码框）
+                files.sync_identity(false, window, cx);
+                files.session = Some(session("c"));
+                files.sync_identity(false, window, cx);
+                assert_eq!(files.take_sync_again(), Some((session("c"), false)));
+                files.sync_identity(false, window, cx);
+                files.session = Some(session("a"));
+                assert_eq!(files.take_sync_again(), None, "已经不在看 C 了");
+            })
+        });
     }
 
     /// macOS 上按 ⌘⇧. 送来的按键：Shift 并进字符，key 是「>」、只剩 ⌘（gpui-pre-macos 的 parse_keystroke）。

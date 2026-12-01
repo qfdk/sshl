@@ -42,6 +42,10 @@ impl FileManager {
     /// 一次只同步一个会话，正在同步时新来的上传排着，同步完接着同步它们的会话。
     fn sync_session(&mut self, session: FileSession, interactive: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.syncing {
+            // 记着，这一次完了接着同步（见 `take_sync_again`）。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，
+            // B 的终端是 root、文件管理却一直以登录用户跑；点「切到 root」赶上后台同步也没反应
+            let interactive = interactive || self.sync_again.as_ref().is_some_and(|(queued, asked)| queued.session_id == session.session_id && *asked);
+            self.sync_again = Some((session, interactive));
             return;
         }
         self.syncing = true;
@@ -122,14 +126,23 @@ impl FileManager {
                 for upload in ready {
                     this.upload_to_terminal_cwd_now(upload.session, upload.paths, window, cx);
                 }
-                // 还有别的会话的上传在等（同步途中又拖到了别的标签的终端上）：接着同步那个会话
+                // 还有别的会话的上传在等（同步途中又拖到了别的标签的终端上）：接着同步那个会话；
+                // 再就是同步途中又要的那一次
                 if let Some(next) = next {
                     this.sync_session(next, true, window, cx);
+                } else if let Some((session, interactive)) = this.take_sync_again() {
+                    this.sync_session(session, interactive, window, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 同步途中又要的那一次：还是正在看的会话才同步（已经切走的不在背后弹它的密码框，切回来时会再同步）。
+    pub(super) fn take_sync_again(&mut self) -> Option<(FileSession, bool)> {
+        let (session, interactive) = self.sync_again.take()?;
+        (self.session_id().as_deref() == Some(session.session_id.as_str())).then_some((session, interactive))
     }
 
     /// 一个会话的身份同步完了，取出等着它的上传：返回（现在传的，下一个要同步的会话）。
