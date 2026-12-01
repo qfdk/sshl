@@ -33,8 +33,8 @@ cargo test -p sshl                 # 界面纯逻辑测试（分组、帧、键�
 python3 tests/ui/shortcuts.py     # 快捷键 × 状态矩阵（真实按键投给后台的测试实例，不抢焦点；要先 build --release --features devhook，SSHL_UI_SSH=<已存的连接> 加跑 SSH 的）
 cargo clippy --workspace --all-targets   # 自己的 crate 保持零警告（vendor/russh 的 3 条不改：一条没用的 import、两条弃用的 std::u32::MAX / u8::MAX，补丁保持最小）
 scripts/bundle.sh                  # release 构建 + 组装 target/release/bundle/SSHL.app（ad-hoc 签名）
-scripts/deploy.sh                  # 装到 /Applications（Developer ID 重签 + 自定义图标），先跑 bundle.sh
-NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签名 + 公证 + 装订，产物 target/release/SSHL-v<版本>-macos.zip
+scripts/deploy.sh                  # 装到 /Applications（Developer ID 重签 + 自定义图标），先跑 bundle.sh；先在 target/release/deploy 里签好名，才退出正在运行的 SSHL、换上
+NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签名 + 公证 + 装订，产物 target/release/SSHL-v<版本>-macos.zip（每一步都过了才有，送公证的是另一个名字）
 ```
 
 ## Key invariants
@@ -235,7 +235,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 - **检查更新 / 更新并重启**（`update.rs` + `update/install.rs`）：有新版本时提示框（和设置 →「关于」的更新那一段）是「更新并重启」
   （用户 2026-11-30 选的，取代 11-21 的「只弹框给发布页」）。不自动下载，点了才下：进度框（`prompts::progress`，回车、空格不误取消，Esc / Tab 选中「取消」才取消，
   换包那一步起不能取消）里下载发布的 `SSHL-v<版本>-macos.zip`（地址必须正是本仓库这个版本的下载地址，curl 只走 https），
-  解压前用 zipinfo 看条目（只能是 SSHL.app 下面的普通文件和目录：没有 `..`、绝对路径、符号链接），解压后核对：`codesign --verify --deep --strict -R`
+  解压前用 zipinfo 看条目（只能是 SSHL.app 下面的普通文件和目录：没有 `..`、绝对路径、符号链接），zipinfo 的文字骗得过（建档系统写成 FAT 的链接不显示权限位），所以解完再按文件系统看一遍（`only_files_and_dirs`）。之后核对：`codesign --verify --deep --strict -R`
   「Apple 证书链 + 包名 me.qfdk.sshl + 和正在运行的这个同一个 Team ID」，版本号正是要装的那个（防旧版本）。curl 下载的不带隔离属性、系统不会再查，这一步不能省。
   换包：新的先 ditto 到 SSHL.app 旁边（同一个卷），旧的改名让开、新的改名就位、删旧的，中途失败放回旧的；目录写不进去时走管理员授权框。
   换好后起一个 setsid 的小脚本等本进程退出（最多 30 秒）再 `open` 新版，然后 `cx.quit()`：提示框里已经说了开着的几个标签会关闭（不再问第二次）；设置 →「关于」里点的「更新并重启」开着标签时也先这样问一句（`update::install_asking`）。
@@ -495,7 +495,9 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   签名一律走 `scripts/sign.sh` 的 `sign_app`：两层都带这个授权，先签里面再签外面，不用 `--deep`（会把里面重签、冲掉授权）。
   **命令行**是 `Contents/Resources/bin/sshl`（sh 脚本，顺着链接找回自己所在的 SSHL.app），「安装」链接到 `/usr/local/bin/sshl`
   （写不进去就用系统授权框要管理员密码），「移除」只删链接；那儿是别的程序的文件或链接（Homebrew、npm 放的）一律不动——指向某个 `.app/Contents/Resources/bin/sshl` 的链接才算我们的（`launchers::ours`）。
-  `cargo run` 的开发版没有打包，这一页只说一句。测打开文件夹别用 /Applications 那个：把 bundle 拷一份、改 bundle id、换上 debug 二进制，
+  `cargo run` 的开发版没有打包，这一页只说一句。系统隔离出来的临时副本（App Translocation：从「下载」里直接打开、没用访达挪过的，`launchers::translocated`，自己更新那里也用它）
+  同样不给装：路径下次打开就变了，装上的按钮、链接都会失效，这一页说先移到「应用程序」。命令行脚本给的相对路径前面补 `./`（单独一个 `-` 在 cd 里是「上一个目录」），
+  取目录时 pwd 后面垫一个字符再去掉（命令替换吃掉结尾的换行）。测打开文件夹别用 /Applications 那个：把 bundle 拷一份、改 bundle id、换上 debug 二进制，
   `HOME=隔离目录 SSHL_DEV_DISPLAY=secondary open -a 测试包 目录`，按进程数 shell、`lsof -d cwd` 看目录；测完 `lsregister -u` 注销
   （不然访达「打开方式」里多一个）。测试口套接字路径别放 scratchpad（超过 104 字节起不来），用 /tmp/claude-501/ 下的短路径。
   只换按钮（不退出 SSHL）：拷进 `Contents/Helpers/…`，`fileicon rm` 两层、`xattr -cr`、`sign_app`、再 `fileicon set` 两层。
