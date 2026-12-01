@@ -624,14 +624,30 @@ impl TerminalView {
         }
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        self.paste_clipboard(cx);
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard(window, cx);
     }
 
-    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = clipboard_paste(cx.read_from_clipboard().as_ref()) {
+    /// 贴剪贴板里的字。程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`）。
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = clipboard_paste(cx.read_from_clipboard().as_ref()) else { return };
+        if !paste_needs_confirmation(&text, self.frame.bracketed_paste) {
             self.input(Input::Paste(text));
+            return;
         }
+        let options = Options::new(tr!("粘贴的内容会马上执行"))
+            .message(tr!("这里的程序没有开括号粘贴，文字里的换行会被当成回车，每一行都会马上执行。"))
+            .confirm(tr!("粘贴"));
+        let answer = prompts::confirm(window, cx, options);
+        cx.spawn(async move |this, cx| {
+            if answer.await.unwrap_or(false) {
+                let _ = this.update(cx, |view, cx| {
+                    view.input(Input::Paste(text));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -862,7 +878,7 @@ impl TerminalView {
         }
         // 右键粘贴（Xshell / PuTTY 习惯）；程序在接收鼠标时右键还是交给它
         if event.button == MouseButton::Right && !self.reports_mouse(&event.modifiers) && crate::settings::get(cx).right_click_paste {
-            self.paste_clipboard(cx);
+            self.paste_clipboard(window, cx);
             return;
         }
         if event.button != MouseButton::Left && !self.reports_mouse(&event.modifiers) {
@@ -1575,6 +1591,12 @@ fn text_run(cell: &super::frame::Cell, len: usize, fonts: &Fonts) -> TextRun {
     }
 }
 
+/// 粘贴前要不要先问（同 Ghostty 的 clipboard-paste-protection）：程序没开括号粘贴时，换行、回车就是按了回车，
+/// 后面的字会被一行行当成命令执行。开了括号粘贴的程序整段收下、换行不执行，不用问。
+fn paste_needs_confirmation(text: &str, bracketed: bool) -> bool {
+    !bracketed && text.contains(['\n', '\r'])
+}
+
 /// ⌘V 要贴进终端的字。剪贴板里没有文字但有图片时是空串：程序收到一次空的括号粘贴，
 /// Claude Code 这类程序据此自己去读剪贴板里的图（和它的 Ctrl+V 一样）；图片本身不经过终端。
 fn clipboard_paste(item: Option<&ClipboardItem>) -> Option<String> {
@@ -1819,6 +1841,40 @@ mod tests {
             screen = cx.update(|_, cx| terminal.read(cx).handle.take_frame().rows.iter().map(|row| row.text()).collect::<Vec<_>>().join("\n"));
         }
         assert!(!screen.contains("late"), "旧连接晚到的输出不画：{screen}");
+    }
+
+    /// 程序没开括号粘贴（CentOS 7 的 bash 4、sh、正在读输入的 cat / nano）时，粘贴里的换行就是回车：网页上复制来的
+    /// 「一行命令 + 换行」、几行脚本一粘就逐行执行了。同 Ghostty 的 clipboard-paste-protection：有换行先问。
+    /// 开了括号粘贴的程序（zsh、bash 5.1 起、fish、vim、Claude Code）整段收下、换行不执行，不用问。
+    #[test]
+    fn pasting_line_breaks_without_bracketed_paste_asks_first() {
+        assert!(paste_needs_confirmation("ls -la\n", false), "结尾一个换行就会执行");
+        assert!(paste_needs_confirmation("cd /tmp\nrm -rf x", false));
+        assert!(paste_needs_confirmation("a\rb", false), "回车也是");
+        assert!(!paste_needs_confirmation("ls -la", false), "一行没换行的照常贴");
+        assert!(!paste_needs_confirmation("", false), "空粘贴（剪贴板里只有图片）");
+        assert!(!paste_needs_confirmation("cd /tmp\nrm -rf x\n", true), "括号粘贴里的换行不执行");
+    }
+
+    /// 帧里带着程序开没开括号粘贴（界面据此决定粘贴前要不要问）。
+    #[test]
+    fn the_frame_says_whether_bracketed_paste_is_on() {
+        let (shell, _rx) = ssh::shell_channel();
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let (frames_tx, frames) = std::sync::mpsc::channel();
+        let theme = crate::theme::term::find(crate::theme::term::DEFAULT_ID);
+        let handle = engine::spawn(grid, shell, theme, move |event| {
+            if matches!(event, engine::Event::Frame) {
+                let _ = frames_tx.send(());
+            }
+        });
+        // 第二步只改模式、不动格子和光标：也要出新帧
+        for (bytes, on) in [(&b"\x1b[?2004h$ "[..], true), (b"\x1b[?2004l", false), (b"\x1b[?2004h", true)] {
+            handle.send(Input::Output(bytes.to_vec()));
+            while handle.take_frame().bracketed_paste != on {
+                frames.recv_timeout(Duration::from_secs(5)).expect("出帧");
+            }
+        }
     }
 
     /// ⌘V：有文字贴文字；没文字但有图片 = 一次空粘贴（程序自己去读图）；什么都没有就不发。

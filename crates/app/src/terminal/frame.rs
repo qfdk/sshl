@@ -539,6 +539,8 @@ pub struct Frame {
     pub mouse_tracking: bool,
     /// 在备用屏（全屏程序）上：没有回滚历史。
     pub alternate_screen: bool,
+    /// 程序开了括号粘贴（DEC 2004）：粘贴里的换行不会被当成回车执行。
+    pub bracketed_paste: bool,
     /// 正在搜索（⌘F）时的状态和高亮；没在搜是 None。
     pub search: Option<Arc<SearchInfo>>,
 }

@@ -538,6 +538,11 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ),
     // terminal/view.rs
     ("松开上传到终端当前目录", "Drop to upload to the terminal's current folder"),
+    ("粘贴的内容会马上执行", "The pasted text will run right away"),
+    (
+        "这里的程序没有开括号粘贴，文字里的换行会被当成回车，每一行都会马上执行。",
+        "The program here doesn't use bracketed paste, so each line break acts as Return and every line runs immediately.",
+    ),
     ("{} 密钥指纹\n{}", "{} key fingerprint\n{}"),
     ("{} 的主机密钥变了", "The host key of {} has changed"),
     (

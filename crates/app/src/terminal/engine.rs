@@ -1254,9 +1254,15 @@ impl Painter {
         snapshot.clean()?;
         let mouse_tracking = term.is_mouse_tracking().unwrap_or(false);
         let alternate_screen = term.active_screen().is_ok_and(|s| s == Screen::Alternate);
+        let bracketed_paste = term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
         if clean {
             let last = &self.built;
-            if last.cursor == cursor && last.mouse_tracking == mouse_tracking && last.alternate_screen == alternate_screen && last.search == self.search {
+            if last.cursor == cursor
+                && last.mouse_tracking == mouse_tracking
+                && last.alternate_screen == alternate_screen
+                && last.bracketed_paste == bracketed_paste
+                && last.search == self.search
+            {
                 return Ok(());
             }
         }
@@ -1285,6 +1291,7 @@ impl Painter {
             password_prompt,
             mouse_tracking,
             alternate_screen,
+            bracketed_paste,
             search: self.search.clone(),
         };
         self.built = Arc::new(frame);
