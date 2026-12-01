@@ -284,6 +284,8 @@ pub struct SystemPanel {
     /// 那台机器的登录用户（进程列表里标蓝）。
     me: Option<String>,
     active: bool,
+    /// 窗口看得见（GPUI 按系统报的，见 `set_window_visible`）：看不见时不刷新。
+    window_visible: bool,
     view: View,
     overview: Option<Overview>,
     processes: Option<Vec<ProcessInfo>>,
@@ -314,6 +316,7 @@ pub struct SystemPanel {
     focus: FocusHandle,
     _refresh: Option<Task<()>>,
     _subscription: gpui::Subscription,
+    _visibility: gpui::Subscription,
 }
 
 impl EventEmitter<SystemPanelEvent> for SystemPanel {}
@@ -676,10 +679,12 @@ impl SystemPanel {
             }
             _ => {}
         });
+        let visibility = cx.observe_window_visibility(window, |this, visibility, _, cx| this.set_window_visible(visibility.is_visible(), cx));
         Self {
             machine: None,
             me: None,
             active: false,
+            window_visible: window.is_visible(),
             view: View::Processes,
             overview: None,
             processes: None,
@@ -704,6 +709,7 @@ impl SystemPanel {
             focus: cx.focus_handle(),
             _refresh: None,
             _subscription: subscription,
+            _visibility: visibility,
         }
     }
 
@@ -735,7 +741,7 @@ impl SystemPanel {
         cx.notify();
     }
 
-    /// 「系统」标签显示 / 隐藏：显示时立刻刷新并每 3 秒刷新一次，隐藏就停。
+    /// 「系统」标签显示 / 隐藏：显示时立刻刷新并每 3 秒刷新一次，隐藏就停（窗口看不见时也停，见 `set_window_visible`）。
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
@@ -750,8 +756,19 @@ impl SystemPanel {
         self.restart(cx);
     }
 
+    /// 窗口藏起来（关窗口、⌘H）、最小化、被别的窗口整个盖住、在别的桌面上（GPUI 按系统的 occlusionState 报）：不刷新，
+    /// 不然停在系统页时关了窗口，进程常驻，每 3 秒照样在服务器上跑 ps、读负载。看得见了马上刷新一次，接着每 3 秒。
+    /// 和别的窗口并排着、只是不在前台的算看得见，照常刷新（所以不看窗口是不是激活的）。磁盘扫描不归这里管，离开这一页才停。
+    fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        self.restart(cx);
+    }
+
     fn restart(&mut self, cx: &mut Context<Self>) {
-        self._refresh = (self.active && self.machine.is_some()).then(|| {
+        self._refresh = (self.active && self.window_visible && self.machine.is_some()).then(|| {
             cx.spawn(async move |this, cx| {
                 loop {
                     if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
@@ -2277,6 +2294,34 @@ mod tests {
                 assert!(panel.is_busy("redis.service"), "换回来还在做");
             })
         });
+    }
+
+    /// 停在系统页时窗口藏起来（关窗口、⌘H）或最小化：不刷新，回来时马上接着刷新。以前窗口关了也每 3 秒在服务器上
+    /// 跑一遍 ps、读负载内存（看本机时在这台 Mac 上查每个进程归哪个应用），一直到用户回来。
+    #[gpui::test]
+    fn refreshing_stops_while_the_window_cannot_be_seen(cx: &mut gpui::TestAppContext) {
+        use gpui::{VisualTestContext, WindowVisibility};
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+        });
+        let (panel, cx) = cx.add_window_view(SystemPanel::new);
+        let window = cx.update(|window, _| window.window_handle());
+        let refreshing = |cx: &mut VisualTestContext| cx.update(|_, cx| panel.read(cx)._refresh.is_some());
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_machine(Some(Machine::Remote("a".into())), None, cx);
+                panel.set_active(true, cx);
+            })
+        });
+        assert!(refreshing(cx), "显示着：每 3 秒刷新");
+        cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+        assert!(!refreshing(cx), "窗口看不见：不刷新");
+        cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+        assert!(refreshing(cx), "看得见了：接着刷新");
+        // 刷新要用到后端：测试里不真的跑
+        cx.update(|_, cx| panel.update(cx, |panel, _| panel._refresh = None));
     }
 
     /// node / bun / python 跑的脚本是认得出的软件时，名字用脚本的（图标跟着名字认）：Gemini CLI、Qwen Code 不改进程名，
