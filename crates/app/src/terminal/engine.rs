@@ -1016,7 +1016,10 @@ impl SearchDriver {
             for found in snapshot.viewport_matches(&mut self.storage)? {
                 let start = term.point_from_grid_ref(&found.start(), PointSpace::Screen).ok().flatten().map(|p| (p.y, p.x));
                 let is_current = self.selected.is_some() && start == self.selected;
-                frame::match_spans(at(found.start()), at(found.end()), size.cols, size.rows, is_current, &mut spans);
+                // 结尾是宽字符的话 libghostty 给的是它的第一格：把右半边那格也算上
+                let wide_end = found.end().cell().and_then(|cell| cell.wide()).is_ok_and(|wide| wide == CellWide::Wide);
+                let end = at(found.end()).map(|(x, y)| (if wide_end { x.saturating_add(1) } else { x }, y));
+                frame::match_spans(at(found.start()), end, size.cols, size.rows, is_current, &mut spans);
             }
         }
         spans.sort_by_key(|span| (span.y, span.start));
@@ -1694,6 +1697,21 @@ mod tests {
         assert_eq!(info.total, 2);
         assert_eq!(info.spans.len(), 2);
         assert!(searched(&mut engine, &shared, Input::Search(String::new())).is_none());
+    }
+
+    /// 搜中文：匹配的最后一个字是宽字符（占两格）时，高亮盖满它的两格。libghostty 给的匹配结尾是这个字的第一格，
+    /// 只按它画的话右半边留在深色底上，搜索高亮的黑字在那半边几乎看不见。
+    #[test]
+    fn a_match_ending_in_a_wide_character_highlights_both_of_its_cells() {
+        let (mut engine, shared) = engine();
+        engine.write_output("ab中文cd".as_bytes());
+        let info = searched(&mut engine, &shared, Input::Search("中文".into())).unwrap();
+        // 「中」占 2、3 格，「文」占 4、5 格
+        assert_eq!(info.spans, [frame::MatchSpan { y: 0, start: 2, end: 6, selected: true }]);
+        let info = searched(&mut engine, &shared, Input::Search("b中".into())).unwrap();
+        assert_eq!(info.spans, [frame::MatchSpan { y: 0, start: 1, end: 4, selected: true }]);
+        let info = searched(&mut engine, &shared, Input::Search("文c".into())).unwrap();
+        assert_eq!(info.spans, [frame::MatchSpan { y: 0, start: 4, end: 7, selected: true }], "宽字符在开头不受影响");
     }
 
     /// 问 `col` 列、第 0 行那一格的 OSC 8 超链接（格子 8×16 设备像素，取格子中间）。
