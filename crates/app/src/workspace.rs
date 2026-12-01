@@ -417,7 +417,7 @@ impl Workspace {
         let old = self.session(id).and_then(|s| s.view.read(cx).session_id().map(str::to_string));
         if let Some(old) = old {
             self.revalidating.remove(&old);
-            self.file_manager.update(cx, |files, _| files.forget_session(&old));
+            self.forget_session(&old, cx);
             backend::get().runtime.spawn(async move { ssh::disconnect(&backend::get().state, &old).await });
         }
         self.reconnect_in_place(id, window, cx);
@@ -961,10 +961,10 @@ impl Workspace {
     /// 标签关了：清掉文件管理里它的记录（从它打开的远程文件也不再传回）；是当前会话就回到终端占位、文件管理显示空状态。
     fn session_gone(&mut self, session_id: Option<&str>, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let connection_id = connection_id.to_string();
+        if let Some(session_id) = session_id {
+            self.forget_session(session_id, cx);
+        }
         self.file_manager.update(cx, |files, cx| {
-            if let Some(session_id) = session_id {
-                files.forget_session(session_id);
-            }
             files.forget_connection(&connection_id);
             if was_active {
                 files.set_session(None, window, cx);
@@ -987,10 +987,17 @@ impl Workspace {
         }
     }
 
-    /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：文件管理忘掉它（身份记录、排着的传输、
-    /// 等着它的上传；从它打开的远程文件留着，重连上了接着传回）。是当前标签就显示已断开。
-    fn session_ended(&mut self, connection_id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 一个 SSH 会话没了：文件管理忘掉它（身份记录、排着的传输、等着它的上传；从它打开的远程文件留着，重连上了接着传回），
+    /// 系统页停下它的磁盘扫描、丢掉扫描结果（按会话 id 记的，以后用不上了）。
+    fn forget_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.file_manager.update(cx, |files, _| files.forget_session(session_id));
+        self.system_panel.update(cx, |panel, cx| panel.forget_machine(&Machine::Remote(session_id.to_string()), cx));
+    }
+
+    /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：忘掉它（`forget_session`）。
+    /// 是当前标签就显示已断开。
+    fn session_ended(&mut self, connection_id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_session(session_id, cx);
         if self.active.as_deref() == Some(connection_id) {
             self.show_disconnected(connection_id, window, cx);
         }

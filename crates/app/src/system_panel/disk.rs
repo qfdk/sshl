@@ -161,6 +161,19 @@ impl DiskState {
         stopped
     }
 
+    /// 会话没了（关了标签、掉线、原地重连换了会话）：这台机器的扫描停下，扫描结果、看到哪一层、列过的文件都丢掉——
+    /// 远程按会话 id 记，会话没了就再也用不上（重连是新的 id）。
+    fn forget(&mut self, machine: &Machine) {
+        for (_, scan) in self.scans.extract_if(|(owner, _), _| owner == machine) {
+            if let Scan::Running { progress, .. } | Scan::Done { deeper: Some((_, _, progress)), .. } = scan {
+                progress.stop();
+            }
+        }
+        self.at.remove(machine);
+        self.files.retain(|(owner, _), _| owner != machine);
+        self.version += 1;
+    }
+
     /// 整个分区扫完：只认还在跑的这一次（期间停下过、又开始了一次新的，旧的结果不要）。收下了返回 true。
     fn finish_scan(&mut self, key: &(Machine, String), progress: &Arc<ScanProgress>, scan: Scan) -> bool {
         let current = matches!(self.scans.get(key), Some(Scan::Running { progress: running, .. }) if Arc::ptr_eq(running, progress));
@@ -324,6 +337,12 @@ impl SystemPanel {
         if self.disk.stop_all() {
             cx.notify();
         }
+    }
+
+    /// 会话没了（关了标签、掉线、原地重连换了会话）：它的磁盘扫描停下，扫描结果丢掉。
+    pub fn forget_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) {
+        self.disk.forget(machine);
+        cx.notify();
     }
 
     /// 看这个分区：只是切过去（扫过的直接显示），不自己开始扫——读遍一个大分区很重，要用户点。换了分区，别的扫描停下。
@@ -1321,6 +1340,30 @@ mod tests {
         assert!(disk.finish_deeper(&key, &again, Ok(sub)));
         let Some(Scan::Done { tree, deeper, .. }) = disk.scans.get(&key) else { unreachable!() };
         assert!(deeper.is_none() && tree.size("/a/b/c/d/e/f").is_some());
+    }
+
+    /// 会话没了（关了标签、掉线、原地重连换了会话）：它的扫描结果、看到哪一层、列过的文件都丢掉，还在跑的停下；
+    /// 别的机器的不动。以前按会话 id 一直留着：每连一次、每重连一次就多一棵目录树，永远不清。
+    #[test]
+    fn a_gone_session_leaves_no_scans_behind() {
+        let (gone, other) = (Machine::Remote("s1".into()), Machine::Remote("s2".into()));
+        let (full, deeper) = (progress(), progress());
+        let mut disk = DiskState::default();
+        disk.scans.insert((gone.clone(), "/".into()), done(Some(deeper.clone())));
+        disk.scans.insert((gone.clone(), "/data".into()), Scan::Running { started: Instant::now(), progress: full.clone() });
+        disk.scans.insert((other.clone(), "/".into()), done(None));
+        disk.at.insert(gone.clone(), ("/".into(), "/var".into()));
+        disk.at.insert(other.clone(), ("/".into(), "/".into()));
+        disk.files.insert((gone.clone(), "/var".into()), Files::Loading);
+        disk.files.insert((other.clone(), "/var".into()), Files::Loading);
+        let version = disk.version;
+
+        disk.forget(&gone);
+        assert!(full.stopped() && deeper.stopped(), "还在跑的停下");
+        assert_eq!(disk.scans.keys().cloned().collect::<Vec<_>>(), [(other.clone(), "/".to_string())]);
+        assert_eq!(disk.at.keys().collect::<Vec<_>>(), [&other]);
+        assert_eq!(disk.files.keys().cloned().collect::<Vec<_>>(), [(other, "/var".to_string())]);
+        assert!(disk.version > version, "当前这一层的列表跟着重算");
     }
 
     /// 在深处点了「重新扫描」：新树只有前 4 层，退到树上最深的祖先，不退出分区。
