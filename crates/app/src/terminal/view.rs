@@ -2062,15 +2062,15 @@ mod tests {
         assert_eq!(failure_notice(&AppError::Ssh("timed out".into())), "连接失败：ssh error: timed out · 按 Enter 重试");
     }
 
-    /// 方块字符和单线框线自己画，双线、带组合字符的、普通字交给字体（框线的画法见 `box_drawing`）。
+    /// 方块字符和框线（含双线）自己画，斜线、带组合字符的、普通字交给字体（框线的画法见 `box_drawing`）。
     #[test]
     fn box_lines_and_blocks_are_drawn_by_hand() {
         let cell = |ch: char, extra: Option<&str>| super::super::frame::Cell { ch, extra: extra.map(Into::into), fg: Rgb::default(), bg: None, base_bg: None, flags: 0 };
-        for ch in ['─', '│', '╭', '┼', '┄', '╴'] {
+        for ch in ['─', '│', '╭', '┼', '┄', '╴', '═', '╔'] {
             assert!(matches!(hand_drawn(&cell(ch, None)), Some(HandDrawn::Box(_))), "{ch}");
         }
         assert!(matches!(hand_drawn(&cell('█', None)), Some(HandDrawn::Block(_))));
-        for ch in ['═', '╔', '╱', 'a'] {
+        for ch in ['╱', '╳', 'a'] {
             assert_eq!(hand_drawn(&cell(ch, None)), None, "{ch}");
         }
         assert_eq!(hand_drawn(&cell('─', Some("\u{301}"))), None, "带组合字符的交给字体");
