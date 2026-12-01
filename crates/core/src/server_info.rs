@@ -495,13 +495,8 @@ pub async fn overview(state: &AppState, machine: &Machine) -> AppResult<Overview
     Ok(parse_overview(&run(state, machine, OVERVIEW_COMMAND).await?))
 }
 
-/// 结束进程（TERM，force 时 KILL）。没权限时报错里带原话（Operation not permitted），界面据此提议在终端里 sudo。
-/// 本机直接发信号，不经过 shell。
-pub async fn kill(state: &AppState, machine: &Machine, pid: u32, force: bool) -> AppResult<()> {
-    kill_started(state, machine, pid, None, force).await
-}
-
-/// 同 [`kill`]，先核对进程还是用户点「结束」时那个：`started` 是那时 [`started_at`] 读到的启动时间。确认框开着的这段时间里
+/// 结束进程（TERM，force 时 KILL）。没权限时报错里带原话（Operation not permitted），界面据此提议在终端里 sudo；
+/// 本机直接发信号，不经过 shell。先核对进程还是用户点「结束」时那个：`started` 是那时 [`started_at`] 读到的启动时间。确认框开着的这段时间里
 /// 进程可能已经退出、进程号被别的程序拿去了（进程号用完一圈从头再用），启动时间对不上就不发信号，报 No such process
 /// （界面显示「进程已经不在了」）。`started` 为 None（当时没读到）时不核对。
 pub async fn kill_started(state: &AppState, machine: &Machine, pid: u32, started: Option<&str>, force: bool) -> AppResult<()> {
@@ -781,10 +776,10 @@ Pages stored in compressor:                   128894.\nPages occupied by compres
         assert!(disk_used > 0 && disk_used < disk_total, "{o:?}");
 
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        kill(&state, &Machine::Local, child.id(), false).await.unwrap();
+        kill_started(&state, &Machine::Local, child.id(), None, false).await.unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-        let error = kill(&state, &Machine::Local, 1, false).await.unwrap_err().to_string();
+        let error = kill_started(&state, &Machine::Local, 1, None, false).await.unwrap_err().to_string();
         assert!(crate::services::needs_root(&error), "普通用户结束不了 1 号进程，认得出是权限：{error}");
         drop(listener);
     }

@@ -31,23 +31,33 @@ pub async fn file_list_local(directory: String) -> AppResult<Vec<LocalEntry>> {
 fn list_local(dir: &Path) -> AppResult<Vec<LocalEntry>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        let path = entry.path();
-        let modify_time = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64);
-        out.push(LocalEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: path.to_string_lossy().to_string(),
-            is_directory: meta.is_dir(),
-            size: meta.len(),
-            modify_time,
-        });
+        if let Some(entry) = local_entry(entry?)? {
+            out.push(entry);
+        }
     }
     Ok(out)
+}
+
+/// 一个目录项。列出来以后、读属性之前就没了（浏览器下载完把临时文件改名、编译输出被清掉）的不算：
+/// 以前整个列表报错，下载目录里正在下东西时本地栏时不时打不开。
+fn local_entry(entry: std::fs::DirEntry) -> AppResult<Option<LocalEntry>> {
+    let meta = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let modify_time = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    Ok(Some(LocalEntry {
+        name: entry.file_name().to_string_lossy().to_string(),
+        path: entry.path().to_string_lossy().to_string(),
+        is_directory: meta.is_dir(),
+        size: meta.len(),
+        modify_time,
+    }))
 }
 
 pub async fn file_delete_local(file_path: String) -> AppResult<()> {
@@ -99,7 +109,20 @@ pub fn local_exists(path: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_list_local, file_rename_local, local_exists};
+    use super::{file_list_local, file_rename_local, local_entry, local_exists};
+
+    /// 列出来以后、读属性之前就没了的项（浏览器下载完把临时文件改名）跳过，不让整个列表报错。
+    #[test]
+    fn an_entry_gone_before_it_is_read_is_skipped() {
+        let root = temp_dir("vanish");
+        std::fs::write(root.join("a.crdownload"), b"x").unwrap();
+        std::fs::write(root.join("b.txt"), b"y").unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&root).unwrap().map(Result::unwrap).collect();
+        std::fs::remove_file(root.join("a.crdownload")).unwrap();
+        let listed: Vec<String> = entries.into_iter().filter_map(|entry| local_entry(entry).unwrap()).map(|entry| entry.name).collect();
+        assert_eq!(listed, ["b.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("sshl-{tag}-{}", uuid::Uuid::new_v4()));
