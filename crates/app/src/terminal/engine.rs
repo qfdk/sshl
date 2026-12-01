@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use libghostty_vt::fmt::{Format, Formatter};
+use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::key;
 use libghostty_vt::mouse;
 use libghostty_vt::selection::gesture::{DragEvent, Gesture, Geometry, PressEvent, ReleaseEvent};
@@ -112,6 +112,9 @@ pub enum Input {
     LinkAt { x: f32, y: f32, reply: futures::channel::oneshot::Sender<Option<String>> },
     /// 断线重连：之后的输入、终端应答、改尺寸、流控确认都写到新的 shell 通道。屏幕和回滚历史不动。
     Rebind(ShellHandle),
+    /// 在终端里另起一行写一句灰色的提示（不经过远端）：连接断开、连接失败、正在重连——这时没有程序在收键鼠。
+    /// 排在之前交来的输出后面（先把它们解析完）。
+    Notice(String),
     /// 换配色（设置里选了别的、包括预览）：屏幕上和回滚历史里用默认色、色号的字一起换，真彩色的不变。
     Theme(&'static Theme),
     Shutdown,
@@ -220,6 +223,8 @@ struct SearchDriver {
     anchor: Option<TrackedGridRef>,
     /// 它是从新到旧第几个。
     rank: Option<usize>,
+    /// 上次刷新时在哪块屏上搜（主屏 / 备用屏）。
+    screen: Screen,
 }
 
 /// 选中项怎么动。
@@ -551,13 +556,13 @@ impl Engine {
                 match input {
                     Input::Shutdown => return,
                     Input::Output(bytes) => backlog.push_back(bytes),
-                    // 旧连接剩下还没解析的输出先解析完（里面可能还在开模式），再换通道、复位模式
-                    rebind @ Input::Rebind(_) => {
+                    // 旧连接剩下还没解析的输出先解析完（里面可能还在开模式），再换通道、复位模式 / 写提示
+                    ordered @ (Input::Rebind(_) | Input::Notice(_)) => {
                         for (i, bytes) in backlog.drain(..).enumerate() {
                             self.write_output(&bytes[if i == 0 { offset } else { 0 }..]);
                         }
                         offset = 0;
-                        self.handle(rebind);
+                        self.handle(ordered);
                         dirty = true;
                         touched = true;
                     }
@@ -665,6 +670,15 @@ impl Engine {
                 self.unacked = 0;
                 self.gnu_screen.reset();
                 self.reset_modes();
+                // 新 shell 接手：断开后可能正翻在回滚历史里（按 Enter 重连不往通道里发字，视口不会自己回来），回到底部看新的提示符
+                self.scroll_to_bottom();
+            }
+            Input::Notice(text) => {
+                // 程序已经没了：旧连接留下的半截序列不算数，它没结束的同步输出、停着的备用屏收掉，提示才看得见、滚轮才翻得动
+                self.gnu_screen.reset();
+                self.end_hold();
+                self.leave_alternate_screen();
+                self.write_output(&notice_line(&text));
             }
             Input::Theme(theme) => {
                 if let Err(error) = apply_theme(&mut self.term, theme) {
@@ -685,13 +699,74 @@ impl Engine {
     /// 屏幕上的字和回滚历史不动。不复位的话鼠标一动、方向键一按，新 shell 收到的是鼠标上报、Kitty 键盘协议的序列，
     /// 原样显示成 `35;97;12M`、`1:1A` 这样的乱码；光标也可能还藏着，新 shell 的输出还可能画在备用屏上。
     fn reset_modes(&mut self) {
-        // Kitty 键盘标志主屏、备用屏各一份：在备用屏上先清它的，退回主屏再清一遍
-        if self.term.active_screen().is_ok_and(|screen| screen == Screen::Alternate) {
-            self.write_output(b"\x1b[<255u\x1b[?1049l");
-        }
+        self.leave_alternate_screen();
         self.write_output(MODE_RESET);
         // 用序列关原点模式会把光标移到左上角（新连接的输出就从屏幕顶上盖过去了），直接改模式位
         let _ = self.term.set_mode(Mode::ORIGIN, false);
+        self.end_hold();
+    }
+
+    /// 程序没了（断开、原地重连）还停在备用屏上（vim、less、htop、tmux）：把备用屏上最后的画面原样（字、颜色样式、超链接）
+    /// 搬到主屏上，再离开备用屏。画面成了主屏上的普通内容，留在原处，往上滚就进回滚历史；滚轮、⌘F 翻得到之前的输出，
+    /// 提示和重连后的提示符接在它下面。光离开备用屏的话画面一下子回到进 vim 之前；停在备用屏上又不行：
+    /// 备用屏没有回滚历史，滚轮在那儿换成方向键、发给已经关掉的通道。
+    /// 写断开的提示前（`Input::Notice`）和重连复位模式时（`reset_modes`）都走这里；先断开再重连的，第二次已经在主屏上，什么都不做。
+    fn leave_alternate_screen(&mut self) {
+        if !self.term.active_screen().is_ok_and(|screen| screen == Screen::Alternate) {
+            return;
+        }
+        let picture = self.alternate_picture();
+        // Kitty 键盘标志主屏、备用屏各一份：先清掉备用屏的（主屏的由 MODE_RESET 清）。经 write_output 离开：
+        // 程序在备用屏里改过的光标样式由 CursorPolicy 换回主屏上的
+        self.write_output(b"\x1b[<255u\x1b[?1049l");
+        if picture.is_empty() {
+            return;
+        }
+        let rows = self.term.rows().unwrap_or(1);
+        // 光标回到了进备用屏时的地方，程序的输出本来就接在那儿（光标前面已经有字就从下一行起）；
+        // 也不盖住主屏上的字（程序没存光标、离开时回到了左上角也一样）
+        let cursor_row = self.term.cursor_y().unwrap_or(0);
+        let mid_row = self.term.cursor_x().unwrap_or(0) > 0 || self.term.is_cursor_pending_wrap().unwrap_or(false);
+        let after_text = self.last_text_row().map_or(0, |row| row + 1);
+        let start = (cursor_row + u16::from(mid_row)).max(after_text).min(rows);
+        // 写字的方式回到默认：程序留下的滚动区、左右边距、原点模式会让换行不往回滚历史里滚，画线字符集会把字母换成框线
+        let mut out = b"\x1b[0m\x1b(B\x0f\x1b[4l\x1b[?6l\x1b[?69l\x1b[r".to_vec();
+        // 主屏往上滚 start 行（这些行进回滚历史），画面的第一行就落在屏幕顶上，同它在备用屏上的位置；下面原来空着的擦干净
+        out.extend_from_slice(format!("\x1b[{rows};1H").as_bytes());
+        out.resize(out.len() + usize::from(start), b'\n');
+        out.extend_from_slice(b"\x1b[H\x1b[J");
+        out.extend_from_slice(&picture);
+        self.term.vt_write(&out);
+    }
+
+    /// 备用屏上的画面（VT：每一行的字、颜色样式、超链接；色号照旧写色号，之后换配色还跟着变）。末尾的空行不要，
+    /// 什么都没有时是空的。
+    fn alternate_picture(&self) -> Vec<u8> {
+        let format = || -> libghostty_vt::error::Result<Vec<u8>> {
+            let mut formatter = Formatter::new(&self.term)?;
+            formatter.set_format(Format::Vt)?.set_extras(Extras::NONE)?;
+            Ok(formatter.format_alloc(None)?.to_vec())
+        };
+        format().unwrap_or_else(|error| {
+            tracing::warn!("alternate screen picture failed: {error}");
+            Vec::new()
+        })
+    }
+
+    /// 屏幕上（不含回滚历史）最后一行有字的是第几行。
+    fn last_text_row(&self) -> Option<u16> {
+        let cols = self.term.cols().ok()?;
+        let rows = self.term.rows().ok()?;
+        (0..rows).rev().find(|&y| {
+            (0..cols).any(|x| {
+                let cell = self.term.grid_ref(Point::Active(PointCoordinate { x, y: u32::from(y) })).and_then(|at| at.cell());
+                cell.and_then(|cell| cell.has_text()).unwrap_or(false)
+            })
+        })
+    }
+
+    /// 结束同步输出的 hold，回到正常出帧。
+    fn end_hold(&mut self) {
         if self.painter.borrow().held_since.is_some() {
             let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
             self.painter.borrow_mut().held_since = None;
@@ -934,7 +1009,8 @@ impl Engine {
         if self.search.is_none() {
             match Search::new(&mut self.term) {
                 Ok(search) => {
-                    self.search = Some(SearchDriver { search, storage: MatchBuffer::new(), autoselect: false, selected: None, anchor: None, rank: None })
+                    let screen = self.term.active_screen().unwrap_or_default();
+                    self.search = Some(SearchDriver { search, storage: MatchBuffer::new(), autoselect: false, selected: None, anchor: None, rank: None, screen })
                 }
                 Err(error) => {
                     tracing::warn!("terminal search failed to start: {error}");
@@ -957,6 +1033,7 @@ impl Engine {
 
     fn search_step(&mut self, older: bool) {
         let Some(driver) = self.search.as_mut() else { return };
+        driver.follow_screen(&self.term);
         // 词刚敲完、还没来得及选中就按了 ↵：先落在最新的那个上，不从它再走一步
         let select = if std::mem::take(&mut driver.autoselect) && driver.selected.is_none() { Select::Newest } else { Select::Step { older } };
         if let Err(error) = driver.select(&mut self.term, self.size, select) {
@@ -1000,8 +1077,7 @@ impl Engine {
     fn expire_hold(&mut self, now: Instant) {
         let expired = self.painter.borrow().held_since.is_some_and(|since| now.saturating_duration_since(since) >= HOLD_TIMEOUT);
         if expired {
-            let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
-            self.painter.borrow_mut().held_since = None;
+            self.end_hold();
         }
     }
 }
@@ -1011,6 +1087,7 @@ impl SearchDriver {
     /// 先在已经取到的数据里 tick，再用一份快照（它会 feed）同时算编号、取屏幕上的匹配。
     fn refresh(&mut self, term: &mut Terminal<'static, 'static>, size: GridSize) -> libghostty_vt::error::Result<frame::SearchInfo> {
         let started = Instant::now();
+        self.follow_screen(term);
         self.follow_anchor();
         let mut status = self.search.status()?;
         while status == SearchStatus::Running && started.elapsed() < SEARCH_SLICE {
@@ -1055,6 +1132,21 @@ impl SearchDriver {
 }
 
 impl SearchDriver {
+    /// 换了屏（进出备用屏、断线时把备用屏的画面搬到主屏上）：libghostty 改在新的那块屏上搜，选中项和锚还是另一块屏上的，
+    /// 按它对回去会选中一个不相干的匹配。重新选最新的那个。
+    fn follow_screen(&mut self, term: &Terminal<'static, 'static>) {
+        let Ok(screen) = term.active_screen() else { return };
+        if screen == self.screen {
+            return;
+        }
+        self.screen = screen;
+        if self.selected.take().is_some() {
+            self.rank = None;
+            self.anchor = None;
+            self.autoselect = true;
+        }
+    }
+
     /// 回滚历史丢了最早的几页、行号都变了：按锚把 `selected` 对回原来那个匹配。它本身也被丢掉了就落在最早的位置上，
     /// `select` 再把它对到剩下的最早那个匹配。
     fn follow_anchor(&mut self) {
@@ -1352,6 +1444,14 @@ fn track_ends(term: &Terminal<'static, 'static>, selection: &Selection<'_>) -> O
         term.track_grid_ref(Point::Screen(at)).ok()
     };
     Some([track(selection.start())?, track(selection.end())?])
+}
+
+/// 终端里的提示（[`Input::Notice`]）。断线时程序可能正写到一半：用到一半的样式清掉，提示不跟着变色；
+/// 没关的超链接（OSC 8）也关掉（SGR 0 不管它），提示不挂在那个链接上。
+/// 提示都是在没有程序收键鼠的时候打的（断开了、连接失败、正在重连）：程序开着的鼠标上报关掉，
+/// 滚轮回去翻回滚历史、拖动回去选字，不再发给已经关掉的通道。重连时 `Engine::reset_modes` 再整个复位。
+fn notice_line(text: &str) -> Vec<u8> {
+    format!("\x1b]8;;\x1b\\\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\r\n\x1b[0m\x1b[2m[{text}]\x1b[0m\r\n").into_bytes()
 }
 
 /// 两个截止时刻里早的那个（都没有就 None：一直等消息）。
@@ -1955,7 +2055,8 @@ mod tests {
         let cursor = frame.cursor.unwrap();
         assert!(cursor.visible, "光标重新显示");
         assert!(cursor.blinking && cursor.shape == CursorShape::Bar, "光标回到默认的闪烁竖线");
-        assert_eq!(first_row(&shared), "$ codex", "主屏上的字还在");
+        assert_eq!(first_row(&shared), "status", "备用屏上的画面搬到主屏上、留在原处");
+        assert!(all_text(&engine).starts_with("$ codex\nstatus"), "主屏上原来的字在它上面（回滚历史里）");
         // 新 shell 的输出：没有残留的反色，滚动区也回到整屏（第 24 行换行会滚屏）
         engine.write_output(b"\x1b[24;1Hlast\r\nprompt");
         engine.paint().unwrap();
@@ -1998,6 +2099,166 @@ mod tests {
         engine.write_output(b"new");
         assert_eq!(hyperlink(&mut engine, 3), None, "新 shell 的字没有链接");
         assert_eq!(hyperlink(&mut engine, 0).as_deref(), Some("https://evil.example/x"), "原来的字还是原来的链接");
+    }
+
+    /// 主屏上 50 行历史，再开 vim 画满一屏：第一行是文件内容，下面是蓝色的 ~，最后一行反色的状态栏；
+    /// vim 开着鼠标上报、把光标设成不闪的方块，光标停在第一行中间。
+    fn run_vim(engine: &mut Engine) {
+        for i in 0..50 {
+            engine.write_output(format!("history {i}\r\n").as_bytes());
+        }
+        engine.write_output(b"$ vim notes.txt\r\n");
+        engine.write_output(b"\x1b[?1049h\x1b[22;0;0t\x1b[?1000h\x1b[?1006h\x1b[2 q\x1b[H\x1b[2Jfirst line of notes");
+        for y in 2..=23 {
+            engine.write_output(format!("\x1b[{y};1H\x1b[34m~\x1b[0m").as_bytes());
+        }
+        engine.write_output(b"\x1b[24;1H\x1b[7mnotes.txt [+]\x1b[0m\x1b[1;5H");
+    }
+
+    /// 当前屏幕上的全部文字，回滚历史在前（纯文本，一行一行）。
+    fn all_text(engine: &Engine) -> String {
+        let mut formatter = Formatter::new(&engine.term).unwrap();
+        formatter.set_format(Format::Plain).unwrap();
+        String::from_utf8(formatter.format_alloc(None).unwrap().to_vec()).unwrap()
+    }
+
+    fn row_text(shared: &Shared, y: usize) -> String {
+        shared.frame.lock().unwrap().rows[y].text().trim_end().to_string()
+    }
+
+    /// 断线时 vim / less / htop / tmux 还停在备用屏上：备用屏没有回滚历史，滚轮在那儿又换成方向键、发给已经关掉的通道，
+    /// 什么都翻不了。所以写提示前把备用屏上最后的画面（带颜色）原样搬到主屏上、离开备用屏：画面留在原处，提示接在下面，
+    /// 往上翻是之前的输出，⌘F 也找得到。
+    #[test]
+    fn a_disconnect_leaves_the_last_full_screen_picture_on_the_main_screen() {
+        let (mut engine, shared) = engine();
+        run_vim(&mut engine);
+        engine.handle(Input::Notice("连接已断开 · 按 Enter 重新连接".into()));
+        assert!(engine.term.active_screen().unwrap() == Screen::Primary, "离开了备用屏");
+        engine.paint().unwrap();
+        let frame = shared.frame.lock().unwrap().clone();
+        assert!(!frame.alternate_screen && !frame.mouse_tracking, "滚轮翻回滚历史");
+        // 画面没挪地方，只是被提示（一行提示 + 下面新起的一行）往上顶了两行
+        assert_eq!(row_text(&shared, 0), "~");
+        assert_eq!(row_text(&shared, 20), "~");
+        assert_eq!(row_text(&shared, 21), "notes.txt [+]");
+        assert_eq!(row_text(&shared, 22), "[连接已断开 · 按 Enter 重新连接]");
+        assert_eq!(row_text(&shared, 23), "");
+        let theme = term::find(term::DEFAULT_ID);
+        assert_eq!(frame.rows[0].cells[0].fg, theme.ansi[4], "~ 还是蓝的");
+        assert_eq!(frame.rows[21].cells[0].bg, Some(theme.foreground), "状态栏还是反色");
+        let cursor = frame.cursor.unwrap();
+        assert_eq!((cursor.y, cursor.shape, cursor.blinking), (23, CursorShape::Bar, true), "光标在提示下面，回到主屏上的闪烁竖线");
+        // 往上翻：画面顶上被顶出去的两行、vim 之前的输出都在回滚历史里
+        engine.handle(Input::Scroll(-3));
+        engine.paint().unwrap();
+        assert_eq!(row_text(&shared, 0), "$ vim notes.txt");
+        assert_eq!(row_text(&shared, 1), "first line of notes");
+        assert_eq!(row_text(&shared, 2), "~");
+        let info = searched(&mut engine, &shared, Input::Search("history 4".into())).unwrap();
+        assert_eq!(info.total, 11, "history 4、40…49");
+    }
+
+    /// 断开（画面已经搬到主屏上）之后按 Enter 原地重连：复位模式时不再搬一次、不再离开一次备用屏，
+    /// 「正在重新连接」和新 shell 的提示符接在下面。断开后往上翻着回滚历史时按的 Enter：视口回到底部，看得见新的提示符。
+    #[test]
+    fn reconnecting_after_a_disconnect_does_not_carry_the_picture_twice() {
+        let (mut engine, shared) = engine();
+        run_vim(&mut engine);
+        engine.handle(Input::Notice("连接已断开 · 按 Enter 重新连接".into()));
+        engine.handle(Input::Scroll(-40));
+        assert!(!engine.term.viewport_active().unwrap(), "翻在回滚历史里");
+        let (shell, _rx) = sshl_core::ssh::shell_channel();
+        engine.handle(Input::Rebind(shell));
+        assert!(engine.term.viewport_active().unwrap(), "重连：视口回到底部");
+        engine.handle(Input::Notice("正在重新连接…".into()));
+        engine.write_output(b"$ ");
+        engine.paint().unwrap();
+        let text = all_text(&engine);
+        for line in ["notes.txt [+]", "first line of notes", "$ vim notes.txt", "history 0\n"] {
+            assert_eq!(text.matches(line).count(), 1, "{line:?} 只有一份：\n{text}");
+        }
+        // 两句提示之间空一行（每句提示前后各换一次行，原来就是这样）
+        let rows: Vec<String> = (19..24).map(|y| row_text(&shared, y)).collect();
+        assert_eq!(rows, ["notes.txt [+]", "[连接已断开 · 按 Enter 重新连接]", "", "[正在重新连接…]", "$"]);
+    }
+
+    /// 还没发现断开就原地重连（探活失败、标签右键「重新连接」），vim 还停在备用屏上：复位模式时同样把画面搬到主屏上，
+    /// 和先断开再重连看到的一样，不是一下子跳回 vim 之前的屏幕。
+    #[test]
+    fn reconnecting_from_the_alternate_screen_keeps_the_picture_too() {
+        let (mut engine, shared) = engine();
+        run_vim(&mut engine);
+        let (shell, _rx) = sshl_core::ssh::shell_channel();
+        engine.handle(Input::Rebind(shell));
+        engine.handle(Input::Notice("正在重新连接…".into()));
+        engine.paint().unwrap();
+        assert!(engine.term.active_screen().unwrap() == Screen::Primary);
+        assert_eq!(row_text(&shared, 0), "~");
+        assert_eq!(row_text(&shared, 21), "notes.txt [+]");
+        assert_eq!(row_text(&shared, 22), "[正在重新连接…]");
+        assert_eq!(all_text(&engine).matches("notes.txt [+]").count(), 1);
+    }
+
+    /// 备用屏上的画面没占满（`watch` 只有几行、下面空着）：照样留在原处，提示紧接在最后一行字下面，不隔着一片空行。
+    /// 进备用屏前主屏上的内容（光标之上的）进回滚历史，一行不丢。
+    #[test]
+    fn a_short_picture_stays_where_it_was_and_the_notice_follows_it() {
+        let (mut engine, shared) = engine();
+        engine.write_output(b"one\r\ntwo\r\n$ watch date\r\n");
+        engine.write_output(b"\x1b[?1049h\x1b[H\x1b[2JEvery 2.0s: date\r\n\r\nMon Dec  1 10:00:00 UTC 2026");
+        engine.handle(Input::Notice("连接已断开".into()));
+        engine.paint().unwrap();
+        assert_eq!(row_text(&shared, 0), "Every 2.0s: date");
+        assert_eq!(row_text(&shared, 1), "");
+        assert_eq!(row_text(&shared, 2), "Mon Dec  1 10:00:00 UTC 2026");
+        assert_eq!(row_text(&shared, 3), "[连接已断开]");
+        assert_eq!(all_text(&engine).lines().take(4).collect::<Vec<_>>(), ["one", "two", "$ watch date", "Every 2.0s: date"]);
+    }
+
+    /// 备用屏上什么都没有（程序刚清了屏就断了）：只离开备用屏，主屏上的内容不动，提示接在光标下面。
+    #[test]
+    fn an_empty_alternate_screen_just_goes_back_to_the_main_screen() {
+        let (mut engine, shared) = engine();
+        engine.write_output(b"one\r\n$ less log\r\n\x1b[?1049h\x1b[H\x1b[2J");
+        engine.handle(Input::Notice("连接已断开".into()));
+        engine.paint().unwrap();
+        assert!(engine.term.active_screen().unwrap() == Screen::Primary);
+        assert_eq!([row_text(&shared, 0), row_text(&shared, 1), row_text(&shared, 2), row_text(&shared, 3)], ["one", "$ less log", "", "[连接已断开]"]);
+    }
+
+    /// 断线时程序正在同步输出（DEC 2026 的 hold 里，界面停在 hold 开始时那一帧）：程序已经没了，hold 跟着结束，
+    /// 提示马上画出来，不等 1 秒超时。
+    #[test]
+    fn a_disconnect_ends_a_render_hold() {
+        let (mut engine, shared) = engine();
+        run_vim(&mut engine);
+        engine.paint().unwrap();
+        engine.write_output(b"\x1b[?2026h\x1b[10;1H\x1b[2Ktenth line");
+        assert!(engine.painter.borrow().held_since.is_some());
+        engine.handle(Input::Notice("连接已断开".into()));
+        assert!(engine.painter.borrow().held_since.is_none() && !engine.term.mode(Mode::SYNC_OUTPUT).unwrap());
+        engine.paint().unwrap();
+        assert_eq!(row_text(&shared, 22), "[连接已断开]");
+        assert_eq!(row_text(&shared, 7), "tenth line", "hold 里已经写上的也搬过来了（整个画面被提示顶上去两行）");
+    }
+
+    /// ⌘F 开着时断线（在 less 里搜）：搜索跟到主屏上，选中最新的那个——就是搬过来的画面上那一个，视口不动。
+    #[test]
+    fn a_search_open_during_the_disconnect_follows_to_the_main_screen() {
+        let (mut engine, shared) = engine();
+        run_vim(&mut engine);
+        let info = searched(&mut engine, &shared, Input::Search("notes".into())).unwrap();
+        assert_eq!((info.total, info.selected), (2, Some(0)), "vim 画面上两个");
+        engine.handle(Input::Notice("连接已断开".into()));
+        while engine.refresh_search().1 {}
+        engine.paint().unwrap();
+        let info = search(&shared);
+        assert_eq!(info.total, 3, "加上回滚历史里的命令行（画面顶上那一行被提示顶进了回滚历史）");
+        assert_eq!(info.selected, Some(0));
+        assert!(engine.term.viewport_active().unwrap(), "视口还在底部");
+        let selected = info.spans.iter().find(|span| span.selected).expect("选中的在屏幕上");
+        assert_eq!(row_text(&shared, usize::from(selected.y)), "notes.txt [+]");
     }
 
     /// Claude Code 先用 DECRQM 问支不支持 2026，答了「支持」才发同步输出（它不认识 TERM_PROGRAM=SSHL）。

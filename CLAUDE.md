@@ -104,6 +104,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   `frame::newest_first_segments` 只扫屏幕附近那一段找出页的交界、把列表切成真正从新到旧的几段，跳转一步到位；
   滚过去时把匹配放在离顶三分之一处（头两行被搜索条盖着，算看不见）。改尺寸后 libghostty 从头重搜，选中项按位置对回去。
   选中项还用 libghostty 的 `TrackedGridRef` 钉在那一格上（`SearchDriver::anchor`）：回滚历史到了上限整页丢最早的、行号整体前移时按它对回去，不跳到更新的匹配上。
+  换了屏（进出备用屏、断线时搬画面）libghostty 改在新的那块屏上搜，选中项和锚还是另一块屏上的：丢掉、重选最新的那个（`SearchDriver::follow_screen`）。
   匹配很多时 libghostty 的 `feed` 不便宜（回滚历史里搜一个常见字母有二十多万个匹配，release 实测 feed 一次 7ms）：每次刷新只 feed 一回
   （tick 之后用一份快照取高亮），超过 `NEWEST_EXACT_MAX` 个匹配时不再每次取整张列表核对选中项，
   并且按上次刷新的耗时节流（`search_next`，搜索最多占终端线程约两成），刷屏时高亮晚一点跟上、按键和 ^C 不受拖累。
@@ -227,6 +228,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   `Input::Rebind` 接到同一个终端引擎，回滚历史不丢；
   同时把断线时正跑着的程序留下的模式复位——鼠标上报、Kitty 键盘协议、括号粘贴、备用屏、隐藏的光标、滚动区、没关的 OSC 8 超链接等，`engine.rs` 的 `reset_modes`，
   不然新 shell 把鼠标移动、方向键收成 `35;97;12M`、`1:1A` 这样的乱码，写的字全挂在那个链接上；「连接已断开」这类提示行也先关掉链接和鼠标上报：断开后滚轮照样翻回滚历史、拖动照样选字）；
+  提示走 `Input::Notice`（排在之前的输出后面）：写之前先结束没结束的同步输出 hold，还停在备用屏上的（vim、less、htop、tmux）把备用屏上最后的画面
+  （libghostty 的 VT formatter，带颜色）搬到主屏上原处再离开备用屏（`Engine::leave_alternate_screen`）——备用屏没有回滚历史，滚轮在那儿还是方向键，
+  不搬的话断开后什么都翻不了。`reset_modes` 走同一处：还没发现断开就原地重连（探活失败、标签右键「重新连接」）也留着画面，先断开再重连的已经在主屏上、不再搬。
+  重连时视口回到底部（断开后可能正翻在回滚历史里，按 Enter 重连不往通道里发字）。
   每个连接一个输出去处（`view.rs` 的 `Sink`，带编号），重连时旧的在发 `Rebind` 的同一步里作废：旧通道卡在写一大段粘贴上、重连好了才报错时，
   它的断开不算新连接的，晚到的输出也不画；侧栏双击、文件管理的「重新连接」也是原地重连。
   会话没了、标签还在时终端报 `TerminalEvent::SessionEnded(旧会话 id)`：远端关了 / 掉线，或原地重连换掉了还连着的旧会话（探活失败、标签右键「重新连接」，
