@@ -41,7 +41,7 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 mkdir -p "$APP/Contents/Resources/bin"
 cp "$ROOT/assets/bin/sshl" "$APP/Contents/Resources/bin/sshl"
 
-# 访达工具栏按钮「在 SSHL 中打开」：按住 ⌘ 拖到访达工具栏上（设置里有「在访达中显示」）
+# 访达工具栏按钮「在 SSHL 中打开」：设置 →「集成」里一键加到访达工具栏上（launchers.rs）
 HELPER="$APP/Contents/Helpers/Open in SSHL.app"
 mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources"
 cp "$ROOT/target/release/open-in-sshl" "$HELPER/Contents/MacOS/open-in-sshl"
