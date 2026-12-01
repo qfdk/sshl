@@ -131,6 +131,8 @@ pub struct SettingsDialog {
     saved: (Vec<(String, String)>, Vec<String>),
     new_group: Entity<InputState>,
     renames: Vec<(String, Entity<InputState>)>,
+    /// 这次改过的分组名（旧名, 新名），按先后：保存时侧栏里收起的分组跟着改名（`collapsed_after_renames`）。
+    group_renames: Vec<(String, String)>,
     expanded: HashSet<String>,
     drop: Option<GroupDrop>,
     /// 正在录哪条命令的快捷键（「快捷键」页里点了那一格）。
@@ -188,6 +190,7 @@ impl SettingsDialog {
             saved: (Vec::new(), Vec::new()),
             new_group,
             renames: Vec::new(),
+            group_renames: Vec::new(),
             expanded: HashSet::new(),
             drop: None,
             recording: None,
@@ -456,6 +459,7 @@ impl SettingsDialog {
                 c.group = new.to_string();
             }
         }
+        self.group_renames.push((old.to_string(), new.to_string()));
         self.rebuild_renames(window, cx);
         cx.notify();
     }
@@ -476,6 +480,10 @@ impl SettingsDialog {
         match config_store::apply_connection_layout(&backend::get().events, layout, Some(self.groups.clone())) {
             Ok(()) => {
                 self.saved = Self::layout_of(&self.connections, &self.groups);
+                let renames = std::mem::take(&mut self.group_renames);
+                if !renames.is_empty() {
+                    settings::update(cx, |s| s.collapsed_groups = collapsed_after_renames(&s.collapsed_groups, &renames));
+                }
                 cx.emit(SettingsDialogEvent::Close);
             }
             Err(error) => prompts::alert_later(window, cx, Options::new(tr!("保存分组失败")).message(error.to_string())),
@@ -1688,6 +1696,14 @@ impl SettingsDialog {
     }
 }
 
+/// 侧栏里收起的分组（按名字记）跟着这次的改名走：`renames` 是按先后的（旧名, 新名），改了几次就接着改。
+fn collapsed_after_renames(collapsed: &[String], renames: &[(String, String)]) -> Vec<String> {
+    collapsed
+        .iter()
+        .map(|name| renames.iter().fold(name.clone(), |name, (old, new)| if name == *old { new.clone() } else { name }))
+        .collect()
+}
+
 /// 关掉不保存：「终端」「外观」「快捷键」「关于」几页预览过的换回打开时的（`snapshot`），别的（侧栏收起、收起的分组）照当前的。
 fn unsaved_reverted(snapshot: &Settings, current: &Settings) -> Settings {
     Settings {
@@ -1729,6 +1745,16 @@ mod tests {
             div().size_full().text_color(theme::color(ui::FOREGROUND)).child(div().relative().child(list)).into_any_element()
         });
         assert_eq!(seen, [Some(theme::color(ui::FOREGROUND)); 2]);
+    }
+
+    /// 分组改了名：侧栏里收起的分组跟着改名（收起的记的是名字）。以前改名后那个分组在侧栏里又展开了，
+    /// 以后新建一个叫旧名字的分组却是收起的。几次改名按先后接着改。
+    #[test]
+    fn collapsed_groups_follow_renames() {
+        let collapsed = vec!["k3s".to_string(), "seo".to_string(), "未分组".to_string()];
+        let renames = vec![("k3s".to_string(), "cluster".to_string()), ("cluster".to_string(), "prod".to_string()), ("old".to_string(), "new".to_string())];
+        assert_eq!(collapsed_after_renames(&collapsed, &renames), ["prod", "seo", "未分组"]);
+        assert_eq!(collapsed_after_renames(&collapsed, &[]), collapsed);
     }
 
     /// 关掉不保存：几页里预览过的都换回打开时的（语言以前漏了：点了 English 再关掉，界面还是英文，下次存设置时写进磁盘）；
