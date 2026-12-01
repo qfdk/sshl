@@ -10,8 +10,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use gpui::{
-    AccessibleAction, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, Element, ElementId, ElementInputHandler,
-    DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla,
+    AccessibleAction, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, DispatchPhase, Element, ElementId, ElementInputHandler,
+    DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
     Role, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
@@ -277,6 +277,8 @@ pub struct TerminalView {
     cmd_down: bool,
     /// 这次左键按下是 ⌘ 点链接（按下的位置）：之后的拖动和松开都不交给选区、也不上报给程序，松开时打开。
     link_press: Option<Point<Pixels>>,
+    /// 在终端里按下、交给了终端线程（选区或程序）还没松开的键：拖出终端之后的移动和松开也交过去。
+    drag_button: Option<MouseButton>,
     /// 终端线程现在用的配色。
     theme: &'static Theme,
     _tasks: Vec<Task<()>>,
@@ -454,6 +456,7 @@ impl TerminalView {
             pointer: None,
             cmd_down: false,
             link_press: None,
+            drag_button: None,
             theme,
             _tasks: vec![events_task, blink_task],
         };
@@ -861,6 +864,7 @@ impl TerminalView {
         }
         if let Some(button) = Self::button(event.button) {
             let (x, y) = self.mouse_position(event.position);
+            self.drag_button = Some(event.button);
             self.input(Input::Mouse(MouseInput { action: MouseAction::Press(button), x, y, mods: Self::mods(&event.modifiers) }));
         }
     }
@@ -876,6 +880,32 @@ impl TerminalView {
                 self.open_link_at(event.position, window, cx);
             }
             return;
+        }
+        self.release(event, cx);
+    }
+
+    /// 拖出了终端（顶栏、侧栏、搜索条、窗口外）：GPUI 不再把移动发给终端，在这里接着交给选区 / 程序。
+    /// 位置在网格外也照发：选区按最近的格子算（拖到上面选到第一行，拖到右边选到行尾），程序收到的鼠标上报由 libghostty 按规矩截到边上。
+    fn drag_outside(&mut self, event: &MouseMoveEvent) {
+        let Some(button) = self.drag_button.filter(|button| event.pressed_button == Some(*button)) else { return };
+        let (x, y) = self.mouse_position(event.position);
+        let pressed = Self::button(button);
+        self.handle.send(Input::Mouse(MouseInput { action: MouseAction::Motion { pressed }, x, y, mods: Self::mods(&event.modifiers) }));
+    }
+
+    /// 在终端外松开：在终端里按下的那个键照常算松开（选区定下来、「选中即复制」、程序收到松开）。⌘ 点链接拖出去了不算点击。
+    fn release_outside(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.link_press.take().is_some() {
+            return;
+        }
+        if self.drag_button == Some(event.button) {
+            self.release(event, cx);
+        }
+    }
+
+    fn release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.drag_button == Some(event.button) {
+            self.drag_button = None;
         }
         if event.button != MouseButton::Left && !self.reports_mouse(&event.modifiers) {
             return;
@@ -1199,8 +1229,8 @@ impl IntoElement for TerminalElement {
 
 impl Element for TerminalElement {
     type RequestLayoutState = ();
-    /// 卡片（铺满整块区域）和网格左上角。
-    type PrepaintState = (Bounds<Pixels>, Point<Pixels>);
+    /// 卡片（铺满整块区域）、网格左上角，和看鼠标在不在终端上用的 hitbox（拖出终端时用）。
+    type PrepaintState = (Bounds<Pixels>, Point<Pixels>, Hitbox);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1217,7 +1247,7 @@ impl Element for TerminalElement {
         (window.request_layout(style, [], cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut Window, cx: &mut App) -> (Bounds<Pixels>, Point<Pixels>) {
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> (Bounds<Pixels>, Point<Pixels>, Hitbox) {
         let grid = self.metrics.grid(bounds.size);
         let m = &self.metrics;
         // 卡片铺满（同 Ghostty），四边 4px 内边距。排不下一整行的余量全放在上面：最后一行（nvim 状态栏）下面正好只有 4px。
@@ -1229,11 +1259,29 @@ impl Element for TerminalElement {
                 px(grid_offset(f32::from(bounds.size.height), grid.rows, f32::from(m.line_height), m.scale, 1.)),
             );
         self.view.update(cx, |view, _| view.resize(grid, origin));
-        (bounds, origin)
+        (bounds, origin, window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), state: &mut (Bounds<Pixels>, Point<Pixels>), window: &mut Window, cx: &mut App) {
-        let (card, origin) = *state;
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), state: &mut (Bounds<Pixels>, Point<Pixels>, Hitbox), window: &mut Window, cx: &mut App) {
+        let (card, origin, ref hitbox) = *state;
+        // 鼠标不在终端上（拖出去了，或者在盖着它的搜索条上）时终端自己的移动、松开收不到，在这里接住。
+        // 捕获阶段：鼠标下面的按钮在冒泡阶段吞掉事件也不影响
+        window.on_mouse_event({
+            let (view, hitbox) = (self.view.clone(), hitbox.clone());
+            move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && !hitbox.is_hovered(window) {
+                    view.update(cx, |view, _| view.drag_outside(event));
+                }
+            }
+        });
+        window.on_mouse_event({
+            let (view, hitbox) = (self.view.clone(), hitbox.clone());
+            move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && !hitbox.is_hovered(window) {
+                    view.update(cx, |view, cx| view.release_outside(event, cx));
+                }
+            }
+        });
         let frame = self.frame.clone();
         let m = &self.metrics;
         let pad = px(TERMINAL_PADDING);
@@ -1598,6 +1646,65 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| terminal.read(cx).marked.clone()), None, "焦点走了，组字作废");
+    }
+
+    /// 选字时拖出了终端（拖过顶栏、侧栏、窗口边）再松开：选区一直跟到边上，松开照样算（开了「选中即复制」照样复制）。
+    /// GPUI 只把鼠标移动、松开发给鼠标下面的元素：出了终端选区就停在出去前那一格，松开也收不到——
+    /// 不复制，开着鼠标上报的程序（vim、tmux）也一直以为键还按着。
+    #[gpui::test]
+    fn dragging_a_selection_out_of_the_terminal_keeps_selecting(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings { copy_on_select: true, ..Settings::default() });
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                let mut view = TerminalView::new(grid, window, cx).0;
+                // 出帧不通知界面的终端线程（见上面的测试）
+                view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                view
+            });
+            Host { terminal, other: cx.focus_handle() }
+        });
+        let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+        cx.update(|_, cx| terminal.read(cx).handle.send(Input::Output(b"first line\r\nsecond line\r\nthird line".to_vec())));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cx.update(|_, cx| terminal.read(cx).handle.take_frame().rows.get(2).is_some_and(|row| row.text().starts_with("third line"))) {
+            assert!(Instant::now() < deadline, "输出没画出来");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (origin, cell) = cx.update(|_, cx| {
+            let view = terminal.read(cx);
+            let m = view.metrics.clone().expect("画过一帧");
+            (view.grid_origin, size(m.cell_width, m.line_height))
+        });
+        let at = |col: f32, row: f32| point(origin.x + cell.width * col + px(1.), origin.y + cell.height * (row + 0.5));
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            let (reply, answer) = oneshot::channel();
+            cx.update(|_, cx| terminal.read(cx).handle.send(Input::Copy(reply)));
+            futures::executor::block_on(answer).ok().flatten()
+        };
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_down(at(0., 0.), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(3., 0.), MouseButton::Left, none);
+        assert_eq!(selected(cx).as_deref(), Some("fir"));
+        // 拖出终端（Host 里终端只占 400×400）：选区跟到右下角
+        let outside = point(px(900.), px(900.));
+        cx.simulate_mouse_move(outside, MouseButton::Left, none);
+        assert!(selected(cx).is_some_and(|text| text.contains("third line")), "选区跟到终端边上");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let copied = loop {
+            cx.run_until_parked();
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "在终端外松开也要复制");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(copied.starts_with("first line\nsecond line\nthird line"), "{copied:?}");
     }
 
     /// 断线时程序正写着一个超链接（OSC 8 没关）：终端里的「连接已断开」提示不能挂在那个链接上，⌘ 点它会不经询问开那个网址。
