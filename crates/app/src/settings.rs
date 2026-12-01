@@ -213,7 +213,7 @@ fn write(cx: &mut App, settings: Settings) {
 fn load() -> Settings {
     let Some(path) = path() else { return Settings::default() };
     if let Ok(text) = std::fs::read_to_string(&path) {
-        return serde_json::from_str(&text).unwrap_or_default();
+        return parse(&text);
     }
     let migrated = migrate_from_webview().unwrap_or_default();
     save(&migrated);
@@ -228,12 +228,38 @@ fn save(settings: &Settings) {
     }
     match serde_json::to_string_pretty(settings) {
         Ok(text) => {
-            if let Err(error) = std::fs::write(&path, text) {
+            if let Err(error) = write_atomically(&path, &text) {
                 tracing::warn!("save settings: {error}");
             }
         }
         Err(error) => tracing::warn!("encode settings: {error}"),
     }
+}
+
+/// 读 settings.json。有哪一项读不了（类型不对：手改的、以后的版本换了格式）只把那一项当默认值，别的照读：
+/// 不然整份回默认，下次存盘把所有设置冲掉。整个不是 JSON 对象的（写到一半）才整份回默认。
+fn parse(text: &str) -> Settings {
+    if let Ok(settings) = serde_json::from_str(text) {
+        return settings;
+    }
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(text) else { return Settings::default() };
+    let Ok(serde_json::Value::Object(mut good)) = serde_json::to_value(Settings::default()) else { return Settings::default() };
+    for (key, value) in fields {
+        let mut candidate = good.clone();
+        candidate.insert(key, value);
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(candidate.clone())).is_ok() {
+            good = candidate;
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default()
+}
+
+/// 先写到同一目录的临时文件再改名换上（同一个卷上 rename 是原子的）：写到一半断电、崩溃时原来的文件还在。
+fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// 旧版把设置存在 WKWebView 的 localStorage（SQLite，值是 UTF-16LE）。
@@ -375,6 +401,32 @@ mod tests {
         assert_eq!(s.terminal_theme, "no-such-theme");
         assert_eq!(s.terminal_theme().id, "carbonfox");
         assert!(serde_json::to_string(&s).unwrap().contains(r#""terminalTheme":"no-such-theme""#), "写盘时不改写");
+    }
+
+    /// settings.json 里有一项类型不对（手改成 `"fontSize": "16"`、以后的版本换了格式）：只有这一项回默认，别的照读。
+    /// 以前整份读不出来，所有设置回默认，下次存盘把它们全冲掉。读不成 JSON 的（写到一半断电）才整份回默认。
+    #[test]
+    fn one_bad_field_does_not_reset_the_others() {
+        let s = parse(r#"{"fontSize":"16","terminalTheme":"nord","sidebarCollapsed":true,"collapsedGroups":["k3s",3]}"#);
+        assert_eq!(s.font_size, Settings::default().font_size);
+        assert_eq!(s.terminal_theme, "nord");
+        assert!(s.sidebar_collapsed);
+        assert_eq!(s.collapsed_groups, Settings::default().collapsed_groups);
+        assert_eq!(parse(r#"{"fontSize":16,"#), Settings::default(), "写到一半的文件");
+    }
+
+    /// 写盘先写到旁边的临时文件再改名换上：写到一半断电、崩溃，原来的 settings.json 还在，不是半截。
+    #[test]
+    fn settings_are_written_by_replacing_the_file() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sshl-settings-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "old").unwrap();
+        write_atomically(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "临时文件不留");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
