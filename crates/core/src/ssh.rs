@@ -133,6 +133,8 @@ pub struct SshSession {
     pub identity_generation: AtomicU64,
     /// 服务器最后一次发来东西的时刻：探活开不出通道时看连接是不是还在收数据（见 [`alive_or_busy`]）。
     heard: Heard,
+    /// 量往返延迟（见 [`latency`]）：同一时刻只量一次。
+    round_trip: RoundTrip,
     shell: ShellHandle,
 }
 
@@ -153,6 +155,7 @@ impl SshSession {
             elevation: Mutex::new(None),
             identity_generation: AtomicU64::new(0),
             heard: Heard::default(),
+            round_trip: RoundTrip::default(),
             shell: shell_channel().0,
         }
     }
@@ -591,6 +594,7 @@ async fn connect_session(
         identity_generation: AtomicU64::new(0),
         group_cache: Mutex::new(None),
         heard: connected.heard,
+        round_trip: RoundTrip::default(),
         shell,
     });
 
@@ -652,18 +656,58 @@ async fn alive_or_busy(open: impl std::future::Future<Output = bool>, heard: &He
 /// 往返延迟（标签栏显示）：开一个会话通道再关掉，正好一个来回。5 秒没回来算超时（None）。
 pub async fn latency(state: &AppState, session_id: &str) -> Option<Duration> {
     let session = state.get(session_id).await?;
-    round_trip(&session.handle).await
+    session.round_trip.measure(&session.handle, ROUND_TRIP_WAIT).await
 }
 
-async fn round_trip<H: russh::client::Handler>(handle: &russh::client::Handle<H>) -> Option<Duration> {
-    if handle.is_closed() {
-        return None;
+/// 往返延迟最多等多久，没回来算超时。
+const ROUND_TRIP_WAIT: Duration = Duration::from_secs(5);
+
+/// 一个会话的往返延迟测量：同一时刻只量一次。开通道在单独的任务里一直等到有结果，等的人超时走了也一样，
+/// 晚开出来的通道照样关掉（同探活）；上一次还没回来时再量，不另开通道，等它那次的结果。
+/// 不这样的话慢链路上（大文件传输时开通道排在几 MB 数据后面）每 5 秒丢下一个开了没人关的通道——russh 送不出确认就不管了，
+/// `Channel` 也没有 Drop——很快用满服务器的会话名额（OpenSSH 默认 MaxSessions 10），之后重开 SFTP、跑命令全报 open failed。
+#[derive(Default)]
+pub(crate) struct RoundTrip(std::sync::Mutex<Option<Measuring>>);
+
+/// 正在量（或量完了）的那一次。
+struct Measuring {
+    task: tokio::task::JoinHandle<()>,
+    /// 开出来了是往返时间；开不出来时任务不发就退出（等的人拿到 None）。
+    result: tokio::sync::watch::Receiver<Option<Duration>>,
+}
+
+impl RoundTrip {
+    /// 最多等 `wait`，没回来算超时（None）。
+    async fn measure<H>(&self, handle: &Arc<russh::client::Handle<H>>, wait: Duration) -> Option<Duration>
+    where
+        H: russh::client::Handler + Send + 'static,
+    {
+        if handle.is_closed() {
+            return None;
+        }
+        let mut result = {
+            let mut measuring = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match measuring.as_ref().filter(|measuring| !measuring.task.is_finished()) {
+                Some(measuring) => measuring.result.clone(),
+                None => {
+                    let (sender, result) = tokio::sync::watch::channel(None);
+                    let handle = handle.clone();
+                    let task = tokio::spawn(async move {
+                        let started = std::time::Instant::now();
+                        let Ok(channel) = handle.channel_open_session().await else { return };
+                        let elapsed = started.elapsed();
+                        let _ = channel.close().await;
+                        let _ = sender.send(Some(elapsed));
+                    });
+                    *measuring = Some(Measuring { task, result: result.clone() });
+                    result
+                }
+            }
+        };
+        tokio::time::timeout(wait, result.changed()).await.ok()?.ok()?;
+        let rtt = *result.borrow();
+        rtt
     }
-    let started = std::time::Instant::now();
-    let channel = tokio::time::timeout(Duration::from_secs(5), handle.channel_open_session()).await.ok()?.ok()?;
-    let elapsed = started.elapsed();
-    let _ = channel.close().await;
-    Some(elapsed)
 }
 
 pub async fn validate(state: &AppState, session_id: &str) -> bool {
@@ -851,6 +895,98 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(!alive_or_busy(std::future::pending(), &quiet).await);
         assert!(started.elapsed() >= PROBE_WAIT, "等满再下结论");
+    }
+
+    /// 进程内的 SSH 服务端（不要 Docker）：谁都能登录；开通道要等 `delay` 才答应，数着开了几个、关了几个。
+    struct SlowServer {
+        delay: Duration,
+        opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        closed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl russh::server::Handler for SlowServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Ok(true)
+        }
+
+        async fn channel_close(&mut self, _channel: russh::ChannelId, _session: &mut russh::server::Session) -> Result<(), Self::Error> {
+            self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct AnyHost;
+
+    #[async_trait::async_trait]
+    impl russh::client::Handler for AnyHost {
+        type Error = russh::Error;
+
+        async fn check_server_key(&mut self, _key: &russh_keys::key::PublicKey) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// 标签栏的往返延迟每 5 秒量一次（开一个通道再关掉）。慢链路上（大文件传输时开通道排在几 MB 数据后面）5 秒开不出来：
+    /// 以前等的人一走，晚开出来的通道没人关，服务器上一直占着一个会话名额，每 5 秒漏一个，很快用满 MaxSessions（OpenSSH 默认 10），
+    /// 之后 SFTP、跑命令全报 open failed。晚开出来的照样要关掉；上一次还没回来时也不另开一个，等它那次的结果。
+    #[tokio::test]
+    async fn a_slow_round_trip_never_leaves_channels_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const DELAY: Duration = Duration::from_millis(600);
+        let (opened, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let server = SlowServer { delay: DELAY, opened: opened.clone(), closed: closed.clone() };
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh_keys::key::KeyPair::generate_ed25519().unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let _server = tokio::spawn(russh::server::run_stream(config, theirs, server));
+        let mut handle = russh::client::connect_stream(Arc::new(russh::client::Config::default()), ours, AnyHost).await.unwrap();
+        assert!(handle.authenticate_none("me").await.unwrap());
+        let handle = Arc::new(handle);
+        let settle = |count: &Arc<AtomicUsize>, want: usize| {
+            let count = count.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + 3 * DELAY;
+                while count.load(Ordering::SeqCst) < want && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                count.load(Ordering::SeqCst)
+            }
+        };
+
+        let round_trip = super::RoundTrip::default();
+        assert_eq!(round_trip.measure(&handle, Duration::from_millis(100)).await, None, "等不到就算超时");
+        assert_eq!(settle(&closed, 1).await, 1, "等的人走了以后才开出来的通道也关掉了");
+
+        // 上一次还没回来时再量：不另开通道，等它那次的结果
+        assert_eq!(round_trip.measure(&handle, Duration::from_millis(100)).await, None);
+        let rtt = round_trip.measure(&handle, Duration::from_secs(5)).await.expect("等上一次的结果");
+        assert!(rtt >= DELAY, "{rtt:?}");
+        // 要是另开过一个，服务器答应完前一个就会接着处理它
+        tokio::time::sleep(2 * DELAY).await;
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "上一次还没回来时没有另开通道");
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+
+        // 上一次量完了：下一次照常开一个新的
+        assert!(round_trip.measure(&handle, Duration::from_secs(5)).await.is_some());
+        assert_eq!(settle(&closed, 3).await, 3);
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
     }
 
     /// 连接上读到字节就记下（写出去的不算）：探活靠它知道服务器还在发东西。
@@ -1075,11 +1211,12 @@ mod tests {
         let handle = super::do_handshake(host, port.parse().unwrap(), &user, super::Credentials::Key { key: &key, passphrase: None }, super::HostKeyCheck::trust_any_for_tests())
             .await
             .unwrap();
-        let rtt = super::round_trip(&handle).await.expect("连着就量得到");
+        let round_trip = super::RoundTrip::default();
+        let rtt = round_trip.measure(&handle, super::ROUND_TRIP_WAIT).await.expect("连着就量得到");
         assert!(rtt < Duration::from_secs(1), "{rtt:?}");
         handle.disconnect(russh::Disconnect::ByApplication, "", "").await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(super::round_trip(&handle).await, None, "断了就没有");
+        assert_eq!(round_trip.measure(&handle, super::ROUND_TRIP_WAIT).await, None, "断了就没有");
     }
 
     /// 真实 sshd：终端通道不确认就停在一个窗口内，同连接的其他通道照常跑；确认后继续流动。
