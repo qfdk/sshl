@@ -1147,8 +1147,10 @@ fn search_label(needle: &str, info: Option<&SearchInfo>) -> String {
 
 /// 终端里的提示（`TerminalView::notice`）。断线时程序可能正写到一半：用到一半的样式清掉，提示不跟着变色；
 /// 没关的超链接（OSC 8）也关掉（SGR 0 不管它），提示不挂在那个链接上。
+/// 提示都是在没有程序收键鼠的时候打的（断开了、连接失败、正在重连）：程序开着的鼠标上报关掉，
+/// 滚轮回去翻回滚历史、拖动回去选字，不再发给已经关掉的通道。重连时 `Engine::reset_modes` 再整个复位。
 fn notice_line(text: &str) -> Vec<u8> {
-    format!("\x1b]8;;\x1b\\\r\n\x1b[0m\x1b[2m[{text}]\x1b[0m\r\n").into_bytes()
+    format!("\x1b]8;;\x1b\\\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\r\n\x1b[0m\x1b[2m[{text}]\x1b[0m\r\n").into_bytes()
 }
 
 /// 输入法组字里有没有要画的字。鼠须管把拼音显示在候选框里时只塞一个占位（全角空格，或去下划线补丁版的零宽空格），
@@ -1732,6 +1734,38 @@ mod tests {
         };
         assert_eq!(link(0, 0).as_deref(), Some("https://evil.example/x"));
         assert_eq!(link(1, 1), None, "提示那一行没有链接");
+    }
+
+    /// 断线时正跑着的程序（vim 的 `mouse=a`、tmux、Codex）开着鼠标上报：程序已经没了，滚轮、拖动不能还当成上报发出去
+    /// （发给已经关掉的通道，什么都不发生）——要能往上翻回滚历史、直接拖着选字。提示一打出来就关掉。
+    #[test]
+    fn a_notice_hands_the_mouse_back_to_scrolling_and_selecting() {
+        let (shell, _rx) = ssh::shell_channel();
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let (frames_tx, frames) = std::sync::mpsc::channel();
+        let theme = crate::theme::term::find(crate::theme::term::DEFAULT_ID);
+        let handle = engine::spawn(grid, shell, theme, move |event| {
+            if matches!(event, engine::Event::Frame) {
+                let _ = frames_tx.send(());
+            }
+        });
+        let frame_where = |done: &dyn Fn(&Frame) -> bool| loop {
+            let frame = handle.take_frame();
+            if done(&frame) {
+                return frame;
+            }
+            frames.recv_timeout(Duration::from_secs(5)).expect("出帧");
+        };
+        for modes in ["\x1b[?1000h", "\x1b[?1002h\x1b[?1006h", "\x1b[?1003h\x1b[?1015h", "\x1b[?9h"] {
+            handle.send(Input::Output(format!("{modes}$ ").into_bytes()));
+            assert!(frame_where(&|frame| frame.mouse_tracking).mouse_tracking, "{modes:?}");
+            handle.send(Input::Output(notice_line("连接已断开")));
+            // 提示和模式在同一片输出里：画出提示的那一帧就是提示之后的模式
+            let frame = frame_where(&|frame| frame.rows.iter().any(|row| row.text().contains("连接已断开")));
+            assert!(!frame.mouse_tracking, "{modes:?}：提示之后不再上报鼠标");
+            handle.send(Input::Output(b"\x1b[2J\x1b[H".to_vec()));
+            frame_where(&|frame| !frame.rows.iter().any(|row| row.text().contains("连接已断开")));
+        }
     }
 
     /// 原地重连之后旧连接才结束（它卡在写一大段粘贴上，断网时要等很久才报错）：已经连好的新会话不能被标成断开
