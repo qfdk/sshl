@@ -1401,7 +1401,7 @@ impl Workspace {
         if self.main_tab != MainTab::Terminal {
             self.set_main_tab(MainTab::Terminal, window, cx);
         }
-        view.update(cx, |view, _| view.send_command(command, execute));
+        view.update(cx, |view, cx| view.send_command(command, execute, window, cx));
         self.refocus(window, cx);
         cx.notify();
     }

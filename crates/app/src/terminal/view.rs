@@ -533,8 +533,13 @@ impl TerminalView {
     }
 
     /// 命令片段发到终端：按粘贴发（多行命令不会一行一行地先执行），`execute` 时再补一个回车。断开时不发。
-    pub fn send_command(&mut self, command: &str, execute: bool) {
+    /// 「只填入」（`execute` 为假）多行的命令、程序又没开括号粘贴时先问：换行会被当成回车，除了最后一行都会马上执行。
+    pub fn send_command(&mut self, command: &str, execute: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disconnected() || (self.session_id().is_none() && !self.is_local()) {
+            return;
+        }
+        if send_needs_confirmation(command, execute, self.frame.bracketed_paste) {
+            self.paste_text(command.to_string(), window, cx);
             return;
         }
         self.input(Input::Paste(command.to_string()));
@@ -631,6 +636,11 @@ impl TerminalView {
     /// 贴剪贴板里的字。程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`）。
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = clipboard_paste(cx.read_from_clipboard().as_ref()) else { return };
+        self.paste_text(text, window, cx);
+    }
+
+    /// 按粘贴发进终端；程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`）。
+    fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if !paste_needs_confirmation(&text, self.frame.bracketed_paste) {
             self.input(Input::Paste(text));
             return;
@@ -1597,6 +1607,11 @@ fn paste_needs_confirmation(text: &str, bracketed: bool) -> bool {
     !bracketed && text.contains(['\n', '\r'])
 }
 
+/// 命令片段发到终端前要不要先问：「执行」本来就要跑，不问；「只填入」同粘贴。
+fn send_needs_confirmation(command: &str, execute: bool, bracketed: bool) -> bool {
+    !execute && paste_needs_confirmation(command, bracketed)
+}
+
 /// ⌘V 要贴进终端的字。剪贴板里没有文字但有图片时是空串：程序收到一次空的括号粘贴，
 /// Claude Code 这类程序据此自己去读剪贴板里的图（和它的 Ctrl+V 一样）；图片本身不经过终端。
 fn clipboard_paste(item: Option<&ClipboardItem>) -> Option<String> {
@@ -1854,6 +1869,16 @@ mod tests {
         assert!(!paste_needs_confirmation("ls -la", false), "一行没换行的照常贴");
         assert!(!paste_needs_confirmation("", false), "空粘贴（剪贴板里只有图片）");
         assert!(!paste_needs_confirmation("cd /tmp\nrm -rf x\n", true), "括号粘贴里的换行不执行");
+    }
+
+    /// 命令片段「只填入」（⇧↵）：多行的片段在没开括号粘贴的 shell 里，除了最后一行都会马上执行——同粘贴，先问。
+    /// 「执行」本来就要跑，不问。
+    #[test]
+    fn filling_in_a_multi_line_snippet_asks_like_a_paste() {
+        assert!(send_needs_confirmation("cd /srv\nmake", false, false));
+        assert!(!send_needs_confirmation("cd /srv\nmake", true, false), "执行：本来就要跑");
+        assert!(!send_needs_confirmation("cd /srv\nmake", false, true), "开了括号粘贴：只填进去");
+        assert!(!send_needs_confirmation("make", false, false));
     }
 
     /// 帧里带着程序开没开括号粘贴（界面据此决定粘贴前要不要问）。
