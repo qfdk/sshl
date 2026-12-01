@@ -15,6 +15,10 @@ pub const TABLE: super::Table = &[
         "{} 设了密码，免密用不了：可以先 ssh-add 加进 SSH Agent，或改用「私钥」方式并填写私钥密码。",
         " {} is protected by a passphrase and can't be used automatically: add it to the SSH Agent with ssh-add, or choose a key file and enter its passphrase.",
     ),
+    (
+        "{} 的主机密钥已被吊销（{} 里标了 @revoked），不能连接。{} 密钥指纹 {}",
+        "The host key of {0} has been revoked (it is marked @revoked in {1}), so SSHL won't connect. {2} key fingerprint {3}",
+    ),
     ("服务器给出了不合法的文件名：{}", "The server sent an invalid file name: {}"),
     ("「{}」已被占用，请换一个名字。", "“{}” is already taken. Please choose a different name."),
     (

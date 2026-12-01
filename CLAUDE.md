@@ -279,6 +279,13 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   只比同类型的话，中间人换一种密钥类型，警告就降成普通的「第一次连接」。配套地，握手时把记录里有的密钥类型排在前面
   （`ssh::host_key_algorithms`，同 OpenSSH），记录里只有 ecdsa / rsa 的老主机不会因为默认先要 ed25519 而误报。
   主机名不分大小写（同 OpenSSH：先转小写再查、再记，哈希的也是小写名）：连接里写 `Server.Example.com` 也对得上 ssh 记的 `server.example.com`。
+  主机栏照 OpenSSH 的写法配（`names_host`）：逗号分开的几个模式、`*` / `?` 通配、`!` 排除（配上了这一行就不管这台主机）、
+  非 22 端口按 `[主机]:端口` 整串配（`[*.lab]:2222`）、`|1|…` 哈希。通配配上的行同样算这台主机的记录：密钥对不上就是「变了」，
+  握手时的类型排序也算它们（以前只认写死的名字，`*.example.com` 记着的主机被中间人换了密钥只弹「第一次连接」）。
+  `@revoked`：出示的密钥配上了这台主机的吊销行（哪份记录里都算，另一份里认过也不行）就直接不连，不问、不记，预热一样；
+  报 `AppError::HostKeyRevoked`（说明是哪份记录），界面当连接失败显示原因。吊销行不算这台主机的记录（`@revoked *` 不会让所有主机都成「变了」）。
+  `@cert-authority` 行和不认识的标记整行不算（同 OpenSSH 拿普通密钥核对时）：SSHL 不认主机证书，CA 管着的一片主机出示普通密钥时
+  照第一次连接问，不当成「变了」（不然每台第一次连都弹中间人警告）。SSHL 自己只往 `~/.sshl/known_hosts` 追加写死名字的普通行，用户手写的行原样留着。
 - **认证方式**（`config_store::AuthKind`，库里 `connections.auth` 列；空 = 旧数据，按有没有私钥推断）：界面上只分密码 / 私钥，
   私钥里再选「自动」（`AuthKind::Auto`，免密）或「指定文件」（`Key`，默认 `~/.ssh/id_rsa`，路径可写 `~/`）。
   自动（`auto_auth.rs`）依次试 none、SSH Agent、私钥文件，私钥和 Agent 按 `ssh -G` 解析的 `~/.ssh/config`

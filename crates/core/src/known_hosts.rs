@@ -1,6 +1,9 @@
 //! 主机身份核对。信任记在 SSHL 自己的 `~/.sshl/known_hosts`；`~/.ssh/known_hosts` 只读不写，
 //! 在那里已认过的主机（用 ssh 连过的）直接信任。没有记录、或密钥和记录不一样（可能被中间人冒充）时
-//! 由调用方问用户，用户确认了才写进 SSHL 自己的文件。
+//! 由调用方问用户，用户确认了才写进 SSHL 自己的文件。两份记录里 `@revoked` 了的密钥一律不连、不问。
+//!
+//! 记录的格式同 OpenSSH（sshd(8) 的 SSH_KNOWN_HOSTS FILE FORMAT）：`[标记] 主机栏 密钥类型 base64 [注释]`，
+//! 主机栏的写法见 [`names_host`]。SSHL 自己只往里追加写死名字的普通行。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +13,40 @@ use futures::future::BoxFuture;
 use russh_keys::PublicKeyBase64;
 use russh_keys::key::PublicKey;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Known,
     /// 没有这台主机的记录（第一次连）。
     Unknown,
     /// 这台主机有记录，但记的不是这把密钥（同类型的另一把，或只记了别的类型）。
     Changed,
+    /// 这把密钥在这份记录里标了 `@revoked`：不问、不记，直接不连。
+    Revoked(PathBuf),
+}
+
+/// 服务器出示的主机密钥被吊销了（[`Verdict::Revoked`]），连接失败时报给用户。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedHostKey {
+    pub host: String,
+    pub port: u16,
+    /// 如 `ssh-ed25519`。
+    pub key_type: String,
+    /// `SHA256:…`，同 `ssh-keygen -lf`。
+    pub fingerprint: String,
+    /// 标了吊销的那份记录。
+    pub file: PathBuf,
+}
+
+impl std::fmt::Display for RevokedHostKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = if self.port == 22 { self.host.clone() } else { format!("{}:{}", self.host, self.port) };
+        // 家目录下的写成 `~/…`：短，用户一眼认得是哪份
+        let file = match dirs::home_dir().and_then(|home| self.file.strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
+            Some(rest) => format!("~/{rest}"),
+            None => self.file.display().to_string(),
+        };
+        f.write_str(&crate::tr!("{} 的主机密钥已被吊销（{} 里标了 @revoked），不能连接。{} 密钥指纹 {}", host, file, self.key_type, self.fingerprint))
+    }
 }
 
 /// 要用户确认的主机身份。
@@ -64,19 +94,88 @@ impl HostKeyCheck {
     }
 }
 
-/// `pattern`（记录的第一栏，逗号分开的几个名字）里有没有这台主机；认 HashKnownHosts 的 `|1|盐|HMAC-SHA1(盐, 主机)`。
-/// `field` 是 [`host_field`] 给的（已转小写）；明文的名字不分大小写比（同 OpenSSH，以前的版本按原样的大小写记过）。
-fn names_host(pattern: &str, field: &str) -> bool {
+/// 记录的主机栏（逗号分开的几个模式）管不管这台主机，同 OpenSSH 的 match_hostname：
+/// - `*` 配任意几个字符（零个也行），`?` 正好配一个；
+/// - `!` 开头的是排除：配上了，这一行就不管这台主机，哪怕别的模式配上了；只有排除的模式不算配上；
+/// - 非 22 端口的主机按 `[主机]:端口` 整串去配，所以 `*.example.com` 管不到 `[a.example.com]:2222`，要写 `[*.example.com]:2222`；
+/// - `|1|盐|HMAC-SHA1(盐, 主机)` 是 HashKnownHosts 哈希过的名字。
+///
+/// `field` 是 [`host_field`] 给的（已转小写）；模式不分大小写比（同 OpenSSH，以前的版本按原样的大小写记过）。
+fn names_host(patterns: &str, field: &str) -> bool {
+    let mut matched = false;
+    for pattern in patterns.split(',') {
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(pattern) => (true, pattern),
+            None => (false, pattern),
+        };
+        if names_one(pattern, field) {
+            if negated {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// 一个模式（不带 `!`）配不配这台主机。
+fn names_one(pattern: &str, field: &str) -> bool {
     use base64::Engine;
     use hmac::{Hmac, Mac};
-    let b64 = base64::engine::general_purpose::STANDARD;
-    pattern.split(',').any(|name| match name.strip_prefix("|1|").and_then(|hashed| hashed.split_once('|')) {
+    match pattern.strip_prefix("|1|").and_then(|hashed| hashed.split_once('|')) {
         Some((salt, hash)) => {
+            let b64 = base64::engine::general_purpose::STANDARD;
             let (Ok(salt), Ok(hash)) = (b64.decode(salt), b64.decode(hash)) else { return false };
             Hmac::<sha1::Sha1>::new_from_slice(&salt).is_ok_and(|mac| mac.chain_update(field).verify_slice(&hash).is_ok())
         }
-        None => name.eq_ignore_ascii_case(field),
-    })
+        None => wildcard(pattern.as_bytes(), field.as_bytes()),
+    }
+}
+
+/// `*` / `?` 通配，按字节、ASCII 字母不分大小写（同 OpenSSH 的 match_pattern；没有 `[…]` 字符组，方括号就是方括号）。
+/// 不递归：记住上一个 `*` 的位置，后面配不上时让它多吃一个字符再试，最坏也只是 模式长 × 主机长。
+fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&text[t]) => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((star_p, star_t)) => {
+                    p = star_p + 1;
+                    t = star_t + 1;
+                    star = Some((star_p, t));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// 记录里管这台主机的一行。
+struct Record {
+    /// `@revoked` 行：这把密钥吊销了，出示它的一律不连。这种行不算这台主机的记录（见 [`check_file`]）。
+    revoked: bool,
+    /// 密钥类型（[`recorded_kind`] 规整过）。
+    kind: String,
+    /// base64 的密钥。
+    key: String,
+}
+
+/// 记录里的这把密钥（base64）是不是 `key`。按指纹比（RSA 的同一把密钥，签名算法不同也是同一把）；读不懂的类型只能按原文比。
+fn same_key(recorded: &str, key: &PublicKey) -> bool {
+    match russh_keys::parse_public_key_base64(recorded) {
+        Ok(recorded) => recorded.fingerprint() == key.fingerprint(),
+        Err(_) => recorded.trim_end_matches('=') == key.public_key_base64().trim_end_matches('='),
+    }
 }
 
 /// 密钥类型（known_hosts 的第二栏，同 OpenSSH）：RSA 的是 `ssh-rsa`。russh 的 name() 给的是这次握手协商的签名算法
@@ -93,43 +192,61 @@ fn recorded_kind(kind: &str) -> String {
     if kind.starts_with("rsa-sha2-") { "ssh-rsa".into() } else { kind.into() }
 }
 
-/// 一份记录里这台主机的各行：(密钥类型, base64 的密钥)。`@revoked` / `@cert-authority` 行不算。
-fn records(host: &str, port: u16, path: &Path) -> Vec<(String, String)> {
+/// 一份记录里管这台主机的各行（主机栏按 [`names_host`] 配，通配的也算）。同 OpenSSH 拿普通密钥核对时：`#` 开头的是注释；
+/// 标记只认 `@revoked`，别的标记整行不算——`@cert-authority` 记的是签主机证书的 CA 公钥，不是哪台主机的密钥，SSHL 不认主机证书，
+/// 所以它既不让出示的密钥算认识（把 CA 的公钥当主机密钥出示也不算），也不算这台主机有记录：CA 管着的主机（常是 `*.corp.example`
+/// 一整片）出示普通密钥时照第一次连接问，不当成「变了」，不然这一片每台第一次连都弹中间人警告。不认识的标记 OpenSSH 也整行跳过；
+/// 一行两个标记时第二个落在主机栏里，`@` 开头的配不上任何主机。
+fn records(host: &str, port: u16, path: &Path) -> Vec<Record> {
     let Ok(content) = fs::read_to_string(path) else { return Vec::new() };
     let field = host_field(host, port);
     content
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
-            let (hosts, kind, key) = (parts.next()?, parts.next()?, parts.next()?);
-            (!hosts.starts_with(['#', '@']) && names_host(hosts, &field)).then(|| (recorded_kind(kind), key.to_string()))
+            let first = parts.next()?;
+            let revoked = first == "@revoked";
+            if !revoked && first.starts_with(['#', '@']) {
+                return None;
+            }
+            let hosts = if revoked { parts.next()? } else { first };
+            let (kind, key) = (parts.next()?, parts.next()?);
+            names_host(hosts, &field).then(|| Record { revoked, kind: recorded_kind(kind), key: key.to_string() })
         })
         .collect()
 }
 
 /// 一份记录里这台主机的情况。自己逐行读，不用 russh-keys 的 `check_known_hosts_path`：它只在同类型的密钥不一样时才算「变了」，
 /// 记录里是 ed25519、对方只给 RSA 就成了「没记录」——中间人换一种密钥类型，警告就降成普通的第一次连接；
-/// 这台主机有一行它读不懂的密钥类型时，整份文件还都当成没记录。
-/// 这里：记录里有这把 = 认识；这台主机有记录但没有这把（不管什么类型）= 变了。
+/// 这台主机有一行它读不懂的密钥类型时，整份文件还都当成没记录；它也不认通配和 `@revoked`。
+/// 这里：这把配上了这台主机的 `@revoked` 行 = 吊销（哪怕普通行里也有它，同 OpenSSH）；普通行里有这把 = 认识；
+/// 这台主机有普通行但没有这把（不管什么类型）= 变了。`@revoked` 行不算这台主机的记录（`@revoked *` 不能让所有主机都成「变了」）。
 fn check_file(host: &str, port: u16, key: &PublicKey, path: &Path) -> Verdict {
     let records = records(host, port, path);
-    let (fingerprint, blob) = (key.fingerprint(), key.public_key_base64());
-    // 按指纹比（RSA 的同一把密钥，签名算法不同也是同一把）；读不懂的类型只能按原文比
-    let known = records.iter().any(|(_, theirs)| match russh_keys::parse_public_key_base64(theirs) {
-        Ok(theirs) => theirs.fingerprint() == fingerprint,
-        Err(_) => theirs.trim_end_matches('=') == blob.trim_end_matches('='),
-    });
-    match (known, records.is_empty()) {
-        (true, _) => Verdict::Known,
-        (false, true) => Verdict::Unknown,
-        (false, false) => Verdict::Changed,
+    if records.iter().any(|record| record.revoked && same_key(&record.key, key)) {
+        return Verdict::Revoked(path.to_path_buf());
+    }
+    let plain: Vec<&Record> = records.iter().filter(|record| !record.revoked).collect();
+    if plain.iter().any(|record| same_key(&record.key, key)) {
+        Verdict::Known
+    } else if plain.is_empty() {
+        Verdict::Unknown
+    } else {
+        Verdict::Changed
     }
 }
 
-/// 两份记录里这台主机记过哪些类型的密钥（`ssh-ed25519`、`ssh-rsa`…）。握手时把这些类型排在前面（[`records_algorithm`]），同 OpenSSH：
-/// 不然记录里只有 ecdsa 的老主机，握手默认先要 ed25519，拿到一把没记过的，被当成「变了」。
+/// 两份记录里这台主机记过哪些类型的密钥（`ssh-ed25519`、`ssh-rsa`…，通配的行也算）。握手时把这些类型排在前面（[`records_algorithm`]），
+/// 同 OpenSSH：不然记录里只有 ecdsa 的老主机，握手默认先要 ed25519，拿到一把没记过的，被当成「变了」。
+/// 吊销的不算：往前排只会先要到那把被吊销的。
 pub fn recorded_types(host: &str, port: u16, ours: &Path, openssh: Option<&Path>) -> Vec<String> {
-    let mut types: Vec<String> = [Some(ours), openssh].into_iter().flatten().flat_map(|path| records(host, port, path)).map(|(kind, _)| kind).collect();
+    let mut types: Vec<String> = [Some(ours), openssh]
+        .into_iter()
+        .flatten()
+        .flat_map(|path| records(host, port, path))
+        .filter(|record| !record.revoked)
+        .map(|record| record.kind)
+        .collect();
     types.sort();
     types.dedup();
     types
@@ -141,14 +258,16 @@ pub fn records_algorithm(recorded: &[String], algorithm: &str) -> bool {
     recorded.iter().any(|recorded| recorded == kind)
 }
 
-/// 任一份记录里有这把密钥就信任（OpenSSH 那边换过新密钥、SSHL 这边还是旧的，也以用户在 ssh 里的确认为准）；
+/// 哪份记录里吊销了这把密钥就不连，另一份里认过也不行；不然任一份记录里有这把密钥就信任
+/// （OpenSSH 那边换过新密钥、SSHL 这边还是旧的，也以用户在 ssh 里的确认为准）；
 /// 都没有、而某份记录里这台主机记的是别的密钥，就是变了。
 pub fn verdict(host: &str, port: u16, key: &PublicKey, ours: &Path, openssh: Option<&Path>) -> Verdict {
-    let verdicts = [Some(check_file(host, port, key, ours)), openssh.map(|path| check_file(host, port, key, path))];
-    let verdicts = verdicts.iter().flatten();
-    if verdicts.clone().any(|v| *v == Verdict::Known) {
+    let verdicts: Vec<Verdict> = [Some(ours), openssh].into_iter().flatten().map(|path| check_file(host, port, key, path)).collect();
+    if let Some(revoked) = verdicts.iter().find(|v| matches!(v, Verdict::Revoked(_))) {
+        revoked.clone()
+    } else if verdicts.contains(&Verdict::Known) {
         Verdict::Known
-    } else if verdicts.clone().any(|v| *v == Verdict::Changed) {
+    } else if verdicts.contains(&Verdict::Changed) {
         Verdict::Changed
     } else {
         Verdict::Unknown
@@ -163,6 +282,12 @@ pub fn question(host: &str, port: u16, key: &PublicKey, changed: bool) -> HostKe
         fingerprint: format!("SHA256:{}", key.fingerprint()),
         changed,
     }
+}
+
+/// 吊销的报错：`file` 是 [`Verdict::Revoked`] 里标了吊销的那份记录。
+pub fn revoked(host: &str, port: u16, key: &PublicKey, file: PathBuf) -> RevokedHostKey {
+    let HostKeyQuestion { host, port, key_type, fingerprint, .. } = question(host, port, key, false);
+    RevokedHostKey { host, port, key_type, fingerprint, file }
 }
 
 fn entry(field: &str, key: &PublicKey) -> String {
@@ -391,6 +516,169 @@ mod tests {
         assert!(records_algorithm(&recorded_types("old.example", 22, &ours, None), "rsa-sha2-512"));
         trust("old.example", 22, &rsa, &ours).unwrap();
         assert_eq!(fs::read_to_string(&ours).unwrap(), format!("old.example ssh-rsa {}\n", rsa.public_key_base64()));
+    }
+
+    /// HashKnownHosts 的写法：`|1|盐|HMAC-SHA1(盐, 名字)`。
+    fn hashed(name: &str, salt: u8) -> String {
+        use hmac::{Hmac, Mac};
+        let salt = [salt; 20];
+        let hash = Hmac::<sha1::Sha1>::new_from_slice(&salt).unwrap().chain_update(name).finalize().into_bytes();
+        format!("|1|{}|{}", data_encoding::BASE64.encode(&salt), data_encoding::BASE64.encode(&hash))
+    }
+
+    /// 主机栏的写法同 OpenSSH（sshd(8) 的 SSH_KNOWN_HOSTS FILE FORMAT，match.c 的 match_hostname）。
+    /// 右边是 [`host_field`] 给的：22 端口是名字本身，别的端口是 `[名字]:端口`。
+    #[test]
+    fn host_patterns_match_like_openssh() {
+        let cases: &[(&str, &str, bool)] = &[
+            // 写死的名字，不分大小写
+            ("example.com", "example.com", true),
+            ("Example.COM", "example.com", true),
+            ("example.com", "www.example.com", false),
+            // 逗号分开的几个，配上一个就算
+            ("a.example,b.example,10.0.0.9", "b.example", true),
+            ("a.example,b.example", "c.example", false),
+            ("a.example,", "a.example", true),
+            // * 配任意几个字符（零个也行），? 正好配一个
+            ("*.example.com", "a.example.com", true),
+            ("*.Example.com", "a.b.example.com", true),
+            ("*.example.com", "example.com", false),
+            ("*.example.com", "a.example.com.evil.net", false),
+            ("10.0.0.*", "10.0.0.17", true),
+            ("host?", "host1", true),
+            ("host?", "host", false),
+            ("host?", "host12", false),
+            ("a*b*c", "a-x-b-y-c", true),
+            ("a*b*c", "a-x-b-y", false),
+            ("a*", "a", true),
+            ("*", "anything.example", true),
+            ("**", "x", true),
+            // ! 排除：配上了，这一行就不管这台主机，不管写在前面后面、别的模式配没配上；光有排除的不算配上
+            ("*.example.com,!bad.example.com", "bad.example.com", false),
+            ("!bad.example.com,*.example.com", "bad.example.com", false),
+            ("*.example.com,!bad.example.com", "good.example.com", true),
+            ("!bad.example.com", "good.example.com", false),
+            ("*,!*.internal", "db.internal", false),
+            ("*,!*.internal", "db.example", true),
+            // 非 22 端口按 `[主机]:端口` 整串去配，方括号里也能写通配
+            ("[a.example]:2222", "[a.example]:2222", true),
+            ("[A.Example]:2222", "[a.example]:2222", true),
+            ("[a.example]:2222", "[a.example]:2200", false),
+            ("[a.example]:2222", "a.example", false),
+            ("a.example", "[a.example]:2222", false),
+            ("[a.example]:22", "a.example", false),
+            ("*.example", "[a.example]:2222", false),
+            ("[*.example]:2222", "[a.example]:2222", true),
+            ("[*.example]:2222", "[a.example]:2200", false),
+            ("[a.example]:*", "[a.example]:2200", true),
+            ("[a.example]:*", "a.example", false),
+            ("[10.0.0.?]:22?2", "[10.0.0.7]:2202", true),
+            ("[*]:2222,![*.lab]:2222", "[db.lab]:2222", false),
+            ("*", "[a.example]:2222", true),
+        ];
+        for (patterns, field, want) in cases {
+            assert_eq!(names_host(patterns, field), *want, "{patterns} ↔ {field}");
+        }
+        // 哈希过的名字（端口也在哈希里），可以和别的模式写在一起
+        assert!(names_host(&hashed("hashed.example", 7), "hashed.example"));
+        assert!(!names_host(&hashed("hashed.example", 7), "other.example"));
+        assert!(names_host(&hashed("[hashed.example]:2222", 7), "[hashed.example]:2222"));
+        assert!(!names_host(&hashed("[hashed.example]:2222", 7), "hashed.example"));
+        assert!(names_host(&format!("a.example,{}", hashed("b.example", 1)), "b.example"));
+        assert!(!names_host("|1|not base64|x", "x"));
+    }
+
+    /// `@revoked`：出示的密钥配上了这台主机的吊销行就不连。两份记录里哪份写的都算，另一份里认过这把也不行（同 OpenSSH：吊销优先）。
+    /// 吊销行不算这台主机的记录：别的密钥照常判断（`@revoked *` 不会让所有主机都成「变了」）。
+    #[test]
+    fn revoked_keys_are_refused_from_either_file() {
+        let dir = Dir::new();
+        let (ours, openssh, none) = (dir.0.join("ours"), dir.0.join("openssh"), dir.0.join("none"));
+        let (bad, good) = (key(), key());
+        fs::write(&openssh, format!("@revoked {}", line("*", &bad))).unwrap();
+        let revoked = Verdict::Revoked(openssh.clone());
+        assert_eq!(verdict("a.example", 22, &bad, &ours, Some(&openssh)), revoked);
+        assert_eq!(verdict("b.example", 2222, &bad, &ours, Some(&openssh)), revoked, "`*` 也管非 22 端口");
+        trust("a.example", 22, &bad, &ours).unwrap();
+        assert_eq!(verdict("a.example", 22, &bad, &ours, Some(&openssh)), revoked, "SSHL 自己记着这把也不行");
+        assert_eq!(verdict("a.example", 22, &good, &ours, Some(&openssh)), Verdict::Changed);
+        assert_eq!(verdict("c.example", 22, &good, &ours, Some(&openssh)), Verdict::Unknown, "吊销行不算这台主机的记录");
+        assert!(recorded_types("c.example", 22, &ours, Some(&openssh)).is_empty(), "吊销的密钥类型握手时不往前排");
+
+        // 只管配上的主机（通配、排除、端口照普通行的规矩）
+        fs::write(&openssh, format!("\t@revoked\t{}", line("*.lab,!safe.lab,[*.lab]:*", &bad))).unwrap();
+        assert_eq!(verdict("x.lab", 22, &bad, &none, Some(&openssh)), revoked);
+        assert_eq!(verdict("x.lab", 2200, &bad, &none, Some(&openssh)), revoked);
+        assert_eq!(verdict("safe.lab", 22, &bad, &none, Some(&openssh)), Verdict::Unknown);
+        assert_eq!(verdict("a.example", 22, &bad, &ours, Some(&openssh)), Verdict::Known);
+
+        // 不认识的标记、一行两个标记：整行不算（同 OpenSSH），既不吊销也不是记录
+        fs::write(&openssh, format!("@bogus {}@revoked @revoked {}", line("z.example", &bad), line("z.example", &bad))).unwrap();
+        assert_eq!(verdict("z.example", 22, &bad, &none, Some(&openssh)), Verdict::Unknown);
+
+        // SSHL 自己那份里（用户手写的）吊销行也算；确认别的密钥时原样留着
+        let mine = dir.0.join("mine");
+        fs::write(&mine, format!("@revoked {}", line("a.example", &bad))).unwrap();
+        assert_eq!(verdict("a.example", 22, &bad, &mine, None), Verdict::Revoked(mine.clone()));
+        assert_eq!(verdict("a.example", 22, &good, &mine, None), Verdict::Unknown);
+        trust("a.example", 22, &good, &mine).unwrap();
+        assert_eq!(verdict("a.example", 22, &good, &mine, None), Verdict::Known);
+        assert_eq!(verdict("a.example", 22, &bad, &mine, None), Verdict::Revoked(mine.clone()));
+        assert_eq!(fs::read_to_string(&mine).unwrap(), format!("@revoked {}{}", line("a.example", &bad), line("a.example", &good)));
+    }
+
+    /// 吊销的报错说清是哪台主机、哪把密钥、哪份记录。
+    #[test]
+    fn revoked_error_names_the_host_key_and_file() {
+        let k = key();
+        let error = revoked("srv.example", 2222, &k, PathBuf::from("/tmp/kh"));
+        assert_eq!(error.fingerprint, format!("SHA256:{}", k.fingerprint()));
+        let message = error.to_string();
+        assert!(message.contains("srv.example:2222") && message.contains("/tmp/kh") && message.contains(&error.fingerprint), "{message}");
+        let home = dirs::home_dir().unwrap();
+        assert!(revoked("h", 22, &k, home.join(".ssh/known_hosts")).to_string().contains("~/.ssh/known_hosts"));
+    }
+
+    /// `@cert-authority` 行记的是签主机证书的 CA 公钥，不是哪台主机的密钥。SSHL 不认主机证书；同 OpenSSH 拿普通密钥核对时这种行不算：
+    /// 把 CA 的公钥当主机密钥出示不算认识；这一片的主机出示别的密钥也只是第一次连接、不是「变了」
+    /// （用 CA 管主机的单位里一整片主机都这样记，算「变了」的话每台第一次连都弹中间人警告）。
+    #[test]
+    fn cert_authority_lines_are_not_host_keys() {
+        let dir = Dir::new();
+        let (ours, openssh) = (dir.0.join("ours"), dir.0.join("openssh"));
+        let (ca, host) = (key(), key());
+        fs::write(&openssh, format!("@cert-authority {}", line("*.corp.example", &ca))).unwrap();
+        assert_eq!(verdict("db.corp.example", 22, &ca, &ours, Some(&openssh)), Verdict::Unknown);
+        assert_eq!(verdict("db.corp.example", 22, &host, &ours, Some(&openssh)), Verdict::Unknown);
+        assert!(recorded_types("db.corp.example", 22, &ours, Some(&openssh)).is_empty());
+        // 同一台主机另有普通的一行时照那一行
+        fs::write(&openssh, format!("@cert-authority {}{}", line("*.corp.example", &ca), line("db.corp.example", &host))).unwrap();
+        assert_eq!(verdict("db.corp.example", 22, &host, &ours, Some(&openssh)), Verdict::Known);
+        assert_eq!(verdict("db.corp.example", 22, &ca, &ours, Some(&openssh)), Verdict::Changed);
+    }
+
+    /// ~/.ssh/known_hosts 里用通配记的主机（`*.example.com`、`[*.lab]:2222`）：密钥对得上是认识的；对不上（哪种类型都算）是变了——
+    /// 以前只认写死的名字，这样记的主机每次都当第一次连接问，中间人换一把密钥也只弹一个普通的「第一次连接」。握手时也先要记过的类型。
+    #[test]
+    fn wildcard_records_count_for_the_host() {
+        let dir = Dir::new();
+        let (ours, openssh) = (dir.0.join("ours"), dir.0.join("openssh"));
+        let (k, other) = (key(), key());
+        fs::write(&openssh, format!("{}[*.lab]:2222 ecdsa-sha2-nistp256 AAAAE2Vj\n", line("*.example.com,!lab.example.com", &k))).unwrap();
+        assert_eq!(verdict("www.example.com", 22, &k, &ours, Some(&openssh)), Verdict::Known);
+        assert_eq!(verdict("WWW.Example.com", 22, &other, &ours, Some(&openssh)), Verdict::Changed);
+        assert_eq!(verdict("lab.example.com", 22, &other, &ours, Some(&openssh)), Verdict::Unknown, "排除掉的主机");
+        assert_eq!(verdict("www.example.com", 2222, &other, &ours, Some(&openssh)), Verdict::Unknown, "别的端口不归这一行管");
+        assert_eq!(verdict("db.lab", 2222, &k, &ours, Some(&openssh)), Verdict::Changed, "记的是 ecdsa，给的是 ed25519");
+        assert_eq!(recorded_types("www.example.com", 22, &ours, Some(&openssh)), ["ssh-ed25519"]);
+        assert_eq!(recorded_types("db.lab", 2222, &ours, Some(&openssh)), ["ecdsa-sha2-nistp256"]);
+        assert!(recorded_types("db.lab", 22, &ours, Some(&openssh)).is_empty());
+        // 确认之后 SSHL 自己记一行写死的名字，~/.ssh/known_hosts 不动
+        let original = fs::read_to_string(&openssh).unwrap();
+        trust("www.example.com", 22, &other, &ours).unwrap();
+        assert_eq!(verdict("www.example.com", 22, &other, &ours, Some(&openssh)), Verdict::Known);
+        assert_eq!(fs::read_to_string(&ours).unwrap(), line("www.example.com", &other));
+        assert_eq!(fs::read_to_string(&openssh).unwrap(), original);
     }
 
     #[test]

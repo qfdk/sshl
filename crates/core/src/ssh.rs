@@ -380,6 +380,7 @@ async fn connect_heard(
         .await
         .map_err(|e| match rejected.lock().unwrap().take() {
             Some(HostKeyRejection::Declined) => AppError::HostKeyDeclined,
+            Some(HostKeyRejection::Revoked(revoked)) => AppError::HostKeyRevoked(revoked),
             Some(HostKeyRejection::Untrusted { changed: true }) => AppError::Ssh(format!("host key for {addr} changed")),
             Some(HostKeyRejection::Untrusted { changed: false }) => AppError::Ssh(format!("host key for {addr} not trusted yet")),
             None => AppError::Ssh(format!("ssh handshake: {e}")),
@@ -434,10 +435,12 @@ pub struct ClientHandler {
     rejected: Arc<std::sync::Mutex<Option<HostKeyRejection>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HostKeyRejection {
     /// 用户在确认框里拒绝了。
     Declined,
+    /// known_hosts 里吊销了这把密钥：没问、没记。
+    Revoked(known_hosts::RevokedHostKey),
     /// 没人可问（后台预热）。
     Untrusted { changed: bool },
 }
@@ -451,10 +454,18 @@ impl russh::client::Handler for ClientHandler {
         server_public_key: &russh_keys::key::PublicKey,
     ) -> Result<bool, Self::Error> {
         let verdict = known_hosts::verdict(&self.host, self.port, server_public_key, &self.host_key.ours, self.host_key.openssh.as_deref());
-        if verdict == Verdict::Known {
-            return Ok(true);
-        }
-        let changed = verdict == Verdict::Changed;
+        let changed = match verdict {
+            Verdict::Known => return Ok(true),
+            // 吊销了的密钥不问用户（问了他也可能点「信任」，记下来就成了认识的），也不记；后台预热一样
+            Verdict::Revoked(file) => {
+                tracing::warn!("host key for {}:{} is revoked in {}", self.host, self.port, file.display());
+                let revoked = known_hosts::revoked(&self.host, self.port, server_public_key, file);
+                *self.rejected.lock().unwrap() = Some(HostKeyRejection::Revoked(revoked));
+                return Ok(false);
+            }
+            Verdict::Changed => true,
+            Verdict::Unknown => false,
+        };
         if changed {
             tracing::warn!("host key for {}:{} differs from the recorded one", self.host, self.port);
         }
@@ -1194,6 +1205,92 @@ mod tests {
         crate::known_hosts::trust(host, port, &other.clone_public_key().unwrap(), &ours).unwrap();
         assert!(matches!(handshake(check(false)).await.err().unwrap(), AppError::HostKeyDeclined));
         assert!(asked.lock().unwrap().pop().unwrap().changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 进程内的 SSH 服务端，只握手（主机密钥核对在认证之前，这里不需要能登录）。
+    struct HandshakeOnly;
+
+    #[async_trait::async_trait]
+    impl russh::server::Handler for HandshakeOnly {
+        type Error = russh::Error;
+    }
+
+    /// 在本机随便一个端口上听，每个连接都拿 `key` 当主机密钥握手。返回端口。
+    async fn serve_with_host_key(key: russh_keys::key::KeyPair) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = std::sync::Arc::new(russh::server::Config { keys: vec![key], auth_rejection_time: Duration::ZERO, ..Default::default() });
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(russh::server::run_stream(config.clone(), socket, HandshakeOnly));
+            }
+        });
+        port
+    }
+
+    /// 整个握手走一遍（真的 TCP，进程内的服务端）：known_hosts 里 `@revoked` 了这把密钥就不连，用户在场也不问、什么都不记，
+    /// 报 `HostKeyRevoked`（后台预热没人可问时也一样，不是「还没信任」）；用通配记着另一把是「变了」；通配记着这把直接连。
+    #[tokio::test]
+    async fn revoked_and_wildcard_host_keys_in_a_real_handshake() {
+        use crate::error::AppError;
+        use crate::known_hosts::{HostKeyCheck, HostKeyPrompt, HostKeyQuestion};
+        use russh_keys::PublicKeyBase64;
+        use std::sync::{Arc, Mutex};
+        let server_key = russh_keys::key::KeyPair::generate_ed25519().unwrap();
+        let public = server_key.clone_public_key().unwrap();
+        let port = serve_with_host_key(server_key).await;
+        let dir = std::env::temp_dir().join(format!("sshl-hostkey-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ours, openssh) = (dir.join("ours"), dir.join("openssh"));
+        let asked: Arc<Mutex<Vec<HostKeyQuestion>>> = Arc::default();
+        // 在场的用户什么都点「信任」：吊销的密钥根本不该问到他
+        let check = |present: bool| {
+            let asked = asked.clone();
+            let prompt = present.then(|| -> HostKeyPrompt {
+                Arc::new(move |question| {
+                    asked.lock().unwrap().push(question);
+                    Box::pin(async { true })
+                })
+            });
+            HostKeyCheck { ours: ours.clone(), openssh: Some(openssh.clone()), prompt }
+        };
+        let connect = |check| super::connect_unauthenticated("127.0.0.1", port, check);
+        let line = |hosts: &str, key: &russh_keys::key::PublicKey| format!("{hosts} ssh-ed25519 {}\n", key.public_key_base64());
+
+        std::fs::write(&openssh, format!("@revoked {}", line("[127.0.0.*]:*", &public))).unwrap();
+        for present in [true, false] {
+            match connect(check(present)).await {
+                Err(AppError::HostKeyRevoked(revoked)) => {
+                    assert_eq!(revoked.file, openssh);
+                    assert_eq!(revoked.fingerprint, format!("SHA256:{}", public.fingerprint()));
+                }
+                Err(other) => panic!("用户在场 = {present}：{other}"),
+                Ok(_) => panic!("用户在场 = {present}：吊销的密钥连上了"),
+            }
+        }
+        assert!(asked.lock().unwrap().is_empty(), "吊销的密钥不问");
+        assert!(!ours.exists(), "吊销的密钥不记");
+
+        // SSHL 自己那份里吊销的也一样，那份原样不动
+        std::fs::write(&openssh, "").unwrap();
+        let mine = format!("@revoked {}", line(&format!("[127.0.0.1]:{port}"), &public));
+        std::fs::write(&ours, &mine).unwrap();
+        assert!(matches!(connect(check(true)).await, Err(AppError::HostKeyRevoked(_))));
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&ours).unwrap(), mine);
+
+        // 通配记着另一把：问，且标明「变了」
+        std::fs::remove_file(&ours).unwrap();
+        let other = russh_keys::key::KeyPair::generate_ed25519().unwrap().clone_public_key().unwrap();
+        std::fs::write(&openssh, line("[127.0.0.*]:*", &other)).unwrap();
+        assert!(connect(check(true)).await.is_ok());
+        assert!(asked.lock().unwrap().pop().expect("问了").changed);
+        // 通配记着的就是这把：不问，后台预热也能连
+        std::fs::remove_file(&ours).unwrap();
+        std::fs::write(&openssh, line("[127.0.0.*]:*", &public)).unwrap();
+        assert!(connect(check(false)).await.is_ok());
+        assert!(asked.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

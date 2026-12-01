@@ -17,6 +17,9 @@ pub enum AppError {
     /// 用户在主机身份确认框里拒绝了。
     #[error("host key not accepted")]
     HostKeyDeclined,
+    /// 服务器出示的主机密钥在 known_hosts 里标了 `@revoked`：没问用户、没记，直接不连。
+    #[error("{0}")]
+    HostKeyRevoked(crate::known_hosts::RevokedHostKey),
     /// 用户点了停止（`sftp::cancellable`）。
     #[error("{}", crate::tr!("已停止"))]
     Cancelled,
