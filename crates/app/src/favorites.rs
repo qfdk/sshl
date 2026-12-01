@@ -94,6 +94,8 @@ pub struct FavoritePanel {
     rename: Option<Rename>,
     /// 当前目录（终端或文件管理此刻所在）：能读到才有右上角的收藏开关。
     current: Option<String>,
+    /// 打开过几次：每次打开一个编号，后台读回来的终端目录按它认（`set_current`）。
+    opened: u64,
     search: Entity<InputState>,
     /// 筛选后列表里的位置。
     selected: usize,
@@ -113,14 +115,23 @@ impl FavoritePanel {
                 cx.notify();
             }
         });
-        Self { scope: None, bookmarks: Vec::new(), rename: None, current: None, search, selected: 0, scroll: ScrollHandle::new(), _subscription: subscription }
+        Self {
+            scope: None,
+            bookmarks: Vec::new(),
+            rename: None,
+            current: None,
+            opened: 0,
+            search,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            _subscription: subscription,
+        }
     }
 
-    /// 打开面板：重新读一遍收藏、清空搜索、焦点给搜索框。`current` 还不知道就先给 None，读到了再 [`Self::set_current`]。
-    pub fn open(&mut self, scope: String, current: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.scope = Some(scope);
-        self.current = current;
-        self.rename = None;
+    /// 打开面板：重新读一遍收藏、清空搜索、焦点给搜索框。`current` 还不知道就先给 None，读到了再 [`Self::set_current`]，
+    /// 带上这里返回的这次打开的编号。
+    pub fn open(&mut self, scope: String, current: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let opened = self.begin(scope, current);
         self.reload();
         self.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.selected = 0;
@@ -128,11 +139,23 @@ impl FavoritePanel {
         let focus = self.search.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+        opened
     }
 
-    /// 终端目录是后台读的：读回来时面板已经换给别的连接就不要了。
-    pub fn set_current(&mut self, scope: &str, current: Option<String>, cx: &mut Context<Self>) {
-        if self.scope.as_deref() == Some(scope) {
+    /// 换上这次打开的归属和当前目录，发一个新的编号。
+    fn begin(&mut self, scope: String, current: Option<String>) -> u64 {
+        self.scope = Some(scope);
+        self.current = current;
+        self.rename = None;
+        self.opened += 1;
+        self.opened
+    }
+
+    /// 终端目录是后台读的：读回来时面板已经又打开过（换了连接，或者关掉后在文件管理页重开）就不要了。
+    /// 以前只看是不是同一个连接：在终端页打开面板，慢服务器上还没读回来就关掉、切到文件管理页再开，
+    /// 先前那次晚到的终端目录盖掉了文件管理的目录，点星星收藏的是终端目录。
+    pub fn set_current(&mut self, opened: u64, current: Option<String>, cx: &mut Context<Self>) {
+        if self.opened == opened {
             self.current = current;
             cx.notify();
         }
@@ -398,6 +421,36 @@ mod tests {
 
     fn bookmark(path: &str, name: &str) -> Bookmark {
         Bookmark { path: path.into(), name: name.into() }
+    }
+
+    /// 后台读回来的终端目录只给发起读取的那一次打开：之后面板又开过（同一个连接，在文件管理页重开），晚到的不盖掉。
+    #[gpui::test]
+    fn a_late_terminal_directory_does_not_replace_a_newer_one(cx: &mut gpui::TestAppContext) {
+        struct Holder;
+        impl Render for Holder {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Holder);
+        let panel = cx.update(|window, cx| cx.new(|cx| FavoritePanel::new(window, cx)));
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                // 终端页：目录要到服务器上读
+                let terminal = panel.begin("a".into(), None);
+                // 还没读回来就关了，切到文件管理页再开：当前目录是文件管理的
+                let files = panel.begin("a".into(), Some("/var/log".into()));
+                panel.set_current(terminal, Some("/home/me".into()), cx);
+                assert_eq!(panel.current.as_deref(), Some("/var/log"), "晚到的不盖掉");
+                panel.set_current(files, Some("/srv".into()), cx);
+                assert_eq!(panel.current.as_deref(), Some("/srv"), "这一次的照收");
+            })
+        });
     }
 
     #[test]

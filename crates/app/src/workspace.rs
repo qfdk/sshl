@@ -1357,12 +1357,12 @@ impl Workspace {
         } else {
             (None, view.session_id().map(str::to_string))
         };
-        self.favorite_panel.update(cx, |panel, cx| panel.open(scope.clone(), current, window, cx));
+        let opened = self.favorite_panel.update(cx, |panel, cx| panel.open(scope, current, window, cx));
         let Some(session_id) = probe else { return };
         let cwd = backend::spawn(async move { sftp::file_terminal_cwd(&backend::get().state, session_id).await });
         cx.spawn(async move |this, cx| {
             let cwd = cwd.await.and_then(Result::ok).flatten();
-            let _ = this.update(cx, |this, cx| this.favorite_panel.update(cx, |panel, cx| panel.set_current(&scope, cwd, cx)));
+            let _ = this.update(cx, |this, cx| this.favorite_panel.update(cx, |panel, cx| panel.set_current(opened, cwd, cx)));
         })
         .detach();
     }
