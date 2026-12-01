@@ -1337,16 +1337,27 @@ pub async fn file_create_remote_directory(
     let session = state.get(&session_id).await
         .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
     let sftp = sftp_for(&session).await?;
-    // mkdir -p semantics
+    create_remote_dir_all(&sftp, &remote_path).await
+}
+
+/// mkdir -p：一级级建，已有的目录不算错。最后要的那个目录没有（没写权限、同名的是文件）就报错：
+/// 新建文件夹对话框靠它弹「新建文件夹失败」，以前一律返回成功，框关了、文件夹却没建出来。
+async fn create_remote_dir_all(sftp: &SftpSession, remote_path: &str) -> AppResult<()> {
     let mut accum = String::new();
+    let mut last = Ok(());
     for part in remote_path.split('/') {
         if part.is_empty() { accum.push('/'); continue; }
         if !accum.ends_with('/') { accum.push('/'); }
         accum.push_str(part);
-        // Ignore "already exists" errors silently.
-        let _ = sftp.create_dir(&accum).await;
+        // 中间几级已经有了（报「已存在」）照常往下建，成不成看最后一级
+        last = sftp.create_dir(&accum).await;
     }
-    Ok(())
+    let Err(e) = last else { return Ok(()) };
+    match sftp.metadata(remote_path).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(AppError::name_taken(remote_path)),
+        Err(_) => Err(AppError::Sftp(format!("mkdir {remote_path}: {e}"))),
+    }
 }
 
 /// 目录传输进度事件的节流间隔（与单文件传输一致）。
@@ -4639,6 +4650,68 @@ mod tests {
             exec(&h, &format!("rm -rf -- '{base}'")).await;
             std::fs::remove_dir_all(&src).unwrap();
             std::fs::remove_dir_all(&dst).unwrap();
+        }
+    }
+
+    /// 本机自带的 OpenSSH sftp-server（macOS 的 /usr/libexec/sftp-server）经管道接上：真实的服务端、真实的文件系统，
+    /// 不要 Docker。测符号链接、权限这类要看服务端真实行为的。找不到 sftp-server 的机器上这些测试直接跳过。
+    mod local_server {
+        use super::super::create_remote_dir_all;
+        use russh_sftp::client::SftpSession;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+
+        const SERVERS: [&str; 3] = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/lib/sftp-server"];
+
+        /// 会话和服务端进程（drop 时结束它）。
+        async fn serve() -> Option<(SftpSession, tokio::process::Child)> {
+            let server = SERVERS.iter().find(|path| Path::new(path).exists())?;
+            let mut child = tokio::process::Command::new(server)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let stream = tokio::io::join(child.stdout.take()?, child.stdin.take()?);
+            Some((SftpSession::new(stream).await.ok()?, child))
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("sshl-local-sftp-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::canonicalize(&dir).unwrap()
+        }
+
+        fn text(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
+        }
+
+        /// 新建文件夹：建不出来（没写权限、同名的是文件）要报错，界面才会弹「新建文件夹失败」；
+        /// 以前错误一律吞掉，返回成功，对话框关了、文件夹却没有。已有的目录照 mkdir -p 不算错。
+        #[tokio::test]
+        async fn creating_a_remote_folder_reports_why_it_failed() {
+            let Some((sftp, _server)) = serve().await else { return };
+            let root = temp_dir("mkdir");
+            create_remote_dir_all(&sftp, &text(&root.join("a/b"))).await.expect("一级级建出来");
+            assert!(root.join("a/b").is_dir());
+            create_remote_dir_all(&sftp, &text(&root.join("a/b"))).await.expect("已有的目录不算错");
+
+            std::fs::write(root.join("file"), b"x").unwrap();
+            let err = create_remote_dir_all(&sftp, &text(&root.join("file"))).await.expect_err("同名的是文件");
+            assert!(err.to_string().contains("file"), "{err}");
+
+            let locked = root.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let denied = create_remote_dir_all(&sftp, &text(&locked.join("new"))).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if unsafe { libc::geteuid() } != 0 {
+                let err = denied.expect_err("没有写权限");
+                assert!(err.to_string().to_lowercase().contains("permission"), "{err}");
+                assert!(!locked.join("new").exists());
+            }
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 }
