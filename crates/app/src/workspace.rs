@@ -690,24 +690,15 @@ impl Workspace {
                 cx.notify();
             }
             // 本机 shell 退出（exit、^D）：标签直接关掉，同 Ghostty / Terminal
-            TerminalEvent::Closed if self.sessions.iter().any(|s| &s.view == view && s.local) => {
+            TerminalEvent::Closed => {
                 if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
                     self.disconnect_now(&connection_id, window, cx);
                 }
             }
-            // 远端关了（exit、掉线）：标签和屏幕留着，终端里提示按回车重连；文件管理显示已断开
-            TerminalEvent::Closed => {
+            // 远端关了（exit、掉线）、原地重连换掉了旧会话：标签和屏幕留着，终端里提示按回车重连；文件管理、系统页忘掉旧会话
+            TerminalEvent::SessionEnded(session_id) => {
                 if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    if self.active.as_deref() == Some(connection_id.as_str()) {
-                        self.latency = None;
-                        self.fill_menu = None;
-                        self.file_manager.update(cx, |files, cx| {
-                            files.set_session(None, window, cx);
-                            files.show_disconnected(Some(connection_id), window, cx);
-                        });
-                        self.system_panel.update(cx, |panel, cx| panel.set_machine(None, None, cx));
-                    }
-                    cx.notify();
+                    self.session_ended(&connection_id, session_id, window, cx);
                 }
             }
             TerminalEvent::ReconnectRequested => {
@@ -718,6 +709,10 @@ impl Workspace {
             // 原地重连成功：当前标签的话，文件管理和延迟换到新会话
             TerminalEvent::Connected => {
                 if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
+                    // 断开前从这个连接打开的远程文件接到新会话上：断开期间保存的改动这就传回去（不在看这个标签也一样）
+                    if let Some(session) = self.file_session(&connection_id, cx) {
+                        self.file_manager.update(cx, |files, _| files.session_connected(&session));
+                    }
                     if self.active.as_deref() == Some(connection_id.as_str()) {
                         self.activate(&connection_id, window, cx);
                     }
@@ -792,10 +787,7 @@ impl Workspace {
         self.fill_menu = None;
         self.top_panel = None;
         let files_dialog = self.file_manager.read(cx).dialog_open();
-        let file_session = self.session(connection_id).and_then(|s| {
-            let session_id = s.view.read(cx).session_id()?.to_string();
-            Some(FileSession { session_id, connection_id: s.connection_id.clone(), name: s.name.clone() })
-        });
+        let file_session = self.file_session(connection_id, cx);
         let disconnected = self.session(connection_id).is_some_and(|s| s.view.read(cx).is_disconnected());
         let local = self.session(connection_id).is_some_and(|s| s.local);
         // 本机标签没有文件管理：停在文件管理页时切回终端（停在系统页的接着看这台 Mac）
@@ -825,6 +817,13 @@ impl Workspace {
                 self.refocus(window, cx);
             }
         cx.notify();
+    }
+
+    /// 文件管理用的会话：连着的远程标签才有。
+    fn file_session(&self, connection_id: &str, cx: &App) -> Option<FileSession> {
+        let session = self.session(connection_id)?;
+        let session_id = session.view.read(cx).session_id()?.to_string();
+        Some(FileSession { session_id, connection_id: session.connection_id.clone(), name: session.name.clone() })
     }
 
     /// 切到已开的会话：乐观切换，探活放到后台（不挡在每次切换前面），失效且用户仍停在该会话上时自动重连。
@@ -949,13 +948,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 会话没了（主动断开、远端关闭、失效丢弃）：清掉文件管理里它的记录；是当前会话就回到终端占位、文件管理显示空状态。
+    /// 标签关了：清掉文件管理里它的记录（从它打开的远程文件也不再传回）；是当前会话就回到终端占位、文件管理显示空状态。
     fn session_gone(&mut self, session_id: Option<&str>, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let connection_id = connection_id.to_string();
         self.file_manager.update(cx, |files, cx| {
             if let Some(session_id) = session_id {
                 files.forget_session(session_id);
             }
+            files.forget_connection(&connection_id);
             if was_active {
                 files.set_session(None, window, cx);
                 files.show_disconnected(Some(connection_id), window, cx);
@@ -975,6 +975,28 @@ impl Workspace {
                 window.focus(&self.focus, cx);
             }
         }
+    }
+
+    /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：文件管理忘掉它（身份记录、排着的传输、
+    /// 等着它的上传；从它打开的远程文件留着，重连上了接着传回）。是当前标签就显示已断开。
+    fn session_ended(&mut self, connection_id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_manager.update(cx, |files, _| files.forget_session(session_id));
+        if self.active.as_deref() == Some(connection_id) {
+            self.show_disconnected(connection_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 当前标签没有连着的会话了（断开、正在重连、重连失败）：文件管理显示已断开（带「重新连接」），系统页清掉机器，
+    /// 延迟和填充密码菜单收掉。
+    fn show_disconnected(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.latency = None;
+        self.fill_menu = None;
+        self.file_manager.update(cx, |files, cx| {
+            files.set_session(None, window, cx);
+            files.show_disconnected(Some(connection_id.to_string()), window, cx);
+        });
+        self.system_panel.update(cx, |panel, cx| panel.set_machine(None, None, cx));
     }
 
     pub(crate) fn delete_connection(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {

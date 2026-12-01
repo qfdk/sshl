@@ -120,7 +120,11 @@ pub enum TerminalEvent {
     FilesDropped(Vec<String>),
     /// 断开后在终端里按了回车：请工作区在这个标签里重连。
     ReconnectRequested,
+    /// 本机 shell 退出了（exit、^D）：工作区关掉标签。
     Closed,
+    /// 连着的 SSH 会话没了，带着它的 id：远端关了 / 掉线，或者原地重连换上了新会话（旧的到此为止）。
+    /// 工作区据此让文件管理、系统页忘掉它；终端变成 Closed 之后自己的 `session_id()` 已经是 None 了。
+    SessionEnded(String),
     /// 光标行出现 / 离开密码提示（当前状态见 `password_prompt()`）。
     PasswordPrompt,
 }
@@ -350,10 +354,11 @@ impl TerminalView {
                             // 本机 shell 退出了：工作区直接关掉标签（同 Ghostty / Terminal）
                             view.status = Status::Closed;
                             cx.emit(TerminalEvent::Closed);
-                        } else if matches!(view.status, Status::Connected { .. }) {
+                        } else if let Status::Connected { session_id } = &view.status {
+                            let ended = session_id.clone();
                             view.status = Status::Closed;
                             view.notice(tr!("连接已断开 · 按 Enter 重新连接"));
-                            cx.emit(TerminalEvent::Closed);
+                            cx.emit(TerminalEvent::SessionEnded(ended));
                             cx.notify();
                         }
                     }
@@ -511,14 +516,19 @@ impl TerminalView {
         if matches!(self.status, Status::Connecting) {
             return;
         }
-        let shell_rx = self.rebind();
+        let shell_rx = self.rebind(cx);
         self.notice(tr!("正在重新连接…"));
         self.start_connection(details, shell_rx, window, cx);
         cx.notify();
     }
 
     /// 换上新的 shell 通道和输出去处：终端复位模式，之后的输入、应答写到新通道；旧连接晚到的输出、断开都不再算数。
-    fn rebind(&mut self) -> ssh::ShellReceiver {
+    /// 还连着的旧会话到此为止（关掉它的终端通道，整条连接跟着断）：报 `SessionEnded`——它的断开不会再报上来了
+    /// （探活失败后原地重连、标签右键「重新连接」时，旧连接的结束晚到、被当成换掉的连接丢掉）。
+    fn rebind(&mut self, cx: &mut Context<Self>) -> ssh::ShellReceiver {
+        if let Status::Connected { session_id } = &self.status {
+            cx.emit(TerminalEvent::SessionEnded(session_id.clone()));
+        }
         let (shell, shell_rx) = ssh::shell_channel();
         self.shell.close();
         self.shell = shell.clone();
@@ -1837,10 +1847,10 @@ mod tests {
         let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
         let connected = |id: &str| Status::Connected { session_id: id.into() };
         let (old, new, _shell_rx) = cx.update(|_, cx| {
-            terminal.update(cx, |view, _| {
+            terminal.update(cx, |view, cx| {
                 view.status = connected("old");
                 let old = view.sink.clone();
-                let shell_rx = view.rebind();
+                let shell_rx = view.rebind(cx);
                 view.status = connected("new");
                 (old, view.sink.clone(), shell_rx)
             })
@@ -1859,6 +1869,81 @@ mod tests {
             screen = cx.update(|_, cx| terminal.read(cx).handle.take_frame().rows.iter().map(|row| row.text()).collect::<Vec<_>>().join("\n"));
         }
         assert!(!screen.contains("late"), "旧连接晚到的输出不画：{screen}");
+    }
+
+    /// 连着的会话没了时报出它的 id：远端关了 / 掉线（终端变成 Closed 后自己的 `session_id()` 已经是 None），
+    /// 原地重连换掉它（探活失败、标签右键「重新连接」：旧连接的结束晚到、被当成换掉的连接丢掉，不会再报上来）。
+    /// 以前都不报：工作区拿不到旧会话的 id，文件管理一直记着它——重连后在编辑器里保存远程文件弹假的「被改过了」、
+    /// 点覆盖又报「找不到会话」，系统页对着旧会话每 3 秒报错。
+    #[gpui::test]
+    fn the_terminal_says_which_session_ended(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings::default());
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                let mut view = TerminalView::new(grid, window, cx).0;
+                // 出帧不通知界面的终端线程（见上面的测试），输出去处也接到它上面
+                view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                view.sink = Arc::new(Sink::new(view.handle.sender(), view.sink.ui.clone(), 0));
+                view
+            });
+            Host { terminal, other: cx.focus_handle() }
+        });
+        let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+        let ended = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = ended.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| {
+                if let TerminalEvent::SessionEnded(id) = event {
+                    seen.borrow_mut().push(id.clone());
+                }
+            })
+            .detach()
+        });
+        let connected = |id: &str| Status::Connected { session_id: id.into() };
+
+        // 远端关了
+        let sink = cx.update(|_, cx| {
+            terminal.update(cx, |view, _| {
+                view.status = connected("s1");
+                view.sink.clone()
+            })
+        });
+        sink.closed(None, "server_eof".into());
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| terminal.read(cx).status.clone()), Status::Closed);
+        assert_eq!(*ended.borrow(), ["s1"]);
+
+        // 还连着就原地重连：旧会话到此为止；它晚到的结束不再报
+        let (old, _shell_rx) = cx.update(|_, cx| {
+            terminal.update(cx, |view, cx| {
+                view.status = connected("s2");
+                let old = view.sink.clone();
+                (old, view.rebind(cx))
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(*ended.borrow(), ["s1", "s2"]);
+        old.closed(None, "client_close".into());
+        cx.run_until_parked();
+        assert_eq!(*ended.borrow(), ["s1", "s2"], "换掉的连接结束了：已经报过");
+
+        // 断开以后再重连：没有连着的会话，不报
+        let _shell_rx = cx.update(|_, cx| {
+            terminal.update(cx, |view, cx| {
+                view.status = Status::Closed;
+                view.rebind(cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(*ended.borrow(), ["s1", "s2"]);
     }
 
     /// 程序没开括号粘贴（CentOS 7 的 bash 4、sh、正在读输入的 cat / nano）时，粘贴里的换行就是回车：网页上复制来的

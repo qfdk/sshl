@@ -440,13 +440,24 @@ impl FileManager {
         cx.notify();
     }
 
-    /// 会话被移除（断开 / 远端关闭 / 失效丢弃）：丢掉它的文件管理身份、拒绝记录和远程目录，
+    /// 会话被移除（断开 / 远端关闭 / 失效丢弃 / 原地重连换掉）：丢掉它的文件管理身份、拒绝记录和远程目录，
     /// 还在等它身份同步的上传也不传了（身份对不上了）。它排着的传输不传了，正在传的停下（不弹「传输失败」）。
+    /// 从它打开的远程文件留着、先不传回：标签还在的话重连上了接着传（`session_connected`），标签关了才丢（`forget_connection`）。
     pub fn forget_session(&mut self, session_id: &str) {
         self.records.remove(session_id);
         self.after_sync.retain(|upload| upload.session.session_id != session_id);
-        self.forget_opened(session_id);
+        self.detach_opened(session_id);
         self.forget_transfers(session_id);
+    }
+
+    /// 标签关了：从这个连接打开的远程文件不再传回。
+    pub fn forget_connection(&mut self, connection_id: &str) {
+        self.forget_opened(connection_id);
+    }
+
+    /// 原地重连上了：从这个连接打开的远程文件接到新会话上（断开期间保存的改动接着传回，再双击打开的还是手上那份副本）。
+    pub fn session_connected(&mut self, session: &FileSession) {
+        self.reattach_opened(session);
     }
 
     // ---------------------------------------------------------------- 状态工具
@@ -804,7 +815,7 @@ mod tests {
         }
     }
 
-    fn file_manager(cx: &mut TestAppContext) -> (Entity<FileManager>, &mut VisualTestContext) {
+    pub(super) fn file_manager(cx: &mut TestAppContext) -> (Entity<FileManager>, &mut VisualTestContext) {
         cx.update(|cx| {
             gpui_base::init(cx);
             cx.set_global(crate::settings::Settings::default());

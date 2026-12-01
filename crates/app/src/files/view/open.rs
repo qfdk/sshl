@@ -14,7 +14,10 @@ use super::*;
 
 /// 从服务器打开、正在盯着的一个文件。
 pub(super) struct OpenedFile {
-    session: FileSession,
+    /// 从哪个连接打开的：原地重连后接到这个连接的新会话上（`reattach_opened`），标签关了才丢。
+    connection_id: String,
+    /// 传回用的会话。None = 会话没了（掉线、正在重连）：保存了也先不传，重连上了再传。
+    session: Option<FileSession>,
     remote: String,
     local: PathBuf,
     /// 下载时 / 上次传回后服务器上的样子：传回前比一比，不一样就是这期间被别人改过。
@@ -30,6 +33,10 @@ pub(super) struct OpenedFile {
 }
 
 impl OpenedFile {
+    fn new(session: FileSession, remote: String, local: PathBuf, stamp: Option<RemoteStamp>, synced: Option<SystemTime>) -> Self {
+        Self { connection_id: session.connection_id.clone(), session: Some(session), remote, local, stamp, synced, handled: synced, seen: synced, busy: false }
+    }
+
     /// 这一版（修改时间 `version`）处理完了。`uploaded` 是传回去之后服务器上的样子：没传成（不传、失败、取消）是 None，
     /// 副本和服务器就还不一致。
     fn done(&mut self, version: Option<SystemTime>, uploaded: Option<Option<RemoteStamp>>) {
@@ -62,11 +69,7 @@ impl FileManager {
 
     fn open_remote(&mut self, entry: FileEntry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
-        let existing = self
-            .opened
-            .iter()
-            .find(|file| file.session.session_id == session.session_id && file.remote == entry.path)
-            .map(|file| (file.local.clone(), file.stamp, file.synced));
+        let existing = self.existing_copy(&session, &entry.path);
         cx.spawn_in(window, async move |this, cx| {
             let sid = session.session_id.clone();
             let name = entry.name.clone();
@@ -114,7 +117,7 @@ impl FileManager {
             let synced = modified(&local);
             let _ = this.update_in(cx, |this, window, cx| {
                 this.opened.retain(|file| file.local != local);
-                this.opened.push(OpenedFile { session, remote: entry.path.clone(), local: local.clone(), stamp, synced, handled: synced, seen: synced, busy: false });
+                this.opened.push(OpenedFile::new(session, entry.path.clone(), local.clone(), stamp, synced));
                 this.watch_opened(window, cx);
             });
             launch(&local, Some(with));
@@ -151,24 +154,64 @@ impl FileManager {
     }
 
     fn check_opened(&mut self, times: Vec<(Option<SystemTime>, PathBuf)>, window: &mut Window, cx: &mut Context<Self>) {
+        for job in self.due_uploads(times) {
+            self.upload_opened(job, window, cx);
+        }
+    }
+
+    /// 这一轮该传回的（记成正在传）：保存完了（连着两轮修改时间一样），会话还在。会话没了（掉线、正在重连）的先不传，
+    /// 这一版不算处理过，重连上了再传。
+    pub(super) fn due_uploads(&mut self, times: Vec<(Option<SystemTime>, PathBuf)>) -> Vec<UploadJob> {
+        let mut due = Vec::new();
         for (now, path) in times {
             let Some(file) = self.opened.iter_mut().find(|file| file.local == path && !file.busy) else { continue };
             let ready = ready_to_upload(file.handled, file.seen, now);
             file.seen = now;
-            if ready {
-                file.busy = true;
-                let job = (file.session.clone(), file.remote.clone(), file.local.clone(), file.stamp, now);
-                self.upload_opened(job, window, cx);
-            }
+            let Some(session) = file.session.clone().filter(|_| ready) else { continue };
+            file.busy = true;
+            due.push((session, file.remote.clone(), file.local.clone(), file.stamp, now));
+        }
+        due
+    }
+
+    /// 再打开同一个远程文件时手上的副本：(副本, 记下的服务器上的样子, 副本和服务器一致时的修改时间)。按连接找，
+    /// 重连换了会话也还是它（不重新下载冲掉副本上没传回去的改动）。
+    pub(super) fn existing_copy(&self, session: &FileSession, remote: &str) -> Option<(PathBuf, Option<RemoteStamp>, Option<SystemTime>)> {
+        self.opened
+            .iter()
+            .find(|file| file.connection_id == session.connection_id && file.remote == remote)
+            .map(|file| (file.local.clone(), file.stamp, file.synced))
+    }
+
+    /// 副本还接在 `session_id` 这个会话上吗：会话没了、换成了重连的新会话就不是了。
+    fn opened_on(&self, local: &Path, session_id: &str) -> bool {
+        self.opened.iter().any(|file| file.local == local && file.session.as_ref().is_some_and(|session| session.session_id == session_id))
+    }
+
+    /// 传回途中会话没了：这一版不算处理过（不弹冲突框、不报失败），重连上了再传。
+    fn opened_interrupted(&mut self, local: &Path) {
+        if let Some(file) = self.opened.iter_mut().find(|file| file.local == local) {
+            file.busy = false;
         }
     }
 
-    /// 把保存过的副本传回去。`now` 是这次要传的那一版的修改时间。
-    fn upload_opened(&mut self, job: (FileSession, String, PathBuf, Option<RemoteStamp>, Option<SystemTime>), window: &mut Window, cx: &mut Context<Self>) {
+    /// 把保存过的副本传回去。`now` 是这次要传的那一版的修改时间。传之前、问过之后、传完都看一眼会话还在不在：
+    /// 掉线了就安静地等重连（不然对着没了的会话查服务器上的样子查不到，弹假的「被改过了」，点覆盖又报「找不到会话」）。
+    fn upload_opened(&mut self, job: UploadJob, window: &mut Window, cx: &mut Context<Self>) {
         let (session, remote, local, stamp, now) = job;
         cx.spawn_in(window, async move |this, cx| {
             let name = basename(&remote);
             let current = remote_stamp(&session.session_id, &remote).await;
+            let still_on = |this: &WeakEntity<FileManager>, cx: &mut AsyncWindowContext| {
+                let alive = this.read_with(cx, |this, _| this.opened_on(&local, &session.session_id)).unwrap_or(false);
+                if !alive {
+                    let _ = this.update(cx, |this, _| this.opened_interrupted(&local));
+                }
+                alive
+            };
+            if !still_on(&this, cx) {
+                return;
+            }
             if current != stamp {
                 let mut options = Options::new(tr!("「{}」在服务器上被改过了", name))
                     .message(tr!("打开之后，服务器上的这个文件又被改过。用你保存的版本覆盖它吗？"))
@@ -185,9 +228,15 @@ impl FileManager {
                     let _ = this.update(cx, |this, _| this.opened_done(&local, now, None));
                     return;
                 }
+                if !still_on(&this, cx) {
+                    return;
+                }
             }
             let stop = Arc::new(AtomicBool::new(false));
             let outcome = upload_with_sudo(&this, cx, &session, local.to_string_lossy().into_owned(), remote.clone(), false, stop).await;
+            if outcome != Outcome::Ok && !still_on(&this, cx) {
+                return;
+            }
             let stamp = match outcome {
                 Outcome::Ok => Some(remote_stamp(&session.session_id, &remote).await),
                 _ => None,
@@ -220,11 +269,32 @@ impl FileManager {
         }
     }
 
-    /// 会话没了：它的文件不再传回。
-    pub(super) fn forget_opened(&mut self, session_id: &str) {
-        self.opened.retain(|file| file.session.session_id != session_id);
+    /// 会话没了（标签还在）：从它打开的文件先不传回，等重连。
+    pub(super) fn detach_opened(&mut self, session_id: &str) {
+        for file in &mut self.opened {
+            if file.session.as_ref().is_some_and(|session| session.session_id == session_id) {
+                file.session = None;
+            }
+        }
+    }
+
+    /// 重连上了：从这个连接打开的文件接到新会话上。
+    pub(super) fn reattach_opened(&mut self, session: &FileSession) {
+        for file in &mut self.opened {
+            if file.connection_id == session.connection_id {
+                file.session = Some(session.clone());
+            }
+        }
+    }
+
+    /// 标签关了：从这个连接打开的文件不再传回。
+    pub(super) fn forget_opened(&mut self, connection_id: &str) {
+        self.opened.retain(|file| file.connection_id != connection_id);
     }
 }
+
+/// 要传回的一个副本：(会话, 远程路径, 副本, 打开 / 上次传回时服务器上的样子, 这一版的修改时间)。
+pub(super) type UploadJob = (FileSession, String, PathBuf, Option<RemoteStamp>, Option<SystemTime>);
 
 async fn remote_stamp(session_id: &str, path: &str) -> Option<RemoteStamp> {
     let (sid, path) = (session_id.to_string(), path.to_string());
@@ -304,8 +374,8 @@ mod tests {
     #[test]
     fn edits_that_were_not_uploaded_survive_reopening() {
         let session = FileSession { session_id: "s".into(), connection_id: "c".into(), name: "web".into() };
-        let mut file =
-            OpenedFile { session, remote: "/srv/a.conf".into(), local: "/tmp/a.conf".into(), stamp: server(1), synced: at(10), handled: at(10), seen: at(10), busy: true };
+        let mut file = OpenedFile::new(session, "/srv/a.conf".into(), "/tmp/a.conf".into(), server(1), at(10));
+        file.busy = true;
         file.done(at(20), None);
         assert!(keep_copy(server(2), file.stamp, at(20), file.synced), "副本上有没传回去的改动：打开手上这份");
         assert!(!ready_to_upload(file.handled, at(20), at(20)), "这一版处理过了，不每秒重试");
@@ -313,6 +383,42 @@ mod tests {
         file.done(at(30), Some(server(3)));
         assert!(keep_copy(server(3), file.stamp, at(30), file.synced), "传回去了、服务器上没再变：打开手上这份");
         assert!(!keep_copy(server(4), file.stamp, at(30), file.synced), "传回去之后服务器上又被改了、副本没动：重新下载");
+    }
+
+    /// 掉线 / 原地重连时，打开着的远程文件不丢：会话没了先不传（不对着没了的会话查服务器上的样子、弹假的「被改过了」），
+    /// 重连上了接到新会话上，断开期间保存的这就传回去；再双击同一个文件，打开的还是手上这份副本。关了标签才不再传回。
+    /// 以前按会话记：重连后保存弹假冲突框、点覆盖又报「找不到会话」，以后每次保存都这样；再双击又重新下载一份到别处。
+    #[gpui::test]
+    fn files_opened_before_a_reconnect_go_back_through_the_new_session(cx: &mut gpui::TestAppContext) {
+        let (files, cx) = super::super::tests::file_manager(cx);
+        let on = |id: &str| FileSession { session_id: id.into(), connection_id: "web".into(), name: "web".into() };
+        let local = PathBuf::from("/tmp/sshl-test/a.conf");
+        let saved = || vec![(at(20), local.clone())];
+        cx.update(|_, cx| {
+            files.update(cx, |files, _| {
+                files.opened.push(OpenedFile::new(on("old"), "/srv/a.conf".into(), local.clone(), server(1), at(10)));
+                // 掉线了，接着在编辑器里保存
+                files.forget_session("old");
+                assert!(files.due_uploads(saved()).is_empty());
+                assert!(files.due_uploads(saved()).is_empty(), "会话没了：保存完了也先不传");
+
+                files.session_connected(&on("new"));
+                let due = files.due_uploads(saved());
+                assert_eq!(due.iter().map(|job| job.0.session_id.as_str()).collect::<Vec<_>>(), ["new"], "重连上了：断开期间保存的传到新会话");
+                assert_eq!(files.existing_copy(&on("new"), "/srv/a.conf").map(|copy| copy.0), Some(local.clone()), "再打开：用手上这份副本");
+
+                // 传到一半又掉线：这次不算传过，重连上了再传
+                assert!(files.opened_on(&local, "new"));
+                files.forget_session("new");
+                assert!(!files.opened_on(&local, "new"));
+                files.opened_interrupted(&local);
+                files.session_connected(&on("newer"));
+                assert_eq!(files.due_uploads(saved()).len(), 1);
+
+                files.forget_connection("web");
+                assert!(files.opened.is_empty(), "关了标签：不再传回");
+            })
+        });
     }
 
     /// 副本被清掉了（清理工具删了 ~/Library/Caches、手动删了）：重新下载。以前读不到修改时间也算「副本上有改动」，
