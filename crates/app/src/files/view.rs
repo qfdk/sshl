@@ -915,13 +915,19 @@ mod tests {
                 files.enqueue(vec![upload("a", "1"), upload("a", "2"), upload("a", "3")], window, cx);
                 let first = files.queue.pop_front().unwrap();
                 assert_eq!(files.remembered_conflict(first.seq), None, "还没问过");
-                files.remember_conflict(true, first.seq);
+                // 同名框弹出来：框里「还有 2 个」
                 let queued: Vec<u64> = files.queue.iter().map(|job| job.seq).collect();
+                let last = files.queue_tail(first.seq);
+                // 框开着的时候又加进来一个
+                files.enqueue(vec![upload("b", "0")], window, cx);
+                let during = files.queue.back().unwrap().seq;
+                files.remember_conflict(true, last);
                 assert!(queued.iter().all(|&seq| files.remembered_conflict(seq) == Some(true)), "问的时候排着的：照办");
+                assert_eq!(files.remembered_conflict(during), None, "框开着时加进来的：照样问");
 
                 files.enqueue(vec![upload("b", "1")], window, cx);
                 let later = files.queue.back().unwrap().seq;
-                assert_eq!(files.remembered_conflict(later), None, "之后才加进来的：照样问");
+                assert_eq!(files.remembered_conflict(later), None, "回答以后才加进来的：照样问");
             })
         });
     }

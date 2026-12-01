@@ -136,7 +136,7 @@ impl FileManager {
         if directory.is_empty() {
             return;
         }
-        let picked =cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.first()
@@ -148,10 +148,14 @@ impl FileManager {
         .detach();
     }
 
-    /// 同名时勾了「后面再遇到同名的也这样处理」：只管回答时已经排着的（编号到此刻的队尾为止）。之后才加进来的
-    /// （另一台服务器、一次下载）照样问：回答的时候用户没看到它们，不能悄悄覆盖。
-    pub(super) fn remember_conflict(&mut self, overwrite: bool, seq: u64) {
-        let last = self.queue.back().map_or(seq, |job| job.seq);
+    /// 队尾那一个的编号（队列空了就是正在传的 `seq`）：同名框弹出来时记下，框里「还有 N 个」说的就是到它为止的这些。
+    pub(super) fn queue_tail(&self, seq: u64) -> u64 {
+        self.queue.back().map_or(seq, |job| job.seq)
+    }
+
+    /// 同名时勾了「后面再遇到同名的也这样处理」：只管框弹出来时已经排着的（编号到那时的队尾 `last` 为止）。之后才加进来的
+    /// （框开着的时候、或者回答以后；另一台服务器、一次下载）照样问：用户没看到它们，不能悄悄覆盖。
+    pub(super) fn remember_conflict(&mut self, overwrite: bool, last: u64) {
         self.on_conflict = Some((overwrite, last));
     }
 
@@ -398,7 +402,8 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
     }
     // 目标已有同名的：问覆盖还是跳过（勾过「后面也这样」就照办，不再问）
     if let Some(existing_dir) = destination_exists(&session, op, &destination).await {
-        let (remembered, queued) = this.read_with(cx, |this, _| (this.remembered_conflict(seq), this.queue.len())).unwrap_or((None, 0));
+        let (remembered, queued, last) =
+            this.read_with(cx, |this, _| (this.remembered_conflict(seq), this.queue.len(), this.queue_tail(seq))).unwrap_or((None, 0, seq));
         let overwrite = match remembered {
             Some(choice) => choice,
             None => {
@@ -411,7 +416,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
                 let Ok(answer) = cx.update(|window, cx| prompts::confirm_with_check(window, cx, options)) else { return Outcome::Cancelled };
                 let (overwrite, remember) = answer.await.unwrap_or((false, false));
                 if remember {
-                    let _ = this.update(cx, |this, _| this.remember_conflict(overwrite, seq));
+                    let _ = this.update(cx, |this, _| this.remember_conflict(overwrite, last));
                 }
                 overwrite
             }
