@@ -3,10 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::ssh::{ClientHandler, SshSession};
+use crate::ssh::{ClientHandler, Heard, SshSession};
 
 pub struct WarmConn {
     pub handle: Arc<russh::client::Handle<ClientHandler>>,
+    pub heard: Heard,
 }
 
 #[derive(Default)]

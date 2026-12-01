@@ -8,7 +8,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use futures::future::{AbortHandle, Abortable};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 
@@ -127,6 +131,8 @@ pub struct SshSession {
     /// 文件管理的身份换了几次（file_switch_user 拿着 sftp、elevation 两把锁时加一）：sftp_for 打开会话要好几秒，
     /// 放进缓存前看它变没变，换之前的身份的会话不放进去。
     pub identity_generation: AtomicU64,
+    /// 服务器最后一次发来东西的时刻：探活开不出通道时看连接是不是还在收数据（见 [`alive_or_busy`]）。
+    heard: Heard,
     shell: ShellHandle,
 }
 
@@ -146,8 +152,63 @@ impl SshSession {
             group_cache: Mutex::new(None),
             elevation: Mutex::new(None),
             identity_generation: AtomicU64::new(0),
+            heard: Heard::default(),
             shell: shell_channel().0,
         }
+    }
+}
+
+/// 服务器最后一次发来东西（这条连接上读到任何字节：终端输出、传输的数据和确认、keepalive 的回复）的时刻。
+#[derive(Clone, Default)]
+pub struct Heard(Arc<std::sync::Mutex<Option<tokio::time::Instant>>>);
+
+impl Heard {
+    fn mark(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+    }
+
+    /// `at` 之后收到过东西。
+    fn since(&self, at: tokio::time::Instant) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|last| last >= at)
+    }
+}
+
+/// 包在 SSH 连接的 TCP 外面，读到字节就记一下（[`Heard`]）。
+struct HeardStream<S> {
+    inner: S,
+    heard: Heard,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HeardStream<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.heard.mark();
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HeardStream<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -247,8 +308,28 @@ async fn open_terminal_channel(
     }
 }
 
+/// 握手、认证好的一条连接。
+pub(crate) struct Connected {
+    pub handle: Arc<russh::client::Handle<ClientHandler>>,
+    pub heard: Heard,
+}
+
 /// TCP + SSH handshake + auth. Returns the russh Handle wrapped in Arc so it can be shared
 /// between the shell pump, SFTP channel, and warm pool. 只有认证要 &mut，在这里就做完了。
+pub(crate) async fn handshake(
+    host: &str,
+    port: u16,
+    username: &str,
+    credentials: Credentials<'_>,
+    host_key: HostKeyCheck,
+) -> AppResult<Connected> {
+    let (mut handle, heard) = connect_heard(host, port, host_key).await?;
+    authenticate(&mut handle, host, port, username, credentials).await?;
+    Ok(Connected { handle: Arc::new(handle), heard })
+}
+
+/// 测试用：只要连接。
+#[cfg(test)]
 pub(crate) async fn do_handshake(
     host: &str,
     port: u16,
@@ -256,9 +337,7 @@ pub(crate) async fn do_handshake(
     credentials: Credentials<'_>,
     host_key: HostKeyCheck,
 ) -> AppResult<Arc<russh::client::Handle<ClientHandler>>> {
-    let mut handle = connect_unauthenticated(host, port, host_key).await?;
-    authenticate(&mut handle, host, port, username, credentials).await?;
-    Ok(Arc::new(handle))
+    handshake(host, port, username, credentials, host_key).await.map(|connected| connected.handle)
 }
 
 /// 私钥路径可以写成 `~/.ssh/id_ed25519`（界面里这样存，短，换台机器也能用）。
@@ -270,26 +349,39 @@ pub(crate) fn expand_home(path: &str) -> std::path::PathBuf {
 }
 
 /// TCP + SSH 握手（含主机密钥核对），还没认证。
+#[cfg(test)]
 pub(crate) async fn connect_unauthenticated(
     host: &str,
     port: u16,
     host_key: HostKeyCheck,
 ) -> AppResult<russh::client::Handle<ClientHandler>> {
+    connect_heard(host, port, host_key).await.map(|(handle, _)| handle)
+}
+
+/// TCP + SSH 握手（含主机密钥核对），还没认证；带上记着服务器什么时候发来过东西的 [`Heard`]。
+async fn connect_heard(
+    host: &str,
+    port: u16,
+    host_key: HostKeyCheck,
+) -> AppResult<(russh::client::Handle<ClientHandler>, Heard)> {
     let addr = format!("{}:{}", host, port);
     let tcp = connect_tcp(&addr).await?;
     tcp.set_nodelay(true).ok();
+    let heard = Heard::default();
+    let tcp = HeardStream { inner: tcp, heard: heard.clone() };
 
     let rejected = Arc::new(std::sync::Mutex::new(None));
     let recorded = known_hosts::recorded_types(host, port, &host_key.ours, host_key.openssh.as_deref());
     let handler = ClientHandler { host: host.to_string(), port, host_key, rejected: rejected.clone() };
-    russh::client::connect_stream(russh_config(&recorded), tcp, handler)
+    let handle = russh::client::connect_stream(russh_config(&recorded), tcp, handler)
         .await
         .map_err(|e| match rejected.lock().unwrap().take() {
             Some(HostKeyRejection::Declined) => AppError::HostKeyDeclined,
             Some(HostKeyRejection::Untrusted { changed: true }) => AppError::Ssh(format!("host key for {addr} changed")),
             Some(HostKeyRejection::Untrusted { changed: false }) => AppError::Ssh(format!("host key for {addr} not trusted yet")),
             None => AppError::Ssh(format!("ssh handshake: {e}")),
-        })
+        })?;
+    Ok((handle, heard))
 }
 
 async fn authenticate(
@@ -449,11 +541,11 @@ async fn connect_session(
     };
 
     let key = warm_key(&details.host, details.port, &details.username);
-    let (mut handle_arc, used_warm_connection) = if let Some(warm) = state.warm_take(&key).await {
-        (warm.handle, true)
+    let (mut connected, used_warm_connection) = if let Some(warm) = state.warm_take(&key).await {
+        (Connected { handle: warm.handle, heard: warm.heard }, true)
     } else {
         (
-            do_handshake(
+            handshake(
                 &details.host,
                 details.port,
                 &details.username,
@@ -465,11 +557,11 @@ async fn connect_session(
         )
     };
 
-    let channel = match open_terminal_channel(&handle_arc, Duration::from_secs(2)).await {
+    let channel = match open_terminal_channel(&connected.handle, Duration::from_secs(2)).await {
         Ok(channel) => channel,
         Err(error) if used_warm_connection => {
             tracing::warn!("prewarmed connection {key} is stale ({error}); reconnecting");
-            handle_arc = do_handshake(
+            connected = handshake(
                 &details.host,
                 details.port,
                 &details.username,
@@ -477,7 +569,7 @@ async fn connect_session(
                 host_key,
             )
             .await?;
-            open_terminal_channel(&handle_arc, Duration::from_secs(5)).await?
+            open_terminal_channel(&connected.handle, Duration::from_secs(5)).await?
         }
         Err(error) => return Err(error),
     };
@@ -492,12 +584,13 @@ async fn connect_session(
         username: details.username.clone(),
         connection_id: details.id.clone(),
         warm_key: key,
-        handle: handle_arc.clone(),
+        handle: connected.handle,
         sftp: Mutex::new(None),
         passwd_cache: Mutex::new(None),
         elevation: Mutex::new(None),
         identity_generation: AtomicU64::new(0),
         group_cache: Mutex::new(None),
+        heard: connected.heard,
         shell,
     });
 
@@ -517,29 +610,42 @@ pub async fn cancel_connect(state: &AppState, attempt_id: &str) -> bool {
 }
 
 async fn validate_session(session: &SshSession) -> bool {
-    let probe = async {
-        if session.handle.is_closed() {
-            return false;
-        }
-
-        match session.handle.channel_open_session().await {
+    if session.handle.is_closed() {
+        return false;
+    }
+    let handle = session.handle.clone();
+    // 单独跑：等不到就先下结论，通道晚些开出来时照样关掉（不然在服务器上一直占着一个会话名额）
+    let open = tokio::spawn(async move {
+        match handle.channel_open_session().await {
             Ok(channel) => {
                 let _ = channel.close().await;
                 true
             }
             Err(error) => {
-                let transport_open = !session.handle.is_closed();
+                let transport_open = !handle.is_closed();
                 if transport_open {
                     tracing::warn!("session probe rejected by live server: {error}");
                 }
                 transport_open
             }
         }
-    };
+    });
+    alive_or_busy(async { open.await.unwrap_or(false) }, &session.heard).await && !session.handle.is_closed()
+}
 
-    tokio::time::timeout(Duration::from_secs(2), probe)
-        .await
-        .unwrap_or(false)
+/// 探活等多久开出通道。
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// 探活的结论。`open`：开一个通道再关掉，开出来就是活的。[`PROBE_WAIT`] 内没开出来时，看这段时间里服务器发没发来过东西：
+/// 大文件上传 / 下载、终端刷屏时，开通道的请求和回复排在几 MB 数据后面，慢的链路上要好几秒——连接是好的，
+/// 以前照样当成断了：会话被移除、整条连接断开，终端里跑着的程序跟着被挂断，传输失败。
+/// 服务器一声不出（睡眠醒来后连接早就没了）才算断了。
+async fn alive_or_busy(open: impl std::future::Future<Output = bool>, heard: &Heard) -> bool {
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(PROBE_WAIT, open).await {
+        Ok(alive) => alive,
+        Err(_) => heard.since(started),
+    }
 }
 
 /// 会话还活着吗（2s 内能在连接上开出通道）。死了就从会话表移除并关掉终端通道。
@@ -718,6 +824,52 @@ impl TerminalWindow {
 #[cfg(test)]
 mod tests {
     use super::{expand_home, host_key_algorithms, is_transient_connect_error, TerminalWindow, GRANT_BATCH, TERMINAL_WINDOW};
+
+    /// 切到已开的标签时探活（开一个通道）。大文件传输时开通道的请求 / 回复排在几 MB 数据后面，慢的链路上 2 秒开不出来：
+    /// 这期间服务器一直在发东西，连接是好的，不能当成断了——以前当成断了，整条连接被断开，终端里跑着的程序跟着被挂断、传输失败。
+    /// 2 秒里服务器什么都没发（睡眠醒来后连接早就没了）才算断了。
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_is_not_mistaken_for_a_dead_one() {
+        use super::{alive_or_busy, Heard, PROBE_WAIT};
+        // 开出来了：活的
+        assert!(alive_or_busy(async { true }, &Heard::default()).await);
+        // 一直开不出来，但服务器在发数据（传输中）：活的
+        let heard = Heard::default();
+        let feeding = heard.clone();
+        let feeder = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                feeding.mark();
+            }
+        });
+        assert!(alive_or_busy(std::future::pending(), &heard).await, "传输中的连接被当成断了");
+        feeder.abort();
+        // 一直开不出来、服务器也不出声：断了。之前收到过东西不算（探活开始之前的）
+        let quiet = Heard::default();
+        quiet.mark();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = tokio::time::Instant::now();
+        assert!(!alive_or_busy(std::future::pending(), &quiet).await);
+        assert!(started.elapsed() >= PROBE_WAIT, "等满再下结论");
+    }
+
+    /// 连接上读到字节就记下（写出去的不算）：探活靠它知道服务器还在发东西。
+    #[tokio::test]
+    async fn the_connection_notes_when_the_server_last_sent_something() {
+        use super::{Heard, HeardStream};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut server) = tokio::io::duplex(64);
+        let heard = Heard::default();
+        let mut stream = HeardStream { inner: ours, heard: heard.clone() };
+        let before = tokio::time::Instant::now();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert!(!heard.since(before), "自己发出去的不算");
+        server.write_all(b"pong").await.unwrap();
+        stream.read_exact(&mut buf).await.unwrap();
+        assert!(heard.since(before));
+    }
 
     #[test]
     fn recorded_host_key_types_are_asked_for_first() {

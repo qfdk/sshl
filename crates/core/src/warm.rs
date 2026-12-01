@@ -105,7 +105,7 @@ async fn maintain_warm_pool(state: &AppState, failed_at: &mut HashMap<String, In
                 // 没存密码 / 没选私钥：连的时候要问用户，预热不了
                 _ => return None,
             };
-            match ssh::do_handshake(
+            match ssh::handshake(
                 &c.host,
                 c.port,
                 &c.username,
@@ -115,9 +115,9 @@ async fn maintain_warm_pool(state: &AppState, failed_at: &mut HashMap<String, In
             )
             .await
             {
-                Ok(handle) => {
+                Ok(ssh::Connected { handle, heard }) => {
                     tracing::info!("prewarm: {key} ready");
-                    state.warm_insert(key, state::WarmConn { handle }).await;
+                    state.warm_insert(key, state::WarmConn { handle, heard }).await;
                     None
                 }
                 Err(e) => {
