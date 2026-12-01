@@ -858,13 +858,18 @@ impl SystemPanel {
         };
         let mut options = Options::new(title).message(detail).confirm(if force { tr!("强制结束") } else { tr!("结束进程") });
         options.destructive = true;
+        // 点「结束」这一刻就记下这个进程的启动时间：确认框开着时它退出了、进程号被别的程序拿去，结束前一核对就知道不是它了
+        let target = machine.clone();
+        let started = backend::spawn(async move { server_info::started_at(&backend::get().state, &target, pid).await });
         let answer = prompts::confirm(window, cx, options);
         cx.spawn_in(window, async move |this, cx| {
             if !answer.await.unwrap_or(false) {
                 return;
             }
+            let started = started.await.flatten();
             let target = machine.clone();
-            let result = backend::spawn(async move { server_info::kill(&backend::get().state, &target, pid, force).await }).await;
+            let result =
+                backend::spawn(async move { server_info::kill_started(&backend::get().state, &target, pid, started.as_deref(), force).await }).await;
             // 给进程一点时间退出，再刷新列表
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2255,7 +2260,7 @@ mod tests {
             gpui_base::init(cx);
             cx.set_global(crate::settings::Settings::default());
         });
-        let (panel, cx) = cx.add_window_view(|window, cx| SystemPanel::new(window, cx));
+        let (panel, cx) = cx.add_window_view(SystemPanel::new);
         let (a, b) = (Machine::Remote("a".into()), Machine::Remote("b".into()));
         cx.update(|_, cx| {
             panel.update(cx, |panel, cx| {
