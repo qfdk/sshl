@@ -62,6 +62,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   在文件管理 / 系统页上用界面的颜色。按住 ⌘ 的角标在紧凑时小一号。
   顶栏按钮下面的弹层（命令片段 / 目录收藏面板、填充密码菜单）一律经 `topbar::dropdown` 挂上去，它在 `deferred` 里面把字色换回界面的：弹层是界面配色的卡片，
   字排版时跟着挂载处的颜色，以前继承了紧凑顶栏的白字，深色配色上收藏的名字、命令片段白字白底看不见（用户 2026-11-23 报过，有测试）。
+  这些弹层按在外面就收（`topbar::closes_when_pressed_outside`；按在打开它的按钮上不收，交给按钮的开关）；填充密码菜单再点 ▾、在它的输入框里按 Esc 也收。
   关窗口（红点 / 没有标签时 ⌘W）只隐藏应用、进程常驻（会话、预热连接都留着），点 Dock / ⌘Tab 回来就显示；⌘Q 退出。
   关窗口一律走 `Workspace::close_window`（记下 `closed` 再藏起来），之后窗口再被激活就算重新打开 SSHL（`reopened`：没标签就开本机终端、检查更新）。
   原生全屏里 macOS 不藏应用（`hide:` 直接被忽略，用户 2026-11-25 报「全屏之后红色关闭按钮无效」；退出动画途中藏也会在动画结束时被拿回来）：
@@ -78,6 +79,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   `on_render_hold` 回调在 hold 开始时（vt_write 中途）就把当时完整的一帧拼好（`Painter`），hold 期间只显示这一帧，
   结束后按最新的出帧，最长 1s 超时。不认的话擦掉重写的中间状态会被画出来，整块闪。
   键盘 / 鼠标 / 粘贴 / 焦点的编码都交给 libghostty（应用光标键、Kitty 键盘协议、括号粘贴）；
+  在终端里按下的键拖出终端（顶栏、侧栏、窗口外）后，移动和松开照样交给选区 / 程序（`drag_button`，元素 paint 时在捕获阶段接住：GPUI 只把它们发给鼠标下面的元素）。
   普通字符走 GPUI 的输入法通道（`EntityInputHandler`），中文输入法组字画在光标处。程序藏起光标时（Claude Code / Ink 自己画光标）
   帧里照样带它的位置（`Cursor.visible` 为 false，不画也不闪），组字和候选框跟着它（同 Ghostty）。
   组字里没有可见字符就不画（`visible_composition`）：鼠须管把拼音显示在候选框里时，只往组字里塞一个占位（官方版全角空格、
@@ -86,6 +88,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   粘贴图片（⌘V / 右键粘贴，`view.rs` 的 `clipboard_paste`）：剪贴板里没有文字但有图片时发一次空粘贴——开了括号粘贴的程序收到一对空括号，
   Claude Code 在 macOS 上据此自己去读剪贴板里的图（同它的 Ctrl+V）；图片不经过终端，没开括号粘贴的程序什么都收不到。只对本机终端有用，
   SSH 那头的程序读不到这台机器的剪贴板。
+  粘贴保护（同 Ghostty 的 clipboard-paste-protection）：程序没开括号粘贴（帧里的 `bracketed_paste`；CentOS 7 的 bash 4、sh、读输入的 cat）、
+  字里又有换行时先问（`paste_needs_confirmation`）——换行就是回车，一粘就逐行执行。开了括号粘贴的照常贴；括号粘贴里的 ESC 由 libghostty 换成空格，提前结束不了。
+  ⌥← / ⌥→ 发 ESC b / ESC f（按词移动），⌘← / ⌘→ 发 ^A / ^E、⌘⌫ 发 ^U，同 Ghostty 在 macOS 上的默认键位（`keys::text_shortcut`，Kitty 键盘协议开着也一样）；
+  编码器会把 ⌥← 编成 `CSI 1;3D`，Debian / Ubuntu 的 bash 不认，命令行里打出「;3D」。
 - **终端里查找**（⌘F，`terminal/view.rs` 的搜索条 + `engine.rs` 的 `SearchDriver`）：用 libghostty 的 `Search`，搜回滚历史和屏幕（ASCII 字母不分大小写）。
   终端线程每轮最多搜 4ms（`SEARCH_SLICE`），结果（总数、第几个、屏幕上看得见的匹配按行切好的 `MatchSpan`）放进帧的 `search`；
   界面画淡黄底黑字、当前选中的橙底。一敲词就选中最新（最靠下）的那个，↵ / ⌘G 往更早的、⇧↵ / ⌘⇧G 往回，Esc 关（屏幕停在找到的地方）。
@@ -162,7 +168,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   `ui::inherited_text_color` 两个时刻都看）。字色要设在 `deferred` 里面，设在外面没用。
   当前是不是深色记在 `theme` 的一个静态开关里，`workspace::sync_appearance` 在启动、设置变了（预览 / 保存 / 还原）、系统外观变了时重新定，
   变了就换掉 gpui-base 的 token（输入框的字、占位字、光标从那里取）并重画所有窗口。测试盯着两种外观下的文字对比度。
-  devhook 的 `appearance dark|light|system` 只改内存里的外观，看深色界面用；注意别的操作触发 `settings::update` 时会把它一起写盘，测完检查设置文件。
+  devhook 的 `appearance dark|light|system` 只改内存里的外观，看深色界面用；`settings::update` 只写它自己改的那几项，不会把它写盘。
 - **多语言**（简体中文 / English；设置 →「外观」页的「语言」，`settings.language`，默认跟随系统「语言与地区」里排在前面、我们又有的那个，都没有用英文）：
   代码里的界面文字就写中文原文，包一层 `tr!("保存")`（带参数 `tr!("删除 {} 个项目", n)`，只认 `{}` / `{0}`，要 `{:.1}` 这类格式先自己格式化好再传）；
   当前语言不是中文时按原文查译文表，表里没有就显示原文。机制在 `sshl_core::i18n`（core 的报错文案也要译，所以放在 core；不依赖界面框架），
@@ -210,20 +216,21 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   - 改了快捷键、对话框、面板、关标签 / 退出的逻辑，跑一遍 `tests/ui/shortcuts.py`（用户：「快捷键在各种状态下要好好测」），新状态 / 新快捷键往里加一行。
 - **连接流程**（`workspace.rs`）：一个连接只开一个会话；连上才出标签，慢于 300ms 才显示连接遮罩（Esc / 取消可中止）。
   切换到已开会话是乐观切换，探活在后台，失效且用户仍停在该会话上时原地重连；用户主动断开不算失效。
+  探活开一个通道，2 秒没开出来时看这 2 秒里服务器发没发过东西（`ssh::Heard`，TCP 外面包一层记最后收到字节的时刻）：发过就是忙（大文件传输时开通道的请求排在几 MB 数据后面），不断开；一声不出才算断了。
   远端关闭 / 掉线时标签和屏幕留着（灰点），终端里提示按 Enter 原地重连（`TerminalView::reconnect`：新 shell 通道经
   `Input::Rebind` 接到同一个终端引擎，回滚历史不丢；
   同时把断线时正跑着的程序留下的模式复位——鼠标上报、Kitty 键盘协议、括号粘贴、备用屏、隐藏的光标、滚动区、没关的 OSC 8 超链接等，`engine.rs` 的 `reset_modes`，
-  不然新 shell 把鼠标移动、方向键收成 `35;97;12M`、`1:1A` 这样的乱码，写的字全挂在那个链接上；「连接已断开」的提示行也先关掉链接）；
+  不然新 shell 把鼠标移动、方向键收成 `35;97;12M`、`1:1A` 这样的乱码，写的字全挂在那个链接上；「连接已断开」这类提示行也先关掉链接和鼠标上报：断开后滚轮照样翻回滚历史、拖动照样选字）；
   每个连接一个输出去处（`view.rs` 的 `Sink`，带编号），重连时旧的在发 `Rebind` 的同一步里作废：旧通道卡在写一大段粘贴上、重连好了才报错时，
   它的断开不算新连接的，晚到的输出也不画；侧栏双击、文件管理的「重新连接」也是原地重连。
-  断开已连着的会话先确认，已断开的标签直接关。新建连接先连接、连上再保存。
+  断开已连着的会话先确认，已断开的标签直接关。新建连接先连接、连上再保存；没连上（失败、拒绝了主机密钥）时照刚才填的重新打开对话框（`ConnectionDialog::retry`），错误提示在它上面。
 - **检查更新 / 更新并重启**（`update.rs` + `update/install.rs`）：有新版本时提示框（和设置 →「关于」的更新那一段）是「更新并重启」
   （用户 2026-11-30 选的，取代 11-21 的「只弹框给发布页」）。不自动下载，点了才下：进度框（`prompts::progress`，回车、空格不误取消，Esc / Tab 选中「取消」才取消，
   换包那一步起不能取消）里下载发布的 `SSHL-v<版本>-macos.zip`（地址必须正是本仓库这个版本的下载地址，curl 只走 https），
   解压前用 zipinfo 看条目（只能是 SSHL.app 下面的普通文件和目录：没有 `..`、绝对路径、符号链接），解压后核对：`codesign --verify --deep --strict -R`
   「Apple 证书链 + 包名 me.qfdk.sshl + 和正在运行的这个同一个 Team ID」，版本号正是要装的那个（防旧版本）。curl 下载的不带隔离属性、系统不会再查，这一步不能省。
   换包：新的先 ditto 到 SSHL.app 旁边（同一个卷），旧的改名让开、新的改名就位、删旧的，中途失败放回旧的；目录写不进去时走管理员授权框。
-  换好后起一个 setsid 的小脚本等本进程退出（最多 30 秒）再 `open` 新版，然后 `cx.quit()`：提示框里已经说了开着的几个标签会关闭（不再问第二次）。
+  换好后起一个 setsid 的小脚本等本进程退出（最多 30 秒）再 `open` 新版，然后 `cx.quit()`：提示框里已经说了开着的几个标签会关闭（不再问第二次）；设置 →「关于」里点的「更新并重启」开着标签时也先这样问一句（`update::install_asking`）。
   自己更新不了（开发版 / ad-hoc 签名的包没有 Team ID、不在 .app 里、App Translocation）时按钮照旧是「前往下载」；更新失败说原因，可以去发布页。
   `install::self_updatable` 第一次要跑 codesign，在检查更新的线程上先问好。测试口开着时只记日志 `relaunch: …`、不真的打开新版。
   端到端测法：把发布包拷一份、换上 devhook 的二进制、用 Developer ID 重签（`scripts/sign.sh`），`SSHL_DEV_VERSION=0.7.9` 起它，测试口 `check-update` 后回车。
@@ -249,7 +256,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   版本（蓝，复制版本信息 → `SSHL 0.7.5 · macOS … · aarch64`）、更新（还没检查 / 检查中灰、已是最新绿、有新版橙「前往下载」、失败红「重试」悬停看原因；
   在这一页检查结果写在这里不弹框，`update::Report::Inline`）、数据目录（紫，`~/.sshl`，在访达中打开）。有动作的整段能点、悬停加深（`SEGMENT_HOVER`），小字前带图标。
   颜色取色相最远的蓝 / 绿 / 紫（以前蓝绿青，绿青分不清）。
-  下面「打开 SSHL 时检查更新」的开关（点了就写盘，只写这一项，`saved_with`）；「用到的开源项目」三列两行浅灰底格子、不要边框（GPUI、libghostty-vt、russh、
+  下面「打开 SSHL 时检查更新」的开关（点了就写盘，`settings::update` 只写这一项）；「用到的开源项目」三列两行浅灰底格子、不要边框（GPUI、libghostty-vt、russh、
   JetBrains Mono、Lucide、Simple Icons，名字 + 一句用途，点了开主页）；「特别感谢 Voilà Pro」左对齐成一节，横幅（voila-banner.png，500×120 画成 250×60pt）
   在标题下面，不写介绍文字；最底下一条分隔线，链接（源代码、更新日志、反馈问题、许可证）和版权并成一行，版权靠右。两个分节标题加粗。
   上下相邻的每两块之间一样宽，最小 12pt，固定高度多出来的空间平分；窗口高度不动，放不下就收内部间距。
@@ -262,6 +269,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   记录自己逐行读（不用 russh-keys 的 `check_known_hosts_path`）：这台主机有记录、但没有这次这把密钥，不管类型一不一样都算「变了」——
   只比同类型的话，中间人换一种密钥类型，警告就降成普通的「第一次连接」。配套地，握手时把记录里有的密钥类型排在前面
   （`ssh::host_key_algorithms`，同 OpenSSH），记录里只有 ecdsa / rsa 的老主机不会因为默认先要 ed25519 而误报。
+  主机名不分大小写（同 OpenSSH：先转小写再查、再记，哈希的也是小写名）：连接里写 `Server.Example.com` 也对得上 ssh 记的 `server.example.com`。
 - **认证方式**（`config_store::AuthKind`，库里 `connections.auth` 列；空 = 旧数据，按有没有私钥推断）：界面上只分密码 / 私钥，
   私钥里再选「自动」（`AuthKind::Auto`，免密）或「指定文件」（`Key`，默认 `~/.ssh/id_rsa`，路径可写 `~/`）。
   自动（`auto_auth.rs`）依次试 none、SSH Agent、私钥文件，私钥和 Agent 按 `ssh -G` 解析的 `~/.ssh/config`
@@ -300,7 +308,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   键盘布局：默认快捷键按当前布局换算（gpui 的 key equivalents，同 macOS 原生应用：法语 AZERTY 上 ⌘1 是 ⌘&，不用再按 ⇧）；
   用户录的存的是按下时 gpui 报出来的键，原样绑定、不再换算。录的时候用 `cx.intercept_keystrokes` 抢在快捷键之前截住（⌘Q / ⌘W 也录得进来）：
   要带 ⌘ / ⌃ / ⌥（F 键可以单按），Esc 取消（不关对话框），⌫ 去掉；撞了别的命令（终端和文件管理是并排的两页，同一个键各用各的，别的都算撞）先问，
-  改用的话那条命令只去掉这一个键。和其他设置页一样先预览、点保存才写盘。按钮气泡（`keymap::with_shortcut`）、⌘ 角标（`keymap::hint`）、空页面提示都读实际绑定，
+  改用的话撞上的每条命令都只去掉这一个键（⌘A 同时是终端和文件管理的「全选」，`keymap::conflicts` / `take_over`）；单条的「恢复默认」默认键已经改给了别的命令时同样先问（`keymap::reset`）。和其他设置页一样先预览、点保存才写盘。按钮气泡（`keymap::with_shortcut`）、⌘ 角标（`keymap::hint`）、空页面提示都读实际绑定，
   别在文案里写死 ⌘T / ⌘B 这类。
 - **终端里的 Tab**：gpui-base 的 Root 把 tab / shift-tab 绑成切换焦点，终端上下文里用 `NoAction` 压掉（`terminal::view::key_bindings`），
   否则补全键会把焦点跳到搜索框。
@@ -314,9 +322,12 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   覆盖时临时文件建出来就带原文件的权限位（0600 的文件传的途中别人也读不到），传完在打开的句柄上补齐（fsetstat，不按路径改：
   以 root 传时别的用户能把临时文件换成符号链接）。目录列表里带 `/` 的名字一律不认（`sftp::plain_name`）：名字是服务器给的，
   `../../x`、绝对路径拼到本地路径上会写到下载目录外面。
+  文件夹上传 / 下载只传目录和普通文件：指向文件的链接传它指向的内容；指向目录的链接（可能绕回上层）、坏链接、命名管道、套接字、设备跳过
+  （以前当文件传：报 EISDIR 整个失败，打开管道一直卡住）。
   文件管理的传输走一个队列（`files/view/transfer.rs` 的 `enqueue`）：一次传一个，后加的排在后面；进度显示速度、剩余时间、还有几个，
   底栏和终端右下角的进度卡片都有停止（清空队列 + 停下正在传的）。目标已有同名的先问覆盖还是跳过（文件夹是合并），
-  还有排队的时可勾「后面再遇到同名的也这样处理」（`prompts::confirm_with_check`），这一轮里都照办。
+  还有排队的时可勾「后面再遇到同名的也这样处理」（`prompts::confirm_with_check`），只管框弹出来时已经排着的（任务按加进队列的先后编号，`remember_conflict`），之后加进来的照样问。
+  会话没了（关标签、断开、标签的「重新连接」，`forget_session`）：它排着的传输不传了，正在传的停下；叫停之后传输报的错一律算「已停止」，不弹「传输失败」。
   传输可停止：`sftp::cancellable(flag, fut)` 用任务局部变量传停止开关，读写循环每块检查，停止走出错路径（`AppError::Cancelled`），临时文件照样清掉。
 - **文件管理里改名**（`files/view/rename.rs`，规则在 `files/rename.rs`）：右键「重命名」或选中一项按 ↵（同 Finder，`files-rename`），
   名字原地换成输入框，文件只选中扩展名前面那段；↵ 确认、Esc 取消、失焦也算确认；空的 / 没改的不动，带 `/`、是 `.` `..` 的不收。
@@ -332,7 +343,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   超过 50MB 先问。打开后每秒看一眼副本的修改时间，连着两轮一样（编辑器写完了）就传回原路径（`upload_with_sudo`：文件管理当前身份，
   没权限时问要不要 sudo）。传回前比服务器上的大小 + 修改时间（`sftp::file_remote_stamp`），和打开 / 上次传回时不一样就先问覆盖还是不传。
   传失败、取消、不传都算处理过这一版（不每秒重试、重复弹框，`OpenedFile::handled`），下次保存再传；但不算和服务器一致（`synced` 只在传回成功时更新）：
-  再打开这个文件时副本上有没传回去的改动，就打开手上这份，不重新下载冲掉它。会话没了就不再传回。测试口开着时只记日志 `open file: …`、不启动别的程序。
+  再打开这个文件时副本上有没传回去的改动，就打开手上这份，不重新下载冲掉它；副本被清理工具删掉了就重新下载。会话没了就不再传回。测试口开着时只记日志 `open file: …`、不启动别的程序。
 - **SFTP 通道复用**：每个 SSH 会话缓存一个 SFTP 会话共用。文件管理身份、它的代数（`identity_generation`）和缓存一起换（`set_identity`）：
   `sftp_for` 打开期间（以 root 起 sftp-server 要等 sudo）身份换过了，打开好的不进缓存、按现在的身份重开（`settle_opened`），不然切回登录用户后还以 root 跑。
 - **数据目录权限**：`~/.sshl` 是 0700（`db::private_dir`，每次开库时保证），`master.key` 建出来就是 0600。
@@ -343,17 +354,20 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   不去试别的已保存密码。SSH 登录用户是 root 时 su 到谁都不要密码（`su_needs_password`），直接切、不弹框。
   拖文件到终端上传前先同步一次身份（`after_sync` 队列，身份对上了才传），root `su - 某人` 后传上去的文件归那个人。
   排着的上传（`WaitingUpload`）记着拖在哪个会话上，只等那个会话同步、只传到那个会话（`settle_waiting`）：同步途中切了标签、又拖到别的终端上的排着，
-  同步完接着同步那个会话。不弹框的同步被取消时为上传再正式问一次；问过被取消、切换失败、会话没了才不传。SFTP 起来之前任何失败都要 EOF + 关通道（russh drop 不关通道，挂着的 sudo 会占住时间戳锁）。
+  同步完接着同步那个会话。
+  同步途中又要同步（切到别的会话的文件管理、点徽标）不丢：记下最新的一次（`sync_again`，点过徽标的照样问密码），这次完了还是正在看的那个会话才接着同步。不弹框的同步被取消时为上传再正式问一次；问过被取消、切换失败、会话没了才不传。SFTP 起来之前任何失败都要 EOF + 关通道（russh drop 不关通道，挂着的 sudo 会占住时间戳锁）。
   目录也跟随：同一进程链上最深的 shell 的 cwd（Linux 读 `/proc/<pid>/cwd`，否则 lsof），以文件管理当前身份读（`file_terminal_cwd`）。
   第一次打开从终端目录开始；之后只在终端目录变了时跟过去，用户在文件管理里自己点到别处不会被拽回。不依赖服务器配 OSC 7。
+  换身份后重新找终端目录的那一下远程栏没有目录（`remote.path` 为空）：右键上传、新建文件夹都不动手（空目录拼出来是 `/名字`，以 root 落在服务器根目录）。
 - **从 `~/.ssh/config` 导入**（新建连接对话框左下角，`import_dialog.rs` + `crates/core/src/ssh_config.rs`）：列出不带通配的 Host，
   逐个 `ssh -G -F ~/.ssh/config 别名` 解析主机 / 用户 / 端口 / 私钥；写了 IdentityFile 的导入为私钥方式，没写的导入为自动；
-  同一 用户@主机:端口 已有就不重复导入；导入到分组「ssh config」。
+  同一 用户@主机:端口 已有就不重复导入，几个别名指着同一台主机时只默认勾第一个；Host 行里 `#` 开头的词到行尾是注释；导入到分组「ssh config」。
 - **「系统」页**（⌘P，顶栏顺序 终端（⌘I）/ 文件管理（⌘O）/ 系统，系统不常用放最后，`system_panel.rs` + core 的 `server_info.rs` / `services.rs`）：负载 / 内存 / 磁盘 / 运行时间，
   下面四个列表：进程（`ps -eo`；Linux 的 procps 默认把用户名截到 8 个字加「+」（systemd-resolve → systemd+），先拿 `ps -o user:64= -p $$` 试，认得才用宽的——macOS 不认时只警告一句、照样输出缺了用户列的行，所以不能失败了再跑一遍）、监听端口（有 ss 用 ss、否则 Linux netstat -p、macOS 用 netstat -anvl、再否则 lsof）、systemd 服务（list-units + list-unit-files，
   没被载入的已停服务也列出）、磁盘（分区用量和目录占用，见下一条）。可结束进程、启停 / 重启服务、开关开机启动（停止、重启先确认）。容器管理做过又删了：用户用不到。
   看哪台机器是 `server_info::Machine`：远程会话（`Remote`）的命令走 `run_as_file_user`，切过来时先同步文件管理身份，终端 sudo -i 之后就以 root 跑；
-  本机标签（`Local`）看这台 Mac，命令以 SSHL 自己的身份用 /bin/sh 跑，结束进程直接 kill(2)（`local_pid`：0 和负数是进程组，不发），
+  本机标签（`Local`）看这台 Mac，命令以 SSHL 自己的身份用 /bin/sh 跑，结束进程直接 kill(2)（`local_pid`：0 和负数是进程组，不发；本机、远程都在点「结束」时记下启动时间 `ps -o lstart`，
+  结束前核对，确认框开着时进程号被别的进程复用了就不发，`server_info::kill_started`），
   有进程 / 端口 / 磁盘（`system_panel::views_for`，macOS 没有 systemd）。没权限（`services::needs_root`）时不只报错，
   而是提议「在终端里用 sudo 执行」，把 sudo 命令发到终端（`SystemPanelEvent::RunInTerminal`），密码在终端里输或点填充密码。
   终端是当前标签的，所以只对出错的那台机器（`offer_sudo` 带着它）：等结果时换了标签就不问、只报错，框开着时换了点确定也不发。
@@ -402,7 +416,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   用途是磁盘快满时找出哪个文件夹、哪个文件占得多。点开先看默认分区（/，没有就用得最多的那个），像 ncdu 按大小往下点；
   别的分区在顶上一排按钮切换（带使用率）。不要先列一张分区表（用户：「弄了多种目录就很奇怪」），也不按 lsblk 的物理盘分组（做过又撤了：
   用户要的是占用，不是盘的结构）。每一层子目录（来自扫描）和文件（打开那一层时现列：远程走 SFTP、本机按块算，`disk_usage::files_in`）
-  放在一起从大到小（`disk::rows`），最多列 200 个最大的文件、其余合成「其余 N 个文件」，文件还没列出来时用「这一层的文件」总和代替；
+  放在一起从大到小（`disk::rows`），最多列 200 个最大的文件、其余合成「其余 N 个文件」，文件还没列出来时用「这一层的文件」总和代替；远程的文件不跟随符号链接（`sftp::file_sizes`，同 du 只算链接本身）；
   所有目录都能点进去（没有子目录也有文件）。
   宽的时候（≥ 760pt）列表右边是矩形树图（用户 2026-11-18 看了 Mole 的磁盘分析说「界面还是可以的」；`system_panel/treemap.rs`，squarified 排法）：
   面积 = 占用，目录蓝、文件紫、合起来的灰，越大颜色越深（靠数据上色，不按块轮换颜色）；不到这一层 0.4% 或排在第 40 名之后的合成「其余 N 项」；
@@ -462,7 +476,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   被拒绝、或者出了别的错，按钮弹框说清楚（-1743 带直达「自动化」那页的按钮），不悄悄开到别处。
   签名一律走 `scripts/sign.sh` 的 `sign_app`：两层都带这个授权，先签里面再签外面，不用 `--deep`（会把里面重签、冲掉授权）。
   **命令行**是 `Contents/Resources/bin/sshl`（sh 脚本，顺着链接找回自己所在的 SSHL.app），「安装」链接到 `/usr/local/bin/sshl`
-  （写不进去就用系统授权框要管理员密码），「移除」只删链接；那儿是别的程序的文件一律不动。
+  （写不进去就用系统授权框要管理员密码），「移除」只删链接；那儿是别的程序的文件或链接（Homebrew、npm 放的）一律不动——指向某个 `.app/Contents/Resources/bin/sshl` 的链接才算我们的（`launchers::ours`）。
   `cargo run` 的开发版没有打包，这一页只说一句。测打开文件夹别用 /Applications 那个：把 bundle 拷一份、改 bundle id、换上 debug 二进制，
   `HOME=隔离目录 SSHL_DEV_DISPLAY=secondary open -a 测试包 目录`，按进程数 shell、`lsof -d cwd` 看目录；测完 `lsregister -u` 注销
   （不然访达「打开方式」里多一个）。测试口套接字路径别放 scratchpad（超过 104 字节起不来），用 /tmp/claude-501/ 下的短路径。
@@ -508,7 +522,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   不写库、不改保存的连接名、重启不留；原地重连、拖动排序都还在。去掉首尾空白、最多 40 个字（`groups::tab_custom_title`），
   清空或改回默认名 = 恢复默认（连接名 / 「本机」）。窗口不在前台时没有失焦事件，所以每次画顶栏还看一眼输入框丢没丢焦点（`settle_rename`）。
 - **命令片段**（`snippets.rs`，库里 `snippets` 表，`config_store::snippets`）：顶栏按钮 / ⌘⇧P 打开面板，搜索、↑↓ 选、↵ 执行、⇧↵ 只填入。
-  按粘贴发到终端（多行命令走括号粘贴，不会边粘边执行），执行时再补回车；不在终端页会先切过去。片段可以所有服务器通用，
+  按粘贴发到终端（多行命令走括号粘贴，不会边粘边执行），执行时再补回车；「只填入」多行的、程序又没开括号粘贴时同粘贴先问。不在终端页会先切过去。片段可以所有服务器通用，
   也可以只属于某个连接（删连接时一起删）；新建 / 编辑里的两个选项是「所有服务器」和连接名（本机标签是「本机」），不带「仅」字。面板里的上下 / 回车 / Esc 绑在 `SnippetPanel > Input`，压过 gpui-base 输入框自己的绑定。
 - **目录收藏**：按连接存在 `sshl.db` 的 `bookmarks` 表（删连接时一起删；本机标签共用 `local` 这一份）。图标一律是星星。两个入口、同一份数据：
   顶栏星星按钮 / ⌘⇧D（`favorites.rs`，在命令片段按钮右边，本机标签也有）打开面板：搜索、↑↓ 选、↵ 进入、悬停 × 删除，搜索行右端的星星收藏 / 取消当前目录。
@@ -526,7 +540,9 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   地址栏的两个下拉都包在 `deferred` 里画，否则会被后面的表头和文件行盖住。
 - **拖放**：应用内拖动用 GPUI 的 `on_drag` / `on_drop`（连接换组排序、标签排序、文件互拖）；Finder 拖入用 `ExternalPaths`。
 - **设置**：`~/.sshl/settings.json`（字号、字体、收起的分组、侧栏收起、本地栏宽度、是否显示隐藏文件、选中即复制、右键粘贴、打开时新建本机终端、终端配色、界面外观、语言、连接图标、紧凑标题栏、自动检查更新、跳过的版本）。首次启动从旧版 WebView 的
-  localStorage 迁移。设置对话框里的改动先预览（`settings::preview`），点保存才写盘，关掉不保存会还原。
+  localStorage 迁移。设置对话框里的改动先预览（`settings::preview`），点保存才写盘，关掉不保存会还原。别处改设置（⌘B、字号、「以后再说」）用 `settings::update`：只把它自己改的几项写到磁盘上那份（`Saved`）上，
+  对话框里预览着没保存的不跟着写进去。写盘先写临时文件再改名（`write_atomically`）；读的时候哪一项读不了（类型不对）只那一项回默认（`settings::parse`），
+  枚举值不认识的（`Appearance` 等）用 `#[serde(other)]` 退回默认。分组改名时收起的分组跟着改名（`collapsed_after_renames`）。
 - **存储**：连接与加密凭据在 `~/.sshl/sshl.db`，密钥在 `~/.sshl/master.key`（0600）；密码明文不经过界面
   （填充密码由后端解密直接写通道）。
 - **无障碍**：可点击的元素给 `role` + `aria_label`（也是无头测试按名字点击的依据）。连接项鼠标双击才连，
