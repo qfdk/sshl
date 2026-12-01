@@ -371,6 +371,43 @@ pub fn kill_command(pid: u32, force: bool) -> String {
     format!("kill -{} {pid}", if force { "KILL" } else { "TERM" })
 }
 
+/// 进程的启动时间（`ps -o lstart`，Linux procps 和 macOS / BSD 都认）。进程号会被复用，启动时间跟着进程一辈子不变，
+/// 两个合起来才认得准是哪个进程。
+fn started_command(pid: u32) -> String {
+    format!("LC_ALL=C ps -o lstart= -p {pid}")
+}
+
+/// 空白并成一个空格（同 [`checked_kill_command`] 里 sh 的 `"$*"`）。只认 lstart 的样子（`Mon Dec  1 10:00:00 2026`：
+/// 五段、最后是年份）：别的输出（不认 lstart 的 ps 打出来的别的东西）每次可能不一样，拿它核对会把每次结束都当成「不在了」。
+fn normalize_started(out: &str) -> Option<String> {
+    let words: Vec<&str> = out.split_whitespace().collect();
+    let year = words.last()?;
+    (words.len() == 5 && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit())).then(|| words.join(" "))
+}
+
+/// 进程 `pid` 的启动时间（见 [`kill_started`]）。读不到（进程没了、BusyBox 的 ps 不认 lstart）是 None。
+pub async fn started_at(state: &AppState, machine: &Machine, pid: u32) -> Option<String> {
+    let (_, out, _) = exec(state, machine, &started_command(pid)).await.ok()?;
+    normalize_started(&out)
+}
+
+/// 远程结束进程的命令：给了启动时间就先在服务器上核对，对不上不发信号，照 kill 的样子报 No such process。
+/// 核对和结束在一段脚本里做完，中间不隔一个来回。
+fn checked_kill_command(pid: u32, started: Option<&str>, force: bool) -> String {
+    let kill = kill_command(pid, force);
+    let Some(started) = started else { return kill };
+    format!(
+        "set -- $({}); if [ \"$*\" = {} ]; then {kill}; else echo 'kill: ({pid}) - No such process' >&2; exit 1; fi",
+        started_command(pid),
+        crate::shell_command::quote(started)
+    )
+}
+
+/// 和 kill(2) 找不到进程时一样的报错（界面认 No such process）。
+fn process_gone() -> AppError {
+    std::io::Error::from_raw_os_error(libc::ESRCH).into()
+}
+
 pub(crate) async fn run(state: &AppState, machine: &Machine, command: &str) -> AppResult<String> {
     let (status, out, err) = exec(state, machine, command).await?;
     if status != 0 {
@@ -461,8 +498,18 @@ pub async fn overview(state: &AppState, machine: &Machine) -> AppResult<Overview
 /// 结束进程（TERM，force 时 KILL）。没权限时报错里带原话（Operation not permitted），界面据此提议在终端里 sudo。
 /// 本机直接发信号，不经过 shell。
 pub async fn kill(state: &AppState, machine: &Machine, pid: u32, force: bool) -> AppResult<()> {
+    kill_started(state, machine, pid, None, force).await
+}
+
+/// 同 [`kill`]，先核对进程还是用户点「结束」时那个：`started` 是那时 [`started_at`] 读到的启动时间。确认框开着的这段时间里
+/// 进程可能已经退出、进程号被别的程序拿去了（进程号用完一圈从头再用），启动时间对不上就不发信号，报 No such process
+/// （界面显示「进程已经不在了」）。`started` 为 None（当时没读到）时不核对。
+pub async fn kill_started(state: &AppState, machine: &Machine, pid: u32, started: Option<&str>, force: bool) -> AppResult<()> {
     if *machine != Machine::Local {
-        return run(state, machine, &kill_command(pid, force)).await.map(|_| ());
+        return run(state, machine, &checked_kill_command(pid, started, force)).await.map(|_| ());
+    }
+    if started.is_some() && started_at(state, machine, pid).await.as_deref() != started {
+        return Err(process_gone());
     }
     let target = local_pid(pid).ok_or_else(|| AppError::Other(format!("not a process id: {pid}")))?;
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
@@ -759,6 +806,49 @@ Pages stored in compressor:                   128894.\nPages occupied by compres
         assert!(ports.iter().all(|p| p.pid.is_some()), "每个端口都有进程");
     }
 
+    /// 确认框开着的时候进程退出了、进程号又被别的程序拿去：点确定时不能把那个程序结束掉。
+    /// 点「结束」时记下启动时间，结束前核对，对不上就报「No such process」（界面显示「进程已经不在了」）。
+    #[tokio::test]
+    async fn killing_spares_a_process_that_took_over_the_pid() {
+        use std::os::unix::process::ExitStatusExt;
+        let state = AppState::new();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let started = started_at(&state, &Machine::Local, pid).await.expect("读得到启动时间");
+        let error = kill_started(&state, &Machine::Local, pid, Some("Thu Jan  1 00:00:00 1970"), false).await.unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("no such process"), "{error}");
+        assert!(child.try_wait().unwrap().is_none(), "启动时间对不上，不是用户点的那个，不能动它");
+        kill_started(&state, &Machine::Local, pid, Some(&started), false).await.unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        // 当时没读到启动时间（BusyBox 的 ps 不认 lstart）：照旧直接结束
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        kill_started(&state, &Machine::Local, child.id(), None, true).await.unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(started_at(&state, &Machine::Local, pid).await, None, "进程没了读不到");
+    }
+
+    /// 远程那条是一段 sh 脚本：核对和结束在服务器上一次做完。拿本机的 sh 跑同一段脚本。
+    #[test]
+    fn the_remote_kill_checks_the_start_time_on_the_server() {
+        use std::os::unix::process::ExitStatusExt;
+        let sh = |script: &str| std::process::Command::new("sh").arg("-c").arg(script).output().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let started = normalize_started(&String::from_utf8_lossy(&sh(&started_command(pid)).stdout)).expect("启动时间");
+        let wrong = sh(&checked_kill_command(pid, Some("Thu Jan  1 00:00:00 1970"), false));
+        assert!(!wrong.status.success());
+        assert!(String::from_utf8_lossy(&wrong.stderr).contains("No such process"), "{wrong:?}");
+        assert!(child.try_wait().unwrap().is_none(), "启动时间对不上，不能动它");
+        let right = sh(&checked_kill_command(pid, Some(&started), false));
+        assert!(right.status.success(), "{right:?}");
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(checked_kill_command(42, None, true), kill_command(42, true), "没有启动时间就不核对");
+        assert_eq!(normalize_started(" Mon Dec  1 10:00:00 2026\n").as_deref(), Some("Mon Dec 1 10:00:00 2026"));
+        for odd in ["", "ps: bad -o argument 'lstart'", "PID TTY TIME CMD\n1 ? 00:00:01 init"] {
+            assert_eq!(normalize_started(odd), None, "{odd:?}");
+        }
+    }
+
     /// 0 和超出 pid_t 的数（转过去是负数）在 kill(2) 里是进程组 / 所有进程，一个信号都不能发。
     #[test]
     fn local_kill_only_targets_a_single_process() {
@@ -813,6 +903,17 @@ Pages stored in compressor:                   128894.\nPages occupied by compres
         assert!(parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid));
         let (status, _, _) = exec(kill_command(pid, false)).await;
         assert_eq!(status, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "结束了");
+        // 先核对启动时间再结束（服务器上的 ps 给的 lstart）：对不上不动它，对得上才结束
+        let (_, pid, _) = exec("sh -c 'sleep 300 </dev/null >/dev/null 2>&1 & echo $!'".into()).await;
+        let pid: u32 = pid.trim().parse().unwrap();
+        let started = normalize_started(&exec(started_command(pid)).await.1).expect("服务器上的 ps 认 lstart");
+        let (status, _, err) = exec(checked_kill_command(pid, Some("Thu Jan 1 00:00:00 1970"), false)).await;
+        assert!(status != 0 && err.contains("No such process"), "{status} {err}");
+        assert!(parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "启动时间对不上，没动它");
+        let (status, _, err) = exec(checked_kill_command(pid, Some(&started), false)).await;
+        assert_eq!(status, 0, "{err}");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "结束了");
         let (status, _, err) = exec(kill_command(1, false)).await;
