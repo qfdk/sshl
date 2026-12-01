@@ -966,6 +966,18 @@ Pages stored in compressor:                   128894.\nPages occupied by compres
         assert!(!parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "结束了");
         let (status, _, err) = exec(kill_command(1, false)).await;
         assert_ne!(status, 0, "普通用户结束不了 1 号进程：{err}");
+        // 发到终端里的 sudo 命令由服务器上登录用户的 shell 读、sh 和 ps 跑（去掉 sudo，免得要密码）：对不上不动它并说明，对得上才结束
+        let (_, pid, _) = exec("sh -c 'sleep 300 </dev/null >/dev/null 2>&1 & echo $!'".into()).await;
+        let pid: u32 = pid.trim().parse().unwrap();
+        let started = normalize_started(&exec(started_command(pid)).await.1).expect("服务器上的 ps 认 lstart");
+        let without_sudo = |command: String| command.strip_prefix("sudo ").expect("要用 sudo").to_string();
+        let (status, _, err) = exec(without_sudo(sudo_kill_command(pid, Some("Thu Jan 1 00:00:00 1970"), false))).await;
+        assert!(status != 0 && err.contains(&pid.to_string()), "{status} {err}");
+        assert!(parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "启动时间对不上，没动它");
+        let (status, _, err) = exec(without_sudo(sudo_kill_command(pid, Some(&started), false))).await;
+        assert_eq!(status, 0, "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!parse_processes(&exec(PROCESSES_COMMAND.into()).await.1).iter().any(|p| p.pid == pid), "结束了");
 
         // 认系统走连上之后的那条路（会话上开 exec 通道）；对照是让服务器自己的 sh 读 os-release（macOS 没有这个文件，只有内核名）
         let state = AppState::new();
