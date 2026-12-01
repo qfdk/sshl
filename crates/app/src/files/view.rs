@@ -1093,6 +1093,44 @@ mod tests {
         });
     }
 
+    /// 后台同步正跑着时往终端上拖了文件：为上传的那次同步排在 `sync_again` 里。后台同步完了（之前拒绝过这个用户，
+    /// 不弹框的同步被取消）为上传正式同步同一个会话时，排着的那次一并算进来。以前没清：用户在密码框里取消，
+    /// 完了排着的那次又对同一个会话来一遍，密码框又弹一次。
+    #[gpui::test]
+    fn a_queued_sync_of_the_same_session_is_folded_into_the_next_one(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.syncing = true;
+                files.session = Some(session("a"));
+                files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
+                assert_eq!(files.sync_again, Some((session("a"), true)));
+
+                // 后台同步完了：上传还等着，接着为它正式同步 a
+                files.syncing = false;
+                let (ready, next) = files.settle_waiting("a", Some(SyncStatus::Cancelled), false);
+                assert!(ready.is_empty());
+                assert_eq!(next, Some(session("a")));
+                assert_eq!(files.begin_sync(&session("a"), true), Some(true));
+                assert_eq!(files.take_sync_again(), None, "排着的那次已经算进来了：用户取消以后不再问一遍");
+
+                // 排着的是别的会话：留着，这次完了照样同步它
+                files.session = Some(session("b"));
+                files.sync_identity(true, window, cx);
+                files.syncing = false;
+                assert_eq!(files.begin_sync(&session("a"), false), Some(false));
+                assert_eq!(files.sync_again, Some((session("b"), true)));
+
+                // 排着的是点过徽标的同一个会话、这次是不弹框的：并进来以后这次就要问
+                files.session = Some(session("a"));
+                files.sync_identity(true, window, cx);
+                files.syncing = false;
+                assert_eq!(files.begin_sync(&session("a"), false), Some(true));
+                assert_eq!(files.sync_again, None);
+            })
+        });
+    }
+
     /// macOS 上按 ⌘⇧. 送来的按键：Shift 并进字符，key 是「>」、只剩 ⌘（gpui-pre-macos 的 parse_keystroke）。
     /// 绑定写成 cmd-shift-. 永远对不上。
     /// ⇧ 点选的起点按路径找：点了 b 之后列表变了（换了排序、刷新时插进了刚传完的文件），起点还是 b，

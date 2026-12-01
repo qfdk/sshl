@@ -41,14 +41,7 @@ impl FileManager {
     /// 同步 `session` 的身份：一般是正在看的会话；拖到终端的上传排着队时，也可能是拖进去的那个（用户已切到别的标签）。
     /// 一次只同步一个会话，正在同步时新来的上传排着，同步完接着同步它们的会话。
     fn sync_session(&mut self, session: FileSession, interactive: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.syncing {
-            // 记着，这一次完了接着同步（见 `take_sync_again`）。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，
-            // B 的终端是 root、文件管理却一直以登录用户跑；点「切到 root」赶上后台同步也没反应
-            let interactive = interactive || self.sync_again.as_ref().is_some_and(|(queued, asked)| queued.session_id == session.session_id && *asked);
-            self.sync_again = Some((session, interactive));
-            return;
-        }
-        self.syncing = true;
+        let Some(interactive) = self.begin_sync(&session, interactive) else { return };
         let record = self.records.get(&session.session_id).cloned().unwrap_or_default();
         cx.spawn_in(window, async move |this, cx| {
             let sid = session.session_id.clone();
@@ -137,6 +130,22 @@ impl FileManager {
             });
         })
         .detach();
+    }
+
+    /// 要同步 `session` 了：正在同步时记进 `sync_again`，这一次完了接着同步（返回 None）；否则开始同步，返回这次要不要问。
+    /// 排着的正是这个会话的话一并算进这一次（点过徽标的照样问）：不清掉的话，后台同步途中往终端上拖了文件，
+    /// 后台同步完了为上传正式同步一次，用户在密码框里取消，完了排着的那次又对同一个会话来一遍，密码框又弹一次。
+    pub(super) fn begin_sync(&mut self, session: &FileSession, interactive: bool) -> Option<bool> {
+        if self.syncing {
+            // 记着，这一次完了接着同步（见 `take_sync_again`）。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，
+            // B 的终端是 root、文件管理却一直以登录用户跑；点「切到 root」赶上后台同步也没反应
+            let interactive = interactive || self.sync_again.as_ref().is_some_and(|(queued, asked)| queued.session_id == session.session_id && *asked);
+            self.sync_again = Some((session.clone(), interactive));
+            return None;
+        }
+        self.syncing = true;
+        let queued = self.sync_again.take_if(|(queued, _)| queued.session_id == session.session_id);
+        Some(interactive || queued.is_some_and(|(_, asked)| asked))
     }
 
     /// 同步途中又要的那一次：还是正在看的会话才同步（已经切走的不在背后弹它的密码框，切回来时会再同步）。
