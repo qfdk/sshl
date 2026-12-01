@@ -454,7 +454,8 @@ impl Workspace {
     }
 
     /// 系统叫 SSHL 打开文件夹（访达工具栏按钮、`open -a SSHL 目录`、拖到程序坞图标上）：每个目录开一个本机终端标签，
-    /// 切到终端页、窗口拿到前面。返回有没有要开的。对话框开着时也开（标签在框后面，焦点不动，见 `activate`）。
+    /// 切到终端页、窗口拿到前面。返回有没有要开的。对话框开着时也开（标签在框后面，焦点不动，见 `activate`）；
+    /// 文件管理自己的框（改权限、新建文件夹）只在文件管理页上，切到终端页时收掉（`FileManager::set_active`）。
     pub(crate) fn open_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let dirs = crate::open_request::take();
         if dirs.is_empty() {
@@ -790,6 +791,7 @@ impl Workspace {
         self.measure_latency(cx);
         self.fill_menu = None;
         self.top_panel = None;
+        let files_dialog = self.file_manager.read(cx).dialog_open();
         let file_session = self.session(connection_id).and_then(|s| {
             let session_id = s.view.read(cx).session_id()?.to_string();
             Some(FileSession { session_id, connection_id: s.connection_id.clone(), name: s.name.clone() })
@@ -818,6 +820,9 @@ impl Workspace {
             && let Some(session) = self.session(connection_id) {
                 let focus = session.view.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
+            } else if files_dialog && !self.file_manager.read(cx).dialog_open() {
+                // 文件管理的框跟着旧会话收掉了（焦点在框里）：交回内容区
+                self.refocus(window, cx);
             }
         cx.notify();
     }

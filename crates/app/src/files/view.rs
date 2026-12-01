@@ -361,7 +361,7 @@ impl FileManager {
         }
         self.active = active;
         if !active {
-            self.menu = None;
+            self.close_popups();
             cx.notify();
             return;
         }
@@ -380,6 +380,7 @@ impl FileManager {
             return;
         }
         self.session = session.clone();
+        self.close_popups();
         self.bookmark_list = false;
         self.reload_bookmarks();
         self.remote.request += 1;
@@ -411,6 +412,16 @@ impl FileManager {
             }
         }
         cx.notify();
+    }
+
+    /// 右键菜单、改权限 / 新建文件夹的框只属于打开它们的会话，也只在文件管理页上画：换会话、离开这一页就收掉。
+    /// 以前留着：切到终端页后框看不见却还算开着（快捷键都不动，焦点停在看不见的输入框里），
+    /// 切到另一台服务器的文件管理时它又冒出来，点确定改的是那台上的同名文件。
+    /// 焦点不在这里挪：工作区随后走 `refocus`（别的提示框开着时焦点留在那儿）。
+    fn close_popups(&mut self) {
+        self.menu = None;
+        self.permission = None;
+        self.new_folder = None;
     }
 
     /// 断开 / 失效后的远程空状态；带连接 id 时显示「重新连接」。
@@ -774,7 +785,7 @@ fn shift_range(files: &[FileEntry], anchor: &str, index: usize) -> HashSet<Strin
 mod tests {
     use gpui::{
         AppContext, Context, Entity, IntoElement, KeyBinding, KeyContext, Keymap, Keystroke, Modifiers, Render, TestAppContext,
-        VisualTestContext, Window, div,
+        VisualTestContext, Window, div, point, px,
     };
     use gpui_base::input::InputEvent;
 
@@ -989,6 +1000,57 @@ mod tests {
         assert_eq!(super::dialogs::new_folder_path("", "logs"), None);
         assert_eq!(super::dialogs::new_folder_path("/", "logs").as_deref(), Some("/logs"));
         assert_eq!(super::dialogs::new_folder_path("/srv", "logs").as_deref(), Some("/srv/logs"));
+    }
+
+    /// 改权限 / 新建文件夹的框和右键菜单只属于打开它们的会话和文件管理页：离开这一页（从访达开了本机终端）、换了会话就收掉，
+    /// 确定时用打开时记下的会话和目录。以前框只在文件管理页画，切走后看不见却还算开着（快捷键全不动、焦点停在看不见的
+    /// 输入框里）；切到服务器 B 的文件管理时它又冒出来，点确定改的是 B 上的 /var/www/html，新建文件夹建在 B 的当前目录里。
+    #[gpui::test]
+    fn dialogs_and_the_menu_belong_to_the_session_they_were_opened_on(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        let html = super::FileEntry {
+            name: "html".into(),
+            path: "/var/www/html".into(),
+            is_directory: true,
+            size: 0,
+            modified: None,
+            permissions: Some(0o755),
+            owner: None,
+        };
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.active = true;
+                files.session = Some(session("a"));
+                files.set_path(PaneKind::Remote, "/var/www".into(), window, cx);
+
+                // 访达的按钮：切到终端页
+                files.open_permissions(&html, window, cx);
+                files.open_menu(PaneKind::Remote, Some(html.clone()), point(px(10.), px(10.)), window, cx);
+                files.set_active(false, window, cx);
+                assert!(!files.dialog_open(), "离开文件管理页：框收掉");
+                assert!(files.menu.is_none());
+
+                // 换会话（换成没有会话：换到别的服务器要读那台的收藏，测试里不碰数据库）
+                files.active = true;
+                files.open_permissions(&html, window, cx);
+                files.open_new_folder(window, cx);
+                files.open_menu(PaneKind::Remote, None, point(px(10.), px(10.)), window, cx);
+                files.set_session(None, window, cx);
+                assert!(!files.dialog_open(), "换了会话：框收掉");
+                assert!(files.menu.is_none(), "换了会话：右键菜单收掉");
+
+                // 新建文件夹建在打开框时的会话和目录里：框开着时文件管理跟着终端去了别处、换了会话也一样
+                files.session = Some(session("a"));
+                files.set_path(PaneKind::Remote, "/var/www".into(), window, cx);
+                files.open_new_folder(window, cx);
+                files.session = Some(session("b"));
+                files.set_path(PaneKind::Remote, "/var/log".into(), window, cx);
+                let input = files.new_folder.as_ref().map(|dialog| dialog.input.clone()).unwrap();
+                input.update(cx, |input, cx| input.set_value("backup", window, cx));
+                assert_eq!(files.take_new_folder(window, cx), Some(("a".to_string(), "/var/www/backup".to_string())));
+                assert!(!files.dialog_open());
+            })
+        });
     }
 
     /// 身份同步途中又要同步：记着，这一次完了接着同步正在看的那个会话。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，

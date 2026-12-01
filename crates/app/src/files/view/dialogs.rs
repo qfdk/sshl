@@ -8,6 +8,8 @@ use super::*;
 pub(super) struct PermissionDialog {
     /// 整个框：Tab 出不去的范围。
     focus: FocusHandle,
+    /// 打开时的会话：改的是它上面的 `path`。框只属于这个会话，换了会话就收掉（`close_popups`）。
+    session_id: String,
     path: String,
     value: String,
     checks: [bool; 9],
@@ -17,7 +19,10 @@ pub(super) struct PermissionDialog {
 
 pub(super) struct NewFolderDialog {
     focus: FocusHandle,
-    input: Entity<InputState>,
+    /// 打开时的会话和远程目录：建在这里。框开着时文件管理可能跟着终端换了目录，不看那时的当前目录。
+    session_id: String,
+    directory: String,
+    pub(super) input: Entity<InputState>,
     _subscription: Subscription,
 }
 
@@ -28,9 +33,7 @@ pub(super) fn new_folder_path(directory: &str, name: &str) -> Option<String> {
 
 impl FileManager {
     pub(super) fn open_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
-            return;
-        }
+        let Some(session_id) = self.session_id() else { return };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("请输入文件夹名称")));
         let focus = input.read(cx).focus_handle(cx);
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
@@ -38,39 +41,56 @@ impl FileManager {
                 this.create_folder(window, cx);
             }
         });
-        self.new_folder = Some(NewFolderDialog { focus: cx.focus_handle(), input, _subscription: subscription });
+        self.new_folder = Some(NewFolderDialog {
+            focus: cx.focus_handle(),
+            session_id,
+            directory: self.remote.path.clone(),
+            input,
+            _subscription: subscription,
+        });
         window.focus(&focus, cx);
         cx.notify();
     }
 
     pub(super) fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.new_folder.take() else { return };
-        let name = dialog.input.read(cx).value().trim().to_string();
-        window.focus(&self.focus, cx);
-        cx.notify();
-        if name.is_empty() {
-            return;
-        }
-        if name.contains('/') || name.contains('\\') {
-            prompts::alert_later(window, cx, Options::new(tr!("无法新建文件夹")).message(tr!("文件夹名称不能包含斜杠。")));
-            return;
-        }
-        let Some(session_id) = self.session_id() else { return };
-        let Some(full) = new_folder_path(&self.remote.path, &name) else { return };
-        let created = backend::spawn(async move { sftp::file_create_remote_directory(&backend::get().state, session_id, full).await });
+        let Some((session_id, full)) = self.take_new_folder(window, cx) else { return };
+        let target = session_id.clone();
+        let created = backend::spawn(async move { sftp::file_create_remote_directory(&backend::get().state, target, full).await });
         cx.spawn_in(window, async move |this, cx| match Outcome::from_result(created.await) {
             Outcome::Failed(error) => alert(cx, tr!("新建文件夹失败"), error),
             _ => {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.invalidate(PaneKind::Remote);
-                    this.refresh_list(PaneKind::Remote, window, cx);
-                });
+                let _ = this.update_in(cx, |this, window, cx| this.refresh_after_change(&session_id, window, cx));
             }
         })
         .detach();
     }
 
+    /// 收掉新建文件夹的框，返回要建的（会话, 完整路径）：都是打开框时记下的。名字不行就提示、不建。
+    pub(super) fn take_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(String, String)> {
+        let dialog = self.new_folder.take()?;
+        let name = dialog.input.read(cx).value().trim().to_string();
+        window.focus(&self.focus, cx);
+        cx.notify();
+        if name.is_empty() {
+            return None;
+        }
+        if name.contains('/') || name.contains('\\') {
+            prompts::alert_later(window, cx, Options::new(tr!("无法新建文件夹")).message(tr!("文件夹名称不能包含斜杠。")));
+            return None;
+        }
+        Some((dialog.session_id, new_folder_path(&dialog.directory, &name)?))
+    }
+
+    /// 远程改动做完了：还在看那个会话就重新列一遍（做的工夫换了会话的话，眼前这个会话的列表不用动）。
+    fn refresh_after_change(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_id().as_deref() == Some(session_id) {
+            self.invalidate(PaneKind::Remote);
+            self.refresh_list(PaneKind::Remote, window, cx);
+        }
+    }
+
     pub(super) fn open_permissions(&mut self, entry: &FileEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.session_id() else { return };
         let value = format_permissions(entry.permissions);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value.clone()));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| {
@@ -88,6 +108,7 @@ impl FileManager {
         });
         self.permission = Some(PermissionDialog {
             focus: cx.focus_handle(),
+            session_id,
             path: entry.path.clone(),
             checks: permissions_to_checks(&value),
             value,
@@ -127,20 +148,22 @@ impl FileManager {
 
     pub(super) fn apply_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = &self.permission else { return };
-        let Some(session_id) = self.session_id() else { return };
         if !valid_octal(&dialog.value) {
             return;
         }
         let mode = u32::from_str_radix(&dialog.value, 8).unwrap_or(0o755);
-        let path = dialog.path.clone();
-        let changed = backend::spawn(async move { sftp::file_change_permissions(&backend::get().state, session_id, path, mode).await });
+        let (session_id, path, input) = (dialog.session_id.clone(), dialog.path.clone(), dialog.input.clone());
+        let target = session_id.clone();
+        let changed = backend::spawn(async move { sftp::file_change_permissions(&backend::get().state, target, path, mode).await });
         cx.spawn_in(window, async move |this, cx| match Outcome::from_result(changed.await) {
             Outcome::Failed(error) => alert(cx, tr!("修改权限失败"), error),
             _ => {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.close_permissions(window, cx);
-                    this.invalidate(PaneKind::Remote);
-                    this.refresh_list(PaneKind::Remote, window, cx);
+                    // 改的工夫换了会话：框已经收掉了，眼前开着的（可能是别的会话又开的）不动，焦点也不动
+                    if this.permission.as_ref().is_some_and(|dialog| dialog.input == input) {
+                        this.close_permissions(window, cx);
+                    }
+                    this.refresh_after_change(&session_id, window, cx);
                 });
             }
         })
