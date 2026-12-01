@@ -1380,6 +1380,9 @@ impl<S, D> DirPlan<S, D> {
 /// 上传前遍历本地目录。整棵树在一个阻塞任务里用 std::fs 走完（tokio::fs 每条元数据都各起一次
 /// spawn_blocking）；目录判断用 DirEntry 的类型（不跟随符号链接，多数文件系统不用额外 stat），
 /// 只对文件取大小，跟随符号链接取目标的，与实际传输的字节数一致。
+/// 只传普通文件（下载同样，见 [`list_remote_dir`]）：指向文件的链接传它指向的内容；指向目录的链接（pnpm 的 node_modules、
+/// 框架包里的 Versions/Current）、坏链接、命名管道、套接字跳过——以前读目录报 EISDIR、打开坏链接报错，整个上传失败，
+/// 打开命名管道则一直等写的人，上传卡死。
 async fn scan_local(local: PathBuf, remote: String) -> AppResult<DirPlan<PathBuf, String>> {
     tokio::task::spawn_blocking(move || {
         let mut plan = DirPlan { dirs: vec![vec![remote.clone()]], files: Vec::new() };
@@ -1393,9 +1396,8 @@ async fn scan_local(local: PathBuf, remote: String) -> AppResult<DirPlan<PathBuf
                     let (child_local, child_remote) = (entry.path(), join_remote(dir_remote, &name));
                     if entry.file_type()?.is_dir() {
                         next.push((child_local, child_remote));
-                    } else {
-                        let size = std::fs::metadata(&child_local).map(|m| m.len()).unwrap_or(0);
-                        plan.files.push((child_local, child_remote, size));
+                    } else if let Some(meta) = std::fs::metadata(&child_local).ok().filter(|meta| meta.is_file()) {
+                        plan.files.push((child_local, child_remote, meta.len()));
                     }
                 }
             }
@@ -1416,13 +1418,30 @@ fn plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
-/// 列一个远端目录：(名称, 是否目录, 字节数, 权限位)，供 scan_remote 用。
+/// 列一个远端目录：(名称, 是否目录, 字节数, 权限位)，供 scan_remote 用。同上传（[`scan_local`]）只要目录和普通文件：
+/// 指向文件的符号链接按它指向的文件算（大小、权限都是那个文件的）；指向目录的链接（`lib64 -> lib`、`current -> releases/…`，
+/// 跟进去可能绕回上层）、坏链接、命名管道、套接字、设备不列——以前当成文件去下：读目录报错、打不开坏链接，整个下载失败；
+/// 打开命名管道时 sftp-server 一直等写的人，整条 SFTP 会话卡住。
 async fn list_remote_dir(sftp: &SftpSession, dir: String) -> AppResult<Vec<(String, bool, u64, Option<u32>)>> {
+    const TYPE: u32 = 0o170000;
     let entries = sftp.read_dir(&dir).await
         .map_err(|e| AppError::Sftp(format!("read_dir {dir}: {e}")))?;
-    Ok(entries.into_iter().map(|e| {
-        let meta = e.metadata();
-        (e.file_name(), meta.is_dir(), meta.size.unwrap_or(0), meta.permissions)
+    let listed: Vec<(String, String, Metadata)> = entries.into_iter().map(|e| {
+        let name = e.file_name();
+        let full = join_remote(&dir, &name);
+        (name, full, e.metadata())
+    }).collect();
+    let links: Vec<bool> = listed.iter().map(|(_, _, meta)| meta.permissions.is_some_and(|mode| mode & TYPE == 0o120000)).collect();
+    let resolved = follow_symlinks(listed, |full| async move { sftp.metadata(full).await.ok() }).await;
+    Ok(resolved.into_iter().zip(links).filter_map(|((name, _, meta), link)| {
+        let is_dir = match meta.permissions.map(|mode| mode & TYPE) {
+            // 不给类型的服务器：照旧按文件下
+            None => false,
+            Some(0o040000) if !link => true,
+            Some(0o100000) => false,
+            _ => return None,
+        };
+        Some((name, is_dir, meta.size.unwrap_or(0), meta.permissions))
     }).collect())
 }
 
@@ -3084,15 +3103,14 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real/data.bin"), root.join("link-file")).unwrap();
 
         let plan = scan_local(root.clone(), "/r".to_string()).await;
-        let dir_size = std::fs::metadata(root.join("real")).unwrap().len();
         std::fs::remove_dir_all(&root).unwrap();
         let plan = plan.unwrap();
 
-        // 目录判断不跟随符号链接：指向目录的链接不展开、按文件列出；文件大小跟随链接取目标的。
+        // 目录判断不跟随符号链接：指向目录的链接不展开、也不当文件传（读它只会报 EISDIR）；文件大小跟随链接取目标的。
         assert_eq!(plan.dirs, [vec!["/r"], vec!["/r/real"], vec!["/r/real/inner"]]);
         let mut files: Vec<(&str, u64)> = plan.files.iter().map(|(_, r, s)| (r.as_str(), *s)).collect();
         files.sort();
-        assert_eq!(files, [("/r/link-dir", dir_size), ("/r/link-file", 6), ("/r/real/data.bin", 6)]);
+        assert_eq!(files, [("/r/link-file", 6), ("/r/real/data.bin", 6)]);
     }
 
     #[tokio::test]
@@ -4656,7 +4674,7 @@ mod tests {
     /// 本机自带的 OpenSSH sftp-server（macOS 的 /usr/libexec/sftp-server）经管道接上：真实的服务端、真实的文件系统，
     /// 不要 Docker。测符号链接、权限这类要看服务端真实行为的。找不到 sftp-server 的机器上这些测试直接跳过。
     mod local_server {
-        use super::super::create_remote_dir_all;
+        use super::super::{create_remote_dir_all, download_tree, upload_tree};
         use russh_sftp::client::SftpSession;
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -4711,6 +4729,88 @@ mod tests {
                 assert!(err.to_string().to_lowercase().contains("permission"), "{err}");
                 assert!(!locked.join("new").exists());
             }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// 一个目录里放上各种不是普通文件的东西：指向文件的链接（传它指向的内容）、指向目录的链接、坏链接、命名管道。
+        fn odd_tree(root: &Path) {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+            std::fs::write(root.join("sub/b.txt"), b"beta").unwrap();
+            std::os::unix::fs::symlink("a.txt", root.join("link-file")).unwrap();
+            std::os::unix::fs::symlink("sub", root.join("link-dir")).unwrap();
+            // 指回自己上一层：跟进去的话没完没了
+            std::os::unix::fs::symlink("..", root.join("sub/up")).unwrap();
+            std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+            let fifo = std::ffi::CString::new(text(&root.join("fifo"))).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        }
+
+        /// 传完的目录里有什么：(相对路径, 内容)，只有普通文件和目录（目录内容为空）。
+        fn contents(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                    let meta = std::fs::symlink_metadata(&path).unwrap();
+                    if meta.is_dir() {
+                        out.push((name, None));
+                        stack.push(path);
+                    } else {
+                        assert!(meta.is_file(), "{name} 不是普通文件");
+                        out.push((name, Some(std::fs::read(&path).unwrap())));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        /// 最多等 5 秒。卡在打开命名管道上（读的一方一直等写的人）时，自己当一回写的人放开它再报超时：
+        /// 不然卡住的阻塞线程让测试的运行时一直退不出去。
+        async fn bounded<T>(fifo: &Path, transfer: impl std::future::Future<Output = T>) -> Result<T, tokio::time::error::Elapsed> {
+            let done = tokio::time::timeout(std::time::Duration::from_secs(5), transfer).await;
+            if done.is_err() {
+                let writer = std::fs::OpenOptions::new().read(true).write(true).open(fifo).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                drop(writer);
+            }
+            done
+        }
+
+        fn expected() -> Vec<(String, Option<Vec<u8>>)> {
+            vec![
+                ("a.txt".into(), Some(b"alpha".to_vec())),
+                ("link-file".into(), Some(b"alpha".to_vec())),
+                ("sub".into(), None),
+                ("sub/b.txt".into(), Some(b"beta".to_vec())),
+            ]
+        }
+
+        /// 下载的文件夹里有指向目录的链接、坏链接、命名管道：普通文件（含链接指向的文件）照下，别的跳过，
+        /// 不是整个下载失败（读目录报 EISDIR、打不开坏链接）或卡住（服务端打开管道一直等写的人）。
+        #[tokio::test]
+        async fn downloading_a_folder_skips_what_is_not_a_regular_file() {
+            let Some((sftp, _server)) = serve().await else { return };
+            let root = temp_dir("download-odd");
+            odd_tree(&root.join("src"));
+            let done = bounded(&root.join("src/fifo"), download_tree(&sftp, &text(&root.join("src")), &text(&root.join("dst")), |_| {})).await;
+            done.expect("下载卡住了").expect("下载失败");
+            assert_eq!(contents(&root.join("dst")), expected());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// 上传的文件夹里有同样的东西：同下载，普通文件（含链接指向的文件）照传，别的跳过。
+        #[tokio::test]
+        async fn uploading_a_folder_skips_what_is_not_a_regular_file() {
+            let Some((sftp, _server)) = serve().await else { return };
+            let root = temp_dir("upload-odd");
+            odd_tree(&root.join("src"));
+            let done = bounded(&root.join("src/fifo"), upload_tree(&sftp, &text(&root.join("src")), &text(&root.join("dst")), |_| {})).await;
+            done.expect("上传卡住了").expect("上传失败");
+            assert_eq!(contents(&root.join("dst")), expected());
             std::fs::remove_dir_all(&root).unwrap();
         }
     }
