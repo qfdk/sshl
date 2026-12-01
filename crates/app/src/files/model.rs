@@ -128,7 +128,7 @@ pub fn is_root_path(path: &str, kind: PaneKind) -> bool {
     match kind {
         PaneKind::Remote => normalize_remote_path(path) == "/",
         PaneKind::Local => {
-            path == "/" || is_drive(path) || (path.len() == 3 && is_drive(&path[..2]) && path.ends_with(['/', '\\']))
+            path == "/" || is_drive(path) || (path.len() == 3 && path.get(..2).is_some_and(is_drive) && path.ends_with(['/', '\\']))
         }
     }
 }
@@ -413,6 +413,14 @@ mod tests {
         assert!(is_root_path("/", PaneKind::Local));
         assert!(is_root_path("C:\\", PaneKind::Local));
         assert!(!is_root_path("/Users", PaneKind::Local));
+    }
+
+    /// 本地地址栏敲「/é」「/я」这种根下一个两字节字的路径回车：以前按字节切前两个字节，切在字中间，整个程序崩掉。
+    #[test]
+    fn a_short_non_ascii_local_path_is_not_cut_in_the_middle() {
+        for path in ["/é", "/я", "/α", "é/"] {
+            assert!(!is_root_path(path, PaneKind::Local), "{path}");
+        }
     }
 
     #[test]
