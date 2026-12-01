@@ -611,6 +611,12 @@ impl TerminalView {
             }
             return;
         }
+        if let Some(text) = keys::word_motion(&event.keystroke) {
+            self.input(Input::Text(text.into()));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if let Some(input) = keys::encode(&event.keystroke, event.is_held) {
             self.input(Input::Key(input));
             cx.stop_propagation();

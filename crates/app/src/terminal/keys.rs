@@ -54,6 +54,20 @@ pub fn encode(keystroke: &Keystroke, repeat: bool) -> Option<KeyInput> {
     })
 }
 
+/// 不经编码器、直接发原样字节的按键：⌥← / ⌥→ 按单词移动，发 ESC b / ESC f（同 Ghostty 在 macOS 上的默认键位、系统终端；
+/// Kitty 键盘协议开着也一样）。编码器会编成 `CSI 1;3D`，服务器上的 bash 不认，命令行里打出一串「;3D」。
+pub fn word_motion(keystroke: &Keystroke) -> Option<&'static str> {
+    let m = &keystroke.modifiers;
+    if !m.alt || m.control || m.shift || m.platform || m.function {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "left" => Some("\x1bb"),
+        "right" => Some("\x1bf"),
+        _ => None,
+    }
+}
+
 /// GPUI 的按键名 → (物理键, 不按 Shift 时这个键打出的字符；非字符键为 '\0')。
 fn physical_key(name: &str) -> Option<(Key, char)> {
     let named = match name {
@@ -254,5 +268,20 @@ mod tests {
         assert_eq!(bytes(stroke("?", None, Modifiers::control())), [0x7f]);
         // 不按 Ctrl 的 Shift 标点还是文字，走输入法
         assert!(encode(&stroke("_", Some("_"), Modifiers::none()), false).is_none());
+    }
+
+    /// ⌥← / ⌥→ 按单词移动，同 Ghostty 在 macOS 上的默认键位和系统终端：发 ESC b / ESC f（bash、zsh、fish、Claude Code 都认）。
+    /// 编码成 `CSI 1;3D` 的话服务器上的 bash 不认，命令行里打出一串「;3D」。
+    #[test]
+    fn option_arrows_move_by_word() {
+        let option = Modifiers { alt: true, ..Modifiers::none() };
+        assert_eq!(word_motion(&stroke("left", None, option)), Some("\x1bb"));
+        assert_eq!(word_motion(&stroke("right", None, option)), Some("\x1bf"));
+        // 别的组合照常交给编码器
+        assert_eq!(word_motion(&stroke("left", None, Modifiers::none())), None);
+        assert_eq!(word_motion(&stroke("up", None, option)), None);
+        assert_eq!(word_motion(&stroke("left", None, Modifiers { shift: true, ..option })), None);
+        assert_eq!(word_motion(&stroke("left", None, Modifiers { control: true, ..option })), None);
+        assert_eq!(bytes(stroke("left", None, Modifiers { shift: true, ..option })), b"\x1b[1;4D");
     }
 }
