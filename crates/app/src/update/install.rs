@@ -312,7 +312,9 @@ fn replace(current: &Path, new: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&staged);
         return Err(failed(&error));
     }
-    let _ = std::fs::remove_dir_all(&old);
+    if let Err(error) = std::fs::remove_dir_all(&old) {
+        tracing::warn!("old app left at {}: {error}", old.display());
+    }
     Ok(())
 }
 
@@ -359,16 +361,21 @@ fn finder_info(path: &Path) -> Option<[u8; 32]> {
 
 /// 同 [`replace`]，在系统的授权框里以管理员身份做。点了取消算失败（没有换）。
 fn replace_as_admin(current: &Path, new: &Path, staged: &Path, old: &Path) -> Result<(), String> {
-    let q = crate::launchers::shell_quote;
-    let (current, new, staged, old) = (q(current), q(new), q(staged), q(old));
-    let script = format!(
-        "/usr/bin/ditto {new} {staged} && /bin/mv {current} {old} && {{ /bin/mv {staged} {current} || {{ /bin/mv {old} {current}; /bin/rm -rf {staged}; exit 1; }}; }} && /bin/rm -rf {old}"
-    );
-    match crate::launchers::as_admin(&script) {
+    match crate::launchers::as_admin(&admin_script(current, new, staged, old)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(tr!("没有输入管理员密码，没有安装").into()),
         Err(error) => Err(tr!("换不掉 SSHL.app：{}", error)),
     }
+}
+
+/// 授权框里跑的那段 sh：拷新的、让开旧的，任何一步不成就删掉拷了一半的新包；换上之后删旧包没删掉不算失败（新的已经就位）。
+fn admin_script(current: &Path, new: &Path, staged: &Path, old: &Path) -> String {
+    let q = crate::launchers::shell_quote;
+    let (current, new, staged, old) = (q(current), q(new), q(staged), q(old));
+    format!(
+        "{{ /usr/bin/ditto {new} {staged} && /bin/mv {current} {old}; }} || {{ /bin/rm -rf {staged}; exit 1; }}; \
+/bin/mv {staged} {current} || {{ /bin/mv {old} {current}; /bin/rm -rf {staged}; exit 1; }}; /bin/rm -rf {old} || true"
+    )
 }
 
 /// 退出后打开新版：一个脱离 SSHL 的小脚本等这个进程退出（最多 30 秒）再 `open`。开着测试口时只记日志、不打开（同点链接）。
@@ -488,6 +495,36 @@ drwxr-xr-x  2.1 unx        0 bx stor 26-Nov-25 09:28 SSHL.app/Contents/\n\
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 新包拷到一半失败（这里是有个文件读不了）：两条路（自己换、授权框里换）都不在 SSHL.app 旁边留下拷了一半的隐藏目录，原来的不动。
+    #[test]
+    fn a_copy_that_fails_halfway_leaves_nothing_behind() {
+        let dir = scratch("half-copy");
+        let current = dir.join("Applications/SSHL.app");
+        let new = dir.join("cache/new/SSHL.app");
+        fake_app(&current, "old");
+        fake_app(&new, "new");
+        let secret = new.join("Contents/Resources/secret");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let left = || -> Vec<_> { std::fs::read_dir(dir.join("Applications")).unwrap().map(|entry| entry.unwrap().file_name()).collect() };
+
+        assert!(replace(&current, &new).is_err());
+        assert_eq!(left(), ["SSHL.app"]);
+
+        let (staged, old) = (dir.join("Applications/.SSHL.app.update-1"), dir.join("Applications/.SSHL.app.old-1"));
+        let status = Command::new("/bin/sh").arg("-c").arg(admin_script(&current, &new, &staged, &old)).status().unwrap();
+        assert!(!status.success());
+        assert_eq!(left(), ["SSHL.app"], "授权框里那条也不留");
+        assert_eq!(std::fs::read_to_string(current.join("Contents/MacOS/sshl")).unwrap(), "old");
+
+        std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let status = Command::new("/bin/sh").arg("-c").arg(admin_script(&current, &new, &staged, &old)).status().unwrap();
+        assert!(status.success());
+        assert_eq!(left(), ["SSHL.app"]);
+        assert_eq!(std::fs::read_to_string(current.join("Contents/MacOS/sshl")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 点了取消：curl 被杀掉，什么都不留。
     #[test]
