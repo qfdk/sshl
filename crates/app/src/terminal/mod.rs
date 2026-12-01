@@ -1,4 +1,5 @@
 mod blocks;
+mod box_drawing;
 pub mod engine;
 pub mod frame;
 mod gnu_screen;

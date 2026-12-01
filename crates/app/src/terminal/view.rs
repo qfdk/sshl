@@ -12,7 +12,7 @@ use futures::channel::oneshot;
 use gpui::{
     AccessibleAction, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, DispatchPhase, Element, ElementId, ElementInputHandler,
     DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton,
+    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton, PathBuilder,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
     Role, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
     fill, font, point, prelude::FluentBuilder, px, quad, relative, size,
@@ -25,6 +25,7 @@ use sshl_core::local_shell::{self, LocalOptions, LocalShell};
 use sshl_core::ssh::{self, ConnectionDetails, ShellHandle, TerminalSink};
 
 use super::blocks::{self, Block};
+use super::box_drawing::{self, BoxChar};
 use super::engine::{self, GridSize, Input, MouseAction, MouseInput, TerminalHandle};
 use super::frame::{Frame, Link, LinkClick, MatchSpan, Rgb, SearchInfo, flags, link_at, link_click, openable};
 use super::keys;
@@ -1411,15 +1412,15 @@ impl Element for TerminalElement {
                 }
                 let start = x;
                 let matched = highlighted(row_spans, start);
-                // 方块字符自己画（字体画的拼起来有缝）；下划线、删除线照旧交给文字排版画在上面
-                if let Some(block) = cell.extra.is_none().then(|| blocks::block(cell.ch)).flatten() {
+                // 方块字符、框线自己画（字体画的拼起来有缝、叠着的地方暗淡色亮一截）；下划线、删除线照旧交给文字排版画在上面
+                if let Some(drawn) = hand_drawn(cell) {
                     let width = if cell.has(flags::WIDE) { 2 } else { 1 };
                     let mut run = text_run(cell, 1, &fonts);
                     if matched {
                         run.color = hsla(theme::term::SEARCH_FG);
                     }
                     let bounds = Bounds::from_corners(point(cell_x(start), cell_y(y)), point(cell_x(start + width), cell_y(y + 1)));
-                    paint_block(window, block, bounds, run.color, m.scale);
+                    paint_hand_drawn(window, drawn, bounds, run.color, m);
                     if decorated {
                         let line = window.text_system().shape_line(" ".into(), m.font_size, &[run], Some(bounds.size.width));
                         let _ = line.paint(bounds.origin, m.line_height, TextAlign::Left, None, window, cx);
@@ -1441,7 +1442,7 @@ impl Element for TerminalElement {
                         let next = &cells[x];
                         if next.flags & (flags::WIDE | flags::SPACER | flags::INVISIBLE) != 0
                             || next.extra.is_some()
-                            || blocks::block(next.ch).is_some()
+                            || hand_drawn(next).is_some()
                             || !same_style(cell, next)
                             || highlighted(row_spans, x) != matched
                         {
@@ -1498,8 +1499,8 @@ impl Element for TerminalElement {
                         window.paint_quad(fill(cell_bounds, color));
                         if let Some(cell) = frame.rows.get(usize::from(cursor.y)).and_then(|row| row.cells.get(usize::from(cursor.x)))
                             && (cell.ch != ' ' || cell.extra.is_some()) {
-                                if let Some(block) = cell.extra.is_none().then(|| blocks::block(cell.ch)).flatten() {
-                                    paint_block(window, block, cell_bounds, hsla(cursor.text_color), m.scale);
+                                if let Some(drawn) = hand_drawn(cell) {
+                                    paint_hand_drawn(window, drawn, cell_bounds, hsla(cursor.text_color), m);
                                 } else {
                                     let mut text = cell.ch.to_string();
                                     if let Some(extra) = &cell.extra {
@@ -1574,6 +1575,52 @@ const STYLE_FLAGS: u16 = flags::BOLD
 
 fn same_style(a: &super::frame::Cell, b: &super::frame::Cell) -> bool {
     a.fg == b.fg && (a.flags & STYLE_FLAGS) == (b.flags & STYLE_FLAGS)
+}
+
+/// 不交给字体、按格子自己画的字符：方块（`blocks`）和框线（`box_drawing`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HandDrawn {
+    Block(Block),
+    Box(BoxChar),
+}
+
+fn hand_drawn(cell: &super::frame::Cell) -> Option<HandDrawn> {
+    if cell.extra.is_some() {
+        return None;
+    }
+    blocks::block(cell.ch).map(HandDrawn::Block).or_else(|| box_drawing::box_char(cell.ch).map(HandDrawn::Box))
+}
+
+fn paint_hand_drawn(window: &mut Window, drawn: HandDrawn, cell: Bounds<Pixels>, color: Hsla, m: &Metrics) {
+    match drawn {
+        HandDrawn::Block(block) => paint_block(window, block, cell, color, m.scale),
+        HandDrawn::Box(ch) => paint_box(window, ch.shape(cell, m.scale, box_drawing::light_px(m.font_size, m.scale)), color),
+    }
+}
+
+/// 框线（见 `box_drawing`）：直线涂矩形，圆角描一条（直线 + 四分之一圆 + 直线）。
+fn paint_box(window: &mut Window, shape: box_drawing::Shape, color: Hsla) {
+    match shape {
+        box_drawing::Shape::Rects(rects) => {
+            for bounds in rects {
+                window.paint_quad(fill(bounds, color));
+            }
+        }
+        box_drawing::Shape::Arc { from, arc_start, arc_end, to, radius, sweep, width } => {
+            let mut path = PathBuilder::stroke(width);
+            path.move_to(from);
+            if arc_start != from {
+                path.line_to(arc_start);
+            }
+            path.arc_to(point(radius, radius), px(0.), false, sweep, arc_end);
+            if to != arc_end {
+                path.line_to(to);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
 }
 
 /// 方块字符（见 `blocks`）：在 `cell` 里涂几个矩形，░ ▒ ▓ 再乘上各自的透明度。
@@ -1980,6 +2027,20 @@ mod tests {
                 frames.recv_timeout(Duration::from_secs(5)).expect("出帧");
             }
         }
+    }
+
+    /// 方块字符和单线框线自己画，双线、带组合字符的、普通字交给字体（框线的画法见 `box_drawing`）。
+    #[test]
+    fn box_lines_and_blocks_are_drawn_by_hand() {
+        let cell = |ch: char, extra: Option<&str>| super::super::frame::Cell { ch, extra: extra.map(Into::into), fg: Rgb::default(), bg: None, base_bg: None, flags: 0 };
+        for ch in ['─', '│', '╭', '┼', '┄', '╴'] {
+            assert!(matches!(hand_drawn(&cell(ch, None)), Some(HandDrawn::Box(_))), "{ch}");
+        }
+        assert!(matches!(hand_drawn(&cell('█', None)), Some(HandDrawn::Block(_))));
+        for ch in ['═', '╔', '╱', 'a'] {
+            assert_eq!(hand_drawn(&cell(ch, None)), None, "{ch}");
+        }
+        assert_eq!(hand_drawn(&cell('─', Some("\u{301}"))), None, "带组合字符的交给字体");
     }
 
     /// ⌘V：有文字贴文字；没文字但有图片 = 一次空粘贴（程序自己去读图）；什么都没有就不发。
