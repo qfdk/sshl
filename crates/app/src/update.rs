@@ -304,15 +304,7 @@ fn announce(release: Release, tabs: usize, window: &mut Window, cx: &mut App) {
     let installable = can_install(&release);
     let options = if installable {
         // 开着标签时同 ⌘Q 的确认说清楚：点了就不再问第二次
-        let message = match tabs {
-            0 => tr!("你现在用的是 v{}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL。", current_version()),
-            tabs => tr!(
-                "你现在用的是 v{0}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL；开着的 {1} 个标签会关闭，连着的会话会断开。",
-                current_version(),
-                tabs
-            ),
-        };
-        Options::new(tr!("SSHL {} 发布了", release.tag)).message(message).confirm(tr!("更新并重启"))
+        Options::new(tr!("SSHL {} 发布了", release.tag)).message(restart_message(tabs)).confirm(tr!("更新并重启"))
     } else {
         Options::new(tr!("SSHL {} 发布了", release.tag))
             .message(tr!("你现在用的是 v{}。到 GitHub 下载新版本，替换「应用程序」里的 SSHL 就行。", current_version()))
@@ -334,10 +326,45 @@ fn announce(release: Release, tabs: usize, window: &mut Window, cx: &mut App) {
     .detach();
 }
 
+/// 「更新并重启」会做什么；开着标签时同 ⌘Q 的确认，说清楚会关掉几个、会话会断开。
+fn restart_message(tabs: usize) -> String {
+    match tabs {
+        0 => tr!("你现在用的是 v{}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL。", current_version()),
+        tabs => tr!(
+            "你现在用的是 v{0}。「更新并重启」会下载新版本、换掉 SSHL.app，再重新打开 SSHL；开着的 {1} 个标签会关闭，连着的会话会断开。",
+            current_version(),
+            tabs
+        ),
+    }
+}
+
+/// 点了「更新并重启」要不要先问：会退出重开（能自己更新）而且开着标签。没开标签、只是去发布页下载，都不会丢东西。
+fn asks_before_restart(tabs: usize, installable: bool) -> bool {
+    installable && tabs > 0
+}
+
+/// 设置 →「关于」的更新那一段点了「更新并重启」：开着标签时先问一句（同新版本的提示框，说清楚会关掉几个标签），
+/// 不然直接更新。以前直接开始，换好包就退出，开着的会话不声不响全断了。
+pub fn install_asking(release: Release, window: &mut Window, cx: &mut App) {
+    let tabs = crate::workspace::tab_count(window, cx);
+    if !asks_before_restart(tabs, can_install(&release)) {
+        return install(release, window, cx);
+    }
+    let options = Options::new(tr!("SSHL {} 发布了", release.tag)).message(restart_message(tabs)).confirm(tr!("更新并重启"));
+    let answer = prompts::confirm(window, cx, options);
+    let window_handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        if answer.await.unwrap_or(false) {
+            let _ = window_handle.update(cx, |_, window, cx| install(release, window, cx));
+        }
+    })
+    .detach();
+}
+
 /// 「更新并重启」：进度框里下载、核对、换掉 SSHL.app（`install::run`，在单独的线程上），成功就退出、由小脚本打开新版
 /// （开着的会话随之断开，提示框里说过了）。取消、失败都不动现在的 SSHL；失败时说原因，可以去发布页下载。
 /// 自己更新不了时直接打开发布页。
-pub fn install(release: Release, window: &mut Window, cx: &mut App) {
+fn install(release: Release, window: &mut Window, cx: &mut App) {
     let (Some(asset), Some(target)) = (release.asset.clone(), install::self_updatable()) else {
         cx.open_url(&release.url);
         return;
@@ -492,6 +519,17 @@ mod tests {
         assert!(!worth_announcing(&release("v0.7.6"), "0.7.5", "v0.7.6"));
         assert!(worth_announcing(&release("v0.7.7"), "0.7.5", "v0.7.6"));
         assert!(!worth_announcing(&release("v0.7.5"), "0.7.5", ""));
+    }
+
+    /// 设置 →「关于」里点「更新并重启」：开着标签时先问（换好包就退出，会话全断），同新版本提示框的说法；
+    /// 没开标签、或者只是去发布页下载（不退出），直接做。
+    #[test]
+    fn restarting_to_update_asks_first_when_tabs_are_open() {
+        assert!(asks_before_restart(3, true));
+        assert!(!asks_before_restart(0, true), "没开标签：直接更新");
+        assert!(!asks_before_restart(3, false), "只是打开发布页：不退出，不用问");
+        assert!(restart_message(3).contains("开着的 3 个标签会关闭"));
+        assert!(!restart_message(0).contains("标签"));
     }
 
     /// GitHub 接口的返回（截取有用的几项）：只认正式版、认得出的版本号、这个仓库的发布页。

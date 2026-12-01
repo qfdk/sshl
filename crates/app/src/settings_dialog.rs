@@ -1165,11 +1165,11 @@ impl SettingsDialog {
                 Some((Icon::RefreshCw, tr!("再检查一次").into())),
             )
             .on_click(check),
-            // 能自己更新就「更新并重启」（同提示框，见 update::install），不能就去发布页
+            // 能自己更新就「更新并重启」（开着标签时先问，同提示框，见 update::install_asking），不能就去发布页
             (false, Some(update::Outcome::Newer(release))) => {
                 let label = if update::can_install(&release) { tr!("更新并重启") } else { tr!("前往下载") };
                 segment("about-update", ui::WARNING, Icon::Download, tr!("更新").into(), release.tag.clone().into(), Some((Icon::Download, label.into())))
-                    .on_click(move |_, window, cx| update::install(release.clone(), window, cx))
+                    .on_click(move |_, window, cx| update::install_asking(release.clone(), window, cx))
             }
             (false, Some(update::Outcome::Failed(error))) => segment(
                 "about-update",
