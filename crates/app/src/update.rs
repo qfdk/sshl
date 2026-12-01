@@ -11,7 +11,8 @@
 //! （终端里正敲着命令、输着 sudo 密码时弹框会抢走焦点，回车按到「前往下载」上）。
 //! 手动：菜单栏「SSHL → 检查更新…」，马上显示结果（有新版本、已是最新、查不到）。
 //! 「以后再说」= 这个版本不再自动提醒（`settings.skipped_update`），手动检查照样显示；更新的版本出来照常提醒。
-//! 「更新并重启」先在提示框里说清楚开着的标签会关闭（同 ⌘Q 的确认），点了就不再问第二次；进度框里能取消，
+//! 「更新并重启」先在提示框里说清楚开着的标签会关闭（同 ⌘Q 的确认），点了就不再问第二次（框排队的工夫又多开了标签的话
+//! 补问一句，见 `told_too_few`）；进度框里能取消，
 //! 换包之前取消什么都不动。
 //! 打开时的检查可以在设置 →「关于」里关掉（`settings.auto_check_updates`），那一页也有「检查更新」按钮。
 
@@ -318,7 +319,13 @@ fn announce(release: Release, tabs: usize, window: &mut Window, cx: &mut App) {
         if !go {
             cx.update(|cx| settings::update(cx, |s| s.skipped_update = release.tag.clone()));
         } else if installable {
-            let _ = window_handle.update(cx, |_, window, cx| install(release, window, cx));
+            let _ = window_handle.update(cx, |_, window, cx| {
+                if told_too_few(tabs, crate::workspace::tab_count(window, cx)) {
+                    install_asking(release, window, cx);
+                } else {
+                    install(release, window, cx);
+                }
+            });
         } else {
             cx.update(|cx| cx.open_url(&release.url));
         }
@@ -336,6 +343,13 @@ fn restart_message(tabs: usize) -> String {
             tabs
         ),
     }
+}
+
+/// 新版本的提示框是按排队时的标签数写的，点「更新并重启」时开着的比那时多：框里没提到的标签也会被关掉，再问一句
+/// （[`install_asking`]）。框可能排在别的框后面好一会儿：没开标签时连一台新主机，提示框排在主机密钥确认后面，
+/// 「信任」之后会话开了，更新框照旧说「会重新打开 SSHL」，点了就退出，那个会话没提醒就断了。
+fn told_too_few(told: usize, now: usize) -> bool {
+    now > told
 }
 
 /// 点了「更新并重启」要不要先问：会退出重开（能自己更新）而且开着标签。没开标签、只是去发布页下载，都不会丢东西。
@@ -530,6 +544,17 @@ mod tests {
         assert!(!asks_before_restart(3, false), "只是打开发布页：不退出，不用问");
         assert!(restart_message(3).contains("开着的 3 个标签会关闭"));
         assert!(!restart_message(0).contains("标签"));
+    }
+
+    /// 新版本的提示框排在别的框后面时，标签数是排队时数的：点「更新并重启」时多开了标签（从没有到有），再问一句；
+    /// 一样多或者少了（关掉了几个），框里说的已经够了，不再问。
+    #[test]
+    fn restarting_asks_again_when_tabs_were_opened_after_the_prompt_was_queued() {
+        assert!(told_too_few(0, 1));
+        assert!(told_too_few(2, 3));
+        assert!(!told_too_few(2, 2));
+        assert!(!told_too_few(3, 1));
+        assert!(!told_too_few(0, 0));
     }
 
     /// GitHub 接口的返回（截取有用的几项）：只认正式版、认得出的版本号、这个仓库的发布页。
