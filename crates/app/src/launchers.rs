@@ -134,7 +134,7 @@ fn restart_finder() -> Result<(), String> {
     Ok(())
 }
 
-/// 装命令行：/usr/local/bin/sshl 链接到 SSHL.app 里的脚本（以前装的链接换掉；那儿是别的程序的文件就不动）。
+/// 装命令行：/usr/local/bin/sshl 链接到 SSHL.app 里的脚本（以前装的链接换掉；那儿是别的程序的文件或链接就不动）。
 /// 自己写不进去（/usr/local/bin 归 root）就用系统的授权框要管理员密码，同 VS Code 的「安装 code 命令」。
 /// Ok(false) = 授权框点了取消。会阻塞，别在界面线程上调。
 pub fn install_cli(script: &Path) -> Result<bool, String> {
@@ -146,12 +146,15 @@ pub fn install_cli(script: &Path) -> Result<bool, String> {
     }
 }
 
-/// 去掉命令行：只删链接，那儿是别的程序的文件不动。
+/// 去掉命令行：只删我们的链接，那儿是别的程序的文件、链接都不动。
 pub fn remove_cli() -> Result<bool, String> {
-    let link = Path::new(CLI_LINK);
+    remove_link(Path::new(CLI_LINK))
+}
+
+fn remove_link(link: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(link) {
         Err(_) => Ok(true),
-        Ok(meta) if !meta.file_type().is_symlink() => Err(tr!("{} 已经有别的文件，没有覆盖", CLI_LINK).to_string()),
+        Ok(_) if !ours(link) => Err(tr!("{} 已经有别的文件，没有覆盖", link.display()).to_string()),
         Ok(_) => match std::fs::remove_file(link) {
             Ok(()) => Ok(true),
             Err(_) => as_admin(&format!("rm -f {}", shell_quote(link))),
@@ -159,16 +162,23 @@ pub fn remove_cli() -> Result<bool, String> {
     }
 }
 
+/// 是我们装的链接：指着某个 .app 里的命令行脚本（这一个 SSHL，或者以前从别处的 SSHL.app 装的）。
+/// 别的程序也可能在那儿放一个叫 sshl 的链接（Homebrew、npm 在 /usr/local/bin 里放的都是链接），那不是我们的。
+fn ours(link: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(link) else { return false };
+    target.ends_with("Contents/Resources/bin/sshl") && target.ancestors().nth(4).and_then(Path::extension).is_some_and(|ext| ext == "app")
+}
+
 enum LinkError {
-    /// 那儿是别的程序的文件（不是链接）。
+    /// 那儿是别的程序的文件或链接。
     Taken,
     /// 没权限，要管理员。
     Denied,
 }
 
 fn link_in_place(link: &Path, script: &Path) -> Result<(), LinkError> {
-    if let Ok(meta) = std::fs::symlink_metadata(link) {
-        if !meta.file_type().is_symlink() {
+    if std::fs::symlink_metadata(link).is_ok() {
+        if !ours(link) {
             return Err(LinkError::Taken);
         }
         std::fs::remove_file(link).map_err(|_| LinkError::Denied)?;
@@ -226,15 +236,36 @@ mod tests {
         assert!(links_to(&link, &script));
 
         std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(dir.join("old/sshl"), &link).unwrap();
+        std::os::unix::fs::symlink(dir.join("Downloads/SSHL.app/Contents/Resources/bin/sshl"), &link).unwrap();
         assert!(!links_to(&link, &script), "指向不存在的旧路径不算装好");
-        assert!(link_in_place(&link, &script).is_ok());
+        assert!(link_in_place(&link, &script).is_ok(), "以前从别处的 SSHL.app 装的链接换掉");
         assert!(links_to(&link, &script));
+        assert!(matches!(remove_link(&link), Ok(true)));
+        assert!(std::fs::symlink_metadata(&link).is_err(), "去掉的是我们的链接");
 
-        std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, "someone else's").unwrap();
         assert!(matches!(link_in_place(&link, &script), Err(LinkError::Taken)));
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "someone else's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 那儿是别的程序装的链接（Homebrew、npm 在 /usr/local/bin 里放的都是链接）：装、去掉都不动它。
+    #[test]
+    fn another_programs_sshl_link_is_left_alone() {
+        let dir = scratch("foreign-link");
+        let script = dir.join("SSHL.app/Contents/Resources/bin/sshl");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let theirs = dir.join("Cellar/sshl/1.0/bin/sshl");
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "#!/bin/sh\n").unwrap();
+        let link = dir.join("bin/sshl");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../Cellar/sshl/1.0/bin/sshl", &link).unwrap();
+
+        assert!(matches!(link_in_place(&link, &script), Err(LinkError::Taken)));
+        assert!(remove_link(&link).is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../Cellar/sshl/1.0/bin/sshl"), "别人的链接原样留着");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
