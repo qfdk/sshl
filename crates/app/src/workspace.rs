@@ -158,6 +158,8 @@ pub struct Workspace {
     pub(crate) hint_visible: bool,
     hint_task: Option<Task<()>>,
     pub(crate) fill_menu: Option<FillMenu>,
+    /// 鼠标在填充密码的 ▾ 上：按它是开关菜单，菜单的「按在外面就收」让给它。
+    pub(crate) fill_menu_hovered: bool,
     pub(crate) fill_feedback: bool,
     fill_feedback_task: Option<Task<()>>,
     /// 终端界面右下角显示的传输进度（0–100，说明，是否还在传）。
@@ -286,6 +288,7 @@ impl Workspace {
             hint_visible: false,
             hint_task: None,
             fill_menu: None,
+            fill_menu_hovered: false,
             fill_feedback: false,
             fill_feedback_task: None,
             transfer_shown: None,
@@ -1147,6 +1150,16 @@ impl Workspace {
             account: kit::input(|| tr!("账号"), window, cx),
             password: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(tr!("密码"))),
         });
+        cx.notify();
+    }
+
+    /// 收起填充密码菜单（按在外面、再点 ▾、在它的输入框里按 Esc）。焦点在它的输入框里的话交回内容区。
+    pub(crate) fn close_fill_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.fill_menu.take() else { return };
+        let inside = [&menu.account, &menu.password].iter().any(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        if inside {
+            self.refocus(window, cx);
+        }
         cx.notify();
     }
 

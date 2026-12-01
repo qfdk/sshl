@@ -20,10 +20,12 @@ use crate::workspace::{
     TRAFFIC_LIGHTS_WIDTH, TopPanel, Workspace, controls, drag_region, main_tabs_for,
 };
 
-actions!(topbar, [ConfirmTabRename, CancelTabRename]);
+actions!(topbar, [ConfirmTabRename, CancelTabRename, CloseFillMenu]);
 
 /// 标签重命名的输入框。它在顶栏里、不在终端的上下文里：敲的字不会被终端的按键处理发给远端。
 const RENAME_CONTEXT: &str = "TabRename";
+/// 填充密码菜单（里面有新增账号密码的两个输入框）。
+const FILL_MENU_CONTEXT: &str = "FillMenu";
 /// 重命名输入框的宽度跟着字走，夹在这两个数之间：太窄不好敲，太宽把别的标签挤走。
 const RENAME_MIN_WIDTH: f32 = 80.;
 const RENAME_MAX_WIDTH: f32 = 240.;
@@ -33,7 +35,23 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         // 绑在比 gpui-base 输入框更深的上下文里，压过它自己的回车 / Esc
         KeyBinding::new("enter", ConfirmTabRename, Some("TabRename > Input")),
         KeyBinding::new("escape", CancelTabRename, Some("TabRename > Input")),
+        // 在填充密码菜单的输入框里按 Esc：收起菜单（同命令片段 / 目录收藏面板）
+        KeyBinding::new("escape", CloseFillMenu, Some("FillMenu > Input")),
     ]
+}
+
+/// 顶栏按钮下面的弹层（命令片段 / 目录收藏面板、填充密码菜单）：按在弹层外面（终端、顶栏、侧栏）就收（`close`）。
+/// 按的是打开它的那个按钮（`on_opener` 为真）时不收，交给按钮的点击去关：不然这里先关了，松开时按钮又把它打开。
+fn closes_when_pressed_outside<E: InteractiveElement>(
+    panel: E,
+    on_opener: impl Fn(&App) -> bool + 'static,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+) -> E {
+    panel.on_mouse_down_out(move |_, window, cx| {
+        if !on_opener(cx) {
+            close(window, cx);
+        }
+    })
 }
 
 /// 正在原地重命名的标签：名字换成输入框。
@@ -230,6 +248,11 @@ impl Workspace {
         });
         let compact = bar.is_some();
         let fullscreen = window.is_fullscreen();
+        let show_fill = connected && !local && (self.fill_feedback || self.active_session().is_some_and(|s| s.view.read(cx).password_prompt()));
+        // 按钮没画出来时收不到「移出」：别让菜单以为鼠标一直停在 ▾ 上、按在外面也不收
+        if !show_fill {
+            self.fill_menu_hovered = false;
+        }
         drag_region("topbar")
             .map(|el| match bar {
                 // 紧凑：和红绿灯同一行的细条（同 Ghostty 的标题栏），标签、按钮 24pt 高、上下各留 4pt；
@@ -287,9 +310,7 @@ impl Workspace {
                     })
                     .when(connected, |r| r.child(self.panel_button(TopPanel::Snippets, bar, cx)).child(self.panel_button(TopPanel::Favorites, bar, cx)))
                     .when(connected, |r| r.child(self.main_tabs(local, bar, cx)))
-                    .when(connected && !local && (self.fill_feedback || self.active_session().is_some_and(|s| s.view.read(cx).password_prompt())), |r| {
-                        r.child(self.fill_button(compact, cx))
-                    })
+                    .when(show_fill, |r| r.child(self.fill_button(compact, cx)))
                     .when_some(self.fill_menu_panel(compact, window, cx), |r, panel| r.child(panel)),
             )
             .into_any_element()
@@ -407,20 +428,17 @@ impl Workspace {
             }))
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_top_panel(kind, window, cx)));
         let panel = open.then(|| {
-            let this = cx.entity().downgrade();
+            let (hovered, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
             dropdown(
                 bar.is_some(),
                 2,
-                div()
-                    .on_mouse_down_out(move |_, window, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            // 点的是这个面板自己的按钮：交给按钮的点击去关，不然这里先关、按钮又打开
-                            if this.top_panel_hovered != Some(kind) {
-                                this.close_top_panel(window, cx);
-                            }
-                        });
-                    })
-                    .child(content),
+                closes_when_pressed_outside(
+                    div().child(content),
+                    move |cx| hovered.upgrade().is_some_and(|this| this.read(cx).top_panel_hovered == Some(kind)),
+                    move |window, cx| {
+                        let _ = closing.update(cx, |this, cx| this.close_top_panel(window, cx));
+                    },
+                ),
             )
         });
         div().relative().child(button).when_some(panel, |d, panel| d.child(panel)).into_any_element()
@@ -472,7 +490,15 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::alpha(ui::PRIMARY, 0.9)))
                     .child(kit::icon_sized(Icon::ChevronDown, glyph))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_fill_menu(window, cx))),
+                    // 菜单开着时再点 ▾ 是收起（菜单自己「按在外面就收」会让着它，见 `fill_menu_panel`）
+                    .on_hover(cx.listener(|this, hovered: &bool, _, _| this.fill_menu_hovered = *hovered))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.fill_menu.is_some() {
+                            this.close_fill_menu(window, cx);
+                        } else {
+                            this.open_fill_menu(window, cx);
+                        }
+                    })),
             )
             .into_any_element()
     }
@@ -503,6 +529,8 @@ impl Workspace {
         }
         let panel = div()
             .id("fill-menu")
+            .key_context(FILL_MENU_CONTEXT)
+            .on_action(cx.listener(|this, _: &CloseFillMenu, window, cx| this.close_fill_menu(window, cx)))
             .occlude()
             .w(px(256.))
             .p_2()
@@ -534,6 +562,15 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.save_fill_account(window, cx))),
                     ),
             );
+        // 按在菜单外面就收（以前怎么点都收不掉，提示密码的那一行过去、按钮没了它还挂着，只剩点一个账号——把密码敲进 shell——才能让它消失）
+        let (hovered, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let panel = closes_when_pressed_outside(
+            panel,
+            move |cx| hovered.upgrade().is_some_and(|this| this.read(cx).fill_menu_hovered),
+            move |window, cx| {
+                let _ = closing.update(cx, |this, cx| this.close_fill_menu(window, cx));
+            },
+        );
         Some(dropdown(compact, 0, panel).into_any_element())
     }
 
@@ -894,6 +931,50 @@ mod tests {
         let search: Vec<KeyContext> = ["Root", "Workspace", "Input"].iter().map(|c| KeyContext::parse(c).unwrap()).collect();
         let bindings = keymap.bindings_for_input(&[Keystroke::parse("enter").unwrap()], &search).0;
         assert_eq!(bindings.first().map(|b| b.action().name()), Some("topbar_test::InputEnter"));
+        // 填充密码菜单里新增账号的输入框：Esc 收起菜单
+        let fill: Vec<KeyContext> = ["Root", "Workspace", FILL_MENU_CONTEXT, "Input"].iter().map(|c| KeyContext::parse(c).unwrap()).collect();
+        let bindings = keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &fill).0;
+        assert_eq!(bindings.first().map(|b| b.action().name()), Some("topbar::CloseFillMenu"));
+    }
+
+    /// 顶栏按钮下面的弹层按在外面就收；按在弹层里、或者按在打开它的按钮上（交给按钮的点击去开关）不收。
+    /// 填充密码菜单以前没有这个：怎么点都收不掉，提示密码的那一行过去、按钮没了它还挂着。
+    #[gpui::test]
+    fn a_dropdown_closes_when_pressed_outside_but_not_on_its_own_button(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{Modifiers, MouseButton, point};
+
+        struct Page {
+            closed: Rc<Cell<usize>>,
+            on_opener: Rc<Cell<bool>>,
+        }
+        impl gpui::Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let (closed, on_opener) = (self.closed.clone(), self.on_opener.clone());
+                let panel = div().absolute().left(px(100.)).top(px(100.)).size(px(50.));
+                div().size_full().relative().child(closes_when_pressed_outside(panel, move |_| on_opener.get(), move |_, _| closed.set(closed.get() + 1)))
+            }
+        }
+        let (closed, on_opener) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let page = Page { closed: closed.clone(), on_opener: on_opener.clone() };
+        let (_, cx) = cx.add_window_view(|_, _| page);
+        cx.run_until_parked();
+        let press = |cx: &mut gpui::VisualTestContext, x: f32, y: f32| {
+            let at = point(px(x), px(y));
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        press(cx, 120., 120.);
+        assert_eq!(closed.get(), 0, "按在弹层里");
+        press(cx, 10., 10.);
+        assert_eq!(closed.get(), 1, "按在外面（终端、顶栏）就收");
+        on_opener.set(true);
+        press(cx, 10., 10.);
+        assert_eq!(closed.get(), 1, "按在打开它的按钮上：交给按钮");
     }
 
     /// 紧凑标题栏铺在终端上时按终端底色画：每套配色上，当前标签和没选中的标签的字对底色都 ≥ 4.5:1，而且没选中的比当前的淡；
