@@ -54,16 +54,20 @@ pub fn encode(keystroke: &Keystroke, repeat: bool) -> Option<KeyInput> {
     })
 }
 
-/// 不经编码器、直接发原样字节的按键：⌥← / ⌥→ 按单词移动，发 ESC b / ESC f（同 Ghostty 在 macOS 上的默认键位、系统终端；
-/// Kitty 键盘协议开着也一样）。编码器会编成 `CSI 1;3D`，服务器上的 bash 不认，命令行里打出一串「;3D」。
-pub fn word_motion(keystroke: &Keystroke) -> Option<&'static str> {
+/// 不经编码器、直接发原样字节的按键，同 Ghostty 在 macOS 上的默认键位（Kitty 键盘协议开着也一样）：
+/// - ⌥← / ⌥→ 按单词移动，发 ESC b / ESC f。编码器会编成 `CSI 1;3D`，服务器上的 bash 不认，命令行里打出一串「;3D」。
+/// - ⌘← / ⌘→ 到行首 / 行尾（^A / ^E），⌘⌫ 删到行首（^U）。以前 ⌘ 组合一律留给应用，这三个没人用，按了什么都不发生。
+pub fn text_shortcut(keystroke: &Keystroke) -> Option<&'static str> {
     let m = &keystroke.modifiers;
-    if !m.alt || m.control || m.shift || m.platform || m.function {
+    if m.control || m.shift || m.function || m.alt == m.platform {
         return None;
     }
-    match keystroke.key.as_str() {
-        "left" => Some("\x1bb"),
-        "right" => Some("\x1bf"),
+    match (m.alt, keystroke.key.as_str()) {
+        (true, "left") => Some("\x1bb"),
+        (true, "right") => Some("\x1bf"),
+        (false, "left") => Some("\x01"),
+        (false, "right") => Some("\x05"),
+        (false, "backspace") => Some("\x15"),
         _ => None,
     }
 }
@@ -275,13 +279,27 @@ mod tests {
     #[test]
     fn option_arrows_move_by_word() {
         let option = Modifiers { alt: true, ..Modifiers::none() };
-        assert_eq!(word_motion(&stroke("left", None, option)), Some("\x1bb"));
-        assert_eq!(word_motion(&stroke("right", None, option)), Some("\x1bf"));
+        assert_eq!(text_shortcut(&stroke("left", None, option)), Some("\x1bb"));
+        assert_eq!(text_shortcut(&stroke("right", None, option)), Some("\x1bf"));
         // 别的组合照常交给编码器
-        assert_eq!(word_motion(&stroke("left", None, Modifiers::none())), None);
-        assert_eq!(word_motion(&stroke("up", None, option)), None);
-        assert_eq!(word_motion(&stroke("left", None, Modifiers { shift: true, ..option })), None);
-        assert_eq!(word_motion(&stroke("left", None, Modifiers { control: true, ..option })), None);
+        assert_eq!(text_shortcut(&stroke("left", None, Modifiers::none())), None);
+        assert_eq!(text_shortcut(&stroke("up", None, option)), None);
+        assert_eq!(text_shortcut(&stroke("left", None, Modifiers { shift: true, ..option })), None);
+        assert_eq!(text_shortcut(&stroke("left", None, Modifiers { control: true, ..option })), None);
         assert_eq!(bytes(stroke("left", None, Modifiers { shift: true, ..option })), b"\x1b[1;4D");
+    }
+
+    /// ⌘← / ⌘→ 到行首 / 行尾、⌘⌫ 删到行首，同 Ghostty 在 macOS 上的默认键位（^A / ^E / ^U，shell、readline 都认）。
+    /// 以前 ⌘ 组合一律留给应用快捷键，这三个没绑别的，按了什么都不发生。
+    #[test]
+    fn command_arrows_go_to_the_ends_of_the_line() {
+        let command = Modifiers { platform: true, ..Modifiers::none() };
+        assert_eq!(text_shortcut(&stroke("left", None, command)), Some("\x01"));
+        assert_eq!(text_shortcut(&stroke("right", None, command)), Some("\x05"));
+        assert_eq!(text_shortcut(&stroke("backspace", None, command)), Some("\x15"));
+        assert_eq!(text_shortcut(&stroke("up", None, command)), None);
+        assert_eq!(text_shortcut(&stroke("c", Some("c"), command)), None, "⌘C 这些照旧归应用");
+        assert_eq!(text_shortcut(&stroke("left", None, Modifiers { alt: true, ..command })), None);
+        assert_eq!(text_shortcut(&stroke("left", None, Modifiers { shift: true, ..command })), None, "⌘⇧← 不是");
     }
 }

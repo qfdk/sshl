@@ -616,7 +616,7 @@ impl TerminalView {
             }
             return;
         }
-        if let Some(text) = keys::word_motion(&event.keystroke) {
+        if let Some(text) = keys::text_shortcut(&event.keystroke) {
             self.input(Input::Text(text.into()));
             cx.stop_propagation();
             cx.notify();
