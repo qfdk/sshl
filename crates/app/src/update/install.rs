@@ -6,7 +6,9 @@
 //! 和正在运行的这个同一个开发者（Team ID）」（[`requirement`]）；版本号要正是这次要装的那个（防止被换成旧版本）。
 //! 正在运行的这个没有开发者签名（ad-hoc 的开发包）就不自己更新，照旧给发布页。curl 下载的文件不带隔离属性，
 //! 系统打开时不会再查一遍，所以这一步不能省。解压在核对之前，所以先看 zip 里的条目（[`entries_ok`]）：
-//! 只能是 SSHL.app 下面的普通文件和目录，没有绝对路径、`..`、符号链接，不然解压就可能把东西写到别处。
+//! 只能是 SSHL.app 下面的普通文件和目录，没有绝对路径、`..`、符号链接。这一步照的是 zipinfo 列出来的文字，骗得过
+//! （解压按的是每个条目自己头上记的名字，zipinfo 列的是目录里的；建档系统写成 FAT 的条目不显示权限位），
+//! 所以解完再按文件系统看一遍（[`only_files_and_dirs`]）。ditto 自己把条目限制在目标目录里，解出来的链接它也不顺着往外写。
 //!
 //! 换包（[`replace`]）：新的先拷到 SSHL.app 所在的目录里（同一个卷上改名才是原子的），旧的改名让开、新的改名就位，
 //! 再删掉旧的；中途失败把旧的放回去。正在运行的进程不受影响（它的可执行文件还开着，按 inode 读）。
@@ -233,11 +235,27 @@ fn unpack(zip: &Path, dir: &Path) -> Result<PathBuf, String> {
     if !output.status.success() {
         return Err(tr!("解压失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
     }
+    only_files_and_dirs(dir, dir)?;
     let app = dir.join("SSHL.app");
     if !app.join("Contents/MacOS/sshl").is_file() {
         return Err(tr!("安装包里没有 SSHL.app").into());
     }
     Ok(app)
+}
+
+/// 解出来的只能是普通文件和目录（不顺着链接走）。
+fn only_files_and_dirs(root: &Path, dir: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_dir() {
+            only_files_and_dirs(root, &entry.path())?;
+        } else if !kind.is_file() {
+            let path = entry.path();
+            return Err(tr!("安装包里有不该有的东西：{}", path.strip_prefix(root).unwrap_or(&path).display()));
+        }
+    }
+    Ok(())
 }
 
 /// 签名对得上（[`requirement`]）、版本号正是要装的那个。
@@ -445,6 +463,31 @@ drwxr-xr-x  2.1 unx        0 bx stor 26-Nov-25 09:28 SSHL.app/Contents/\n\
         assert!(entries_ok(names, &link).is_err(), "符号链接不收");
         assert!(entries_ok("", "Archive:  SSHL.zip\n").is_err(), "空包不收");
     }
+
+    /// zipinfo 列出来的文字骗得过：建档系统写成 FAT 的条目不显示 Unix 权限位，符号链接看着像普通文件，ditto 照样解成链接。
+    /// 解完按文件系统再看一遍，有链接就不装。
+    #[test]
+    fn a_symlink_disguised_in_the_zip_is_caught_after_unpacking() {
+        let dir = scratch("disguised");
+        let app = dir.join("src/SSHL.app");
+        fake_app(&app, "new");
+        std::os::unix::fs::symlink("/etc", app.join("Contents/etc")).unwrap();
+        let zip = dir.join("SSHL.zip");
+        assert!(Command::new("/usr/bin/ditto").args(["-c", "-k", "--keepParent"]).arg(&app).arg(&zip).status().unwrap().success());
+        // 中央目录里每个条目头（PK\1\2）的第 6 个字节是建档系统：3 = Unix，0 = MS-DOS（FAT）
+        let mut bytes = std::fs::read(&zip).unwrap();
+        for i in 0..bytes.len() - 4 {
+            if bytes[i..i + 4] == b"PK\x01\x02"[..] {
+                bytes[i + 5] = 0;
+            }
+        }
+        std::fs::write(&zip, bytes).unwrap();
+        assert_eq!(check_entries(&zip), Ok(()), "zipinfo 列出来看不出是链接");
+        let unpacked = unpack(&zip, &dir.join("new"));
+        assert!(unpacked.is_err(), "{unpacked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// 点了取消：curl 被杀掉，什么都不留。
     #[test]
