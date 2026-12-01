@@ -299,8 +299,8 @@ pub struct SystemPanel {
     /// 本机进程的负责进程（见 `apps::responsible_pids`）。
     responsible: HashMap<u32, u32>,
     no_systemd: bool,
-    /// 正在启停的服务（状态列显示「处理中…」）。
-    busy: Option<String>,
+    /// 正在启停的服务（状态列显示「处理中…」）：(哪台机器, unit)。几个可以同时在做，换机器不清（换回来还在做的照样显示）。
+    busy: std::collections::HashSet<(Machine, String)>,
     error: Option<SharedString>,
     sort: (SortKey, bool),
     port_sort: (PortSortKey, bool),
@@ -691,7 +691,7 @@ impl SystemPanel {
             expanded_apps: Default::default(),
             responsible: HashMap::new(),
             no_systemd: false,
-            busy: None,
+            busy: Default::default(),
             error: None,
             sort: (SortKey::Cpu, true),
             port_sort: (PortSortKey::Port, false),
@@ -728,7 +728,6 @@ impl SystemPanel {
         // 扫描结果按机器留着，分区列表随机器换
         self.disk.filesystems = None;
         self.no_systemd = false;
-        self.busy = None;
         self.error = None;
         self.menu = None;
         self.request += 1;
@@ -926,14 +925,15 @@ impl SystemPanel {
                 return;
             }
             let unit = service.unit.clone();
+            let mark = (machine.clone(), unit.clone());
             let _ = this.update(cx, |this, cx| {
-                this.busy = Some(unit.clone());
+                this.busy.insert(mark.clone());
                 cx.notify();
             });
             let target = machine.clone();
             let result = backend::spawn(async move { services::act(&backend::get().state, &target, action, unit).await }).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = None;
+                this.busy.remove(&mark);
                 if let Some(Err(error)) = result {
                     let error = error.to_string();
                     let command = services::terminal_command(action, &service.unit);
@@ -947,6 +947,11 @@ impl SystemPanel {
             });
         })
         .detach();
+    }
+
+    /// 正在看的这台机器上，这个服务是不是在启停。
+    fn is_busy(&self, unit: &str) -> bool {
+        self.busy.iter().any(|(machine, busy)| Some(machine) == self.machine.as_ref() && busy == unit)
     }
 
     fn service_logs(&mut self, service: &ServiceInfo, cx: &mut Context<Self>) {
@@ -1432,7 +1437,7 @@ impl SystemPanel {
             .map(|(i, service)| {
                 let ix = start + i;
                 let name = service.name().to_string();
-                let busy = self.busy.as_deref() == Some(service.unit.as_str());
+                let busy = self.is_busy(&service.unit);
                 let (status, color) = if busy { (tr!("处理中…"), ui::WARNING) } else { service_status(&service) };
                 let running = service.is_running();
                 let button = |id: &'static str, action: ServiceAction, color: ui::Token, cx: &mut Context<Self>| {
@@ -2240,6 +2245,33 @@ mod tests {
 
         assert!(!offer(cx, &a), "结果回来时已经在 b 上：不问，调用方照常报错");
         assert!(!cx.update(|_, cx| prompts::is_open(cx)));
+    }
+
+    /// 两个服务一起启停：先做完的那个只去掉自己的「处理中…」，另一个还显示着。换到别的机器上，同名的服务不算在处理中；
+    /// 换回来时还在做的照样显示。以前只记一个：先做完的把另一个的标记也清了，换机器时也清掉了。
+    #[gpui::test]
+    fn each_service_keeps_its_own_busy_mark(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+        });
+        let (panel, cx) = cx.add_window_view(|window, cx| SystemPanel::new(window, cx));
+        let (a, b) = (Machine::Remote("a".into()), Machine::Remote("b".into()));
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_machine(Some(a.clone()), None, cx);
+                panel.busy.insert((a.clone(), "nginx.service".into()));
+                panel.busy.insert((a.clone(), "redis.service".into()));
+                panel.busy.remove(&(a.clone(), "nginx.service".into()));
+                assert!(!panel.is_busy("nginx.service"));
+                assert!(panel.is_busy("redis.service"), "另一个还在做");
+
+                panel.set_machine(Some(b.clone()), None, cx);
+                assert!(!panel.is_busy("redis.service"), "b 上同名的服务没在处理");
+                panel.set_machine(Some(a.clone()), None, cx);
+                assert!(panel.is_busy("redis.service"), "换回来还在做");
+            })
+        });
     }
 
     /// node / bun / python 跑的脚本是认得出的软件时，名字用脚本的（图标跟着名字认）：Gemini CLI、Qwen Code 不改进程名，
