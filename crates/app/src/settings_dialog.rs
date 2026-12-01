@@ -161,6 +161,27 @@ impl Focusable for SettingsDialog {
 
 impl SettingsDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::unloaded(window, cx);
+        this.load_groups(window, cx);
+        this.refresh_launchers(cx);
+        // 枚举系统字体约 100ms，放后台
+        let fonts = backend::spawn(async { sshl_core::system_fonts::list_system_fonts().await.unwrap_or_default() });
+        cx.spawn(async move |this, cx| {
+            let installed = fonts.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.presets = presets(&installed);
+                let family = settings::get(cx).font_family.clone();
+                this.custom_mode = !this.presets.iter().any(|p| p.family == family);
+                cx.notify();
+            });
+        })
+        .detach();
+        window.focus(&this.focus, cx);
+        this
+    }
+
+    /// 不读分组、入口状态和系统字体的那部分：`new` 接着去读，测试里直接用（不碰数据库和后端）。
+    fn unloaded(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = settings::get(cx).clone();
         let custom = cx.new(|cx| InputState::new(window, cx).placeholder("Cascadia Code").default_value(snapshot.font_family.clone()));
         let new_group = kit::input(|| tr!("新分组名称"), window, cx);
@@ -203,21 +224,6 @@ impl SettingsDialog {
             _subscriptions: subscriptions,
         };
         this.custom_mode = !this.presets.iter().any(|p| p.family == this.snapshot.font_family);
-        this.load_groups(window, cx);
-        this.refresh_launchers(cx);
-        // 枚举系统字体约 100ms，放后台
-        let fonts = backend::spawn(async { sshl_core::system_fonts::list_system_fonts().await.unwrap_or_default() });
-        cx.spawn(async move |this, cx| {
-            let installed = fonts.await.unwrap_or_default();
-            let _ = this.update(cx, |this, cx| {
-                this.presets = presets(&installed);
-                let family = settings::get(cx).font_family.clone();
-                this.custom_mode = !this.presets.iter().any(|p| p.family == family);
-                cx.notify();
-            });
-        })
-        .detach();
-        window.focus(&this.focus, cx);
         this
     }
 
@@ -478,16 +484,20 @@ impl SettingsDialog {
     fn save_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.connections.iter().map(|c| ConnectionLayoutInput { id: c.id.clone(), group: groups::normalize(&c.group).to_string() }).collect();
         match config_store::apply_connection_layout(&backend::get().events, layout, Some(self.groups.clone())) {
-            Ok(()) => {
-                self.saved = Self::layout_of(&self.connections, &self.groups);
-                let renames = std::mem::take(&mut self.group_renames);
-                if !renames.is_empty() {
-                    settings::update(cx, |s| s.collapsed_groups = collapsed_after_renames(&s.collapsed_groups, &renames));
-                }
-                cx.emit(SettingsDialogEvent::Close);
-            }
+            Ok(()) => self.groups_saved(cx),
             Err(error) => prompts::alert_later(window, cx, Options::new(tr!("保存分组失败")).message(error.to_string())),
         }
+    }
+
+    /// 分组存好了：侧栏里收起的分组跟着改名，再关掉对话框。关的时候同「不保存就关」，别的页预览着没保存的
+    /// （配色、语言、字号…）换回去：以前直接关，预览的配色留着，下次打开设置时又成了打开时的样子，哪一页点保存都会写进磁盘。
+    fn groups_saved(&mut self, cx: &mut Context<Self>) {
+        self.saved = Self::layout_of(&self.connections, &self.groups);
+        let renames = std::mem::take(&mut self.group_renames);
+        if !renames.is_empty() {
+            settings::update(cx, |s| s.collapsed_groups = collapsed_after_renames(&s.collapsed_groups, &renames));
+        }
+        self.close(cx);
     }
 
     fn apply_drop(&mut self, dragged_member: Option<&str>, dragged_group: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1785,6 +1795,39 @@ mod tests {
             reverted,
             Settings { sidebar_collapsed: true, collapsed_groups: vec!["k3s".into()], ..Settings::default() }
         );
+    }
+
+    /// 「分组」页点保存会关掉对话框，关的时候同不保存就关：别的页预览着没保存的换回去。以前直接关：在「终端」页预览了
+    /// 一个配色没保存，去「分组」页改了点东西点保存，配色留着；下次打开设置时它成了打开时的样子，哪一页点保存都会写进磁盘。
+    #[gpui::test]
+    fn saving_the_groups_page_drops_previews_from_other_pages(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Holder;
+        impl Render for Holder {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        // 语言写死成中文：换回去时按它设全局语言，跟随系统的话可能把并行跑的测试换成英文
+        let opened = Settings { language: Language::Zh, ..Settings::default() };
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(opened.clone());
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Holder);
+        let dialog = cx.update(|window, cx| cx.new(|cx| SettingsDialog::unloaded(window, cx)));
+        let closed = Rc::new(Cell::new(false));
+        let seen = closed.clone();
+        cx.update(|_, cx| cx.subscribe(&dialog, move |_, _: &SettingsDialogEvent, _| seen.set(true)).detach());
+
+        cx.update(|_, cx| settings::preview(cx, |s| s.terminal_theme = "nord".into()));
+        // 分组没改名：不写 settings.json
+        cx.update(|_, cx| dialog.update(cx, |dialog, cx| dialog.groups_saved(cx)));
+        assert!(closed.get(), "存好就关");
+        assert_eq!(cx.update(|_, cx| settings::get(cx).clone()), opened, "预览的配色换回去");
     }
 
     #[test]
