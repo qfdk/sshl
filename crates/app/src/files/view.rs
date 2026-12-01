@@ -239,8 +239,8 @@ pub struct FileManager {
     on_conflict: Option<(bool, u64)>,
     /// 上一个加进队列的任务的编号。
     next_job: u64,
-    /// 正在传的那一个的停止开关；None = 没在传。
-    current: Option<Arc<AtomicBool>>,
+    /// 正在传的那一个：(它的会话, 停止开关)；None = 没在传。
+    current: Option<(String, Arc<AtomicBool>)>,
     speed: SpeedMeter,
     status: TransferStatus,
     hide_status: Option<Task<()>>,
@@ -426,11 +426,12 @@ impl FileManager {
     }
 
     /// 会话被移除（断开 / 远端关闭 / 失效丢弃）：丢掉它的文件管理身份、拒绝记录和远程目录，
-    /// 还在等它身份同步的上传也不传了（身份对不上了）。
+    /// 还在等它身份同步的上传也不传了（身份对不上了）。它排着的传输不传了，正在传的停下（不弹「传输失败」）。
     pub fn forget_session(&mut self, session_id: &str) {
         self.records.remove(session_id);
         self.after_sync.retain(|upload| upload.session.session_id != session_id);
         self.forget_opened(session_id);
+        self.forget_transfers(session_id);
     }
 
     // ---------------------------------------------------------------- 状态工具
@@ -928,6 +929,33 @@ mod tests {
                 files.enqueue(vec![upload("b", "1")], window, cx);
                 let later = files.queue.back().unwrap().seq;
                 assert_eq!(files.remembered_conflict(later), None, "回答以后才加进来的：照样问");
+            })
+        });
+    }
+
+    /// 会话没了（关标签、断开、标签右键「重新连接」）：它排着的传输不再传，正在传的停下，别的会话的照常。
+    /// 以前照样一个个去传：用户确认过「正在进行的文件传输会中断」，还弹「上传失败：session not found」。
+    #[gpui::test]
+    fn closing_a_session_drops_its_transfers(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.worker = true;
+                files.enqueue(vec![upload("a", "1"), upload("b", "1"), upload("a", "2")], window, cx);
+                let stop = Arc::new(AtomicBool::new(false));
+                files.current = Some(("a".into(), stop.clone()));
+                let sessions = |files: &FileManager| files.queue.iter().map(|job| job.session.session_id.clone()).collect::<Vec<_>>();
+
+                files.forget_session("b");
+                assert_eq!(sessions(files), ["a", "a"]);
+                assert!(!stop.load(Ordering::Relaxed), "别的会话的不停");
+
+                files.forget_session("a");
+                assert!(files.queue.is_empty());
+                assert!(stop.load(Ordering::Relaxed), "正在传的停下");
             })
         });
     }

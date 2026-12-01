@@ -27,10 +27,18 @@ impl FileManager {
     /// 停止：排队的不传了，正在传的在下一块时停下（服务器 / 本地原有的同名文件不受影响）。
     pub fn stop_transfers(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
-        if let Some(stop) = &self.current {
+        if let Some((_, stop)) = &self.current {
             stop.store(true, Ordering::Relaxed);
         }
         cx.notify();
+    }
+
+    /// 会话没了：它排着的不传了，正在传的停下。
+    pub(super) fn forget_transfers(&mut self, session_id: &str) {
+        self.queue.retain(|job| job.session.session_id != session_id);
+        if let Some((_, stop)) = self.current.as_ref().filter(|(session, _)| session == session_id) {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn core_event(&mut self, event: &CoreEvent, cx: &mut Context<Self>) {
@@ -272,7 +280,7 @@ pub(super) struct WaitingUpload {
 
 /// 传输队列里的一项。
 pub(super) struct Job {
-    session: FileSession,
+    pub(super) session: FileSession,
     op: Op,
     source: String,
     destination: String,
@@ -283,6 +291,14 @@ pub(super) struct Job {
 impl Job {
     pub(super) fn new(session: FileSession, op: Op, source: String, destination: String) -> Self {
         Self { session, op, source, destination, seq: 0 }
+    }
+}
+
+/// 叫停了（点了停止、会话关掉了）以后传输报的错不算失败、不弹框：通道被关掉时报的是断开的错，不一定是「已停止」。
+pub(super) fn after_stop(outcome: Outcome, stopped: bool) -> Outcome {
+    match outcome {
+        Outcome::Failed(_) if stopped => Outcome::Stopped,
+        other => other,
     }
 }
 
@@ -390,7 +406,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
     let name = basename(&source);
     let stop = Arc::new(AtomicBool::new(false));
     let started = this.update(cx, |this, cx| {
-        this.current = Some(stop.clone());
+        this.current = Some((session.session_id.clone(), stop.clone()));
         this.speed.reset();
         this.hide_status = None;
         let queued = if this.queue.is_empty() { String::new() } else { tr!(" · 还有 {} 个", this.queue.len()) };
@@ -431,6 +447,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
             return Outcome::Cancelled;
         }
     }
+    let stopped = stop.clone();
     let outcome = match op {
         Op::UploadFile | Op::UploadDir => upload_with_sudo(this, cx, &session, source, destination, matches!(op, Op::UploadDir), stop).await,
         Op::DownloadFile => {
@@ -449,6 +466,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
             )
         }
     };
+    let outcome = after_stop(outcome, stopped.load(Ordering::Relaxed));
     let finished = outcome.clone();
     let _ = this.update_in(cx, |this, window, cx| {
         this.current = None;
@@ -587,7 +605,15 @@ pub(super) async fn ask_password(cx: &mut AsyncWindowContext, options: Options, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Finished, Op, conflict_text, finished_message};
+    use super::{Finished, Op, Outcome, after_stop, conflict_text, finished_message};
+
+    #[test]
+    fn errors_after_a_stop_are_not_failures() {
+        let gone = || Outcome::Failed("session not found: 3f2a".into());
+        assert_eq!(after_stop(gone(), true), Outcome::Stopped, "会话关掉了：不弹「上传失败」");
+        assert_eq!(after_stop(gone(), false), gone(), "没叫停：照常报错");
+        assert_eq!(after_stop(Outcome::Ok, true), Outcome::Ok, "停之前就传完了");
+    }
 
     #[test]
     fn finished_transfers_say_where_the_file_went() {
