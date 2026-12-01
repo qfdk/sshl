@@ -689,6 +689,16 @@ impl Workspace {
                 self.reopen_new_connection(window, cx);
                 cx.notify();
             }
+            // 已有标签原地重连失败（没信任主机也算；旧会话在开始重连时已经忘掉了，见 `SessionEnded`）：标签是灰点，
+            // 当前标签的话文件管理显示已断开（带「重新连接」），系统页清掉机器——重连途中切回这个标签时它们只是空着
+            TerminalEvent::Failed(_) | TerminalEvent::Declined => {
+                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
+                    if self.active.as_deref() == Some(connection_id.as_str()) {
+                        self.show_disconnected(&connection_id, window, cx);
+                    }
+                    cx.notify();
+                }
+            }
             // 本机 shell 退出（exit、^D）：标签直接关掉，同 Ghostty / Terminal
             TerminalEvent::Closed => {
                 if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
