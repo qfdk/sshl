@@ -119,6 +119,12 @@ impl Settings {
 
 impl Global for Settings {}
 
+/// 磁盘上的那份（最后一次写盘的）。设置对话框开着时内存里有预览着、还没保存的（配色、语言、快捷键…），
+/// `update` 只把它自己改的那几项写到这份上再写盘，不把预览顺带写进去。
+struct Saved(Settings);
+
+impl Global for Saved {}
+
 pub fn clamp_font_size(size: f32) -> f32 {
     if size.is_finite() && size > 0.0 { size.clamp(8.0, 40.0) } else { DEFAULT_FONT_SIZE }
 }
@@ -135,6 +141,7 @@ fn path() -> Option<PathBuf> {
 pub fn init(cx: &mut App) {
     let settings = load();
     i18n::set(settings.language.resolve());
+    cx.set_global(Saved(settings.clone()));
     cx.set_global(settings);
 }
 
@@ -142,10 +149,28 @@ pub fn get(cx: &App) -> &Settings {
     cx.global::<Settings>()
 }
 
-/// 改设置并立即写盘。
+/// 改设置并立即写盘。写盘的是磁盘上那份加上这次改的几项（[`with_changes`]）：设置对话框里预览着没保存的不跟着写进去。
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+    let before = cx.global::<Settings>().clone();
     preview(cx, change);
-    save(cx.global::<Settings>());
+    let saved = cx.try_global::<Saved>().map_or_else(|| before.clone(), |saved| saved.0.clone());
+    let written = with_changes(&saved, &before, cx.global::<Settings>());
+    write(cx, written);
+}
+
+/// `saved` 上换上 `before` → `after` 之间变了的那几项（按 settings.json 里的字段比）。
+fn with_changes(saved: &Settings, before: &Settings, after: &Settings) -> Settings {
+    let fields = |settings: &Settings| match serde_json::to_value(settings) {
+        Ok(serde_json::Value::Object(fields)) => Some(fields),
+        _ => None,
+    };
+    let (Some(mut out), Some(old), Some(new)) = (fields(saved), fields(before), fields(after)) else { return after.clone() };
+    for (key, value) in new {
+        if old.get(&key) != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(out)).unwrap_or_else(|_| after.clone())
 }
 
 /// 只改内存里的设置并重绘（设置对话框的实时预览），不写盘；`replace` 可整份换回。
@@ -174,8 +199,15 @@ pub fn replace(cx: &mut App, settings: Settings) {
     cx.refresh_windows();
 }
 
-pub fn persist(cx: &App) {
-    save(cx.global::<Settings>());
+/// 把内存里的设置整份写盘（设置对话框的「保存」）。
+pub fn persist(cx: &mut App) {
+    let settings = cx.global::<Settings>().clone();
+    write(cx, settings);
+}
+
+fn write(cx: &mut App, settings: Settings) {
+    save(&settings);
+    cx.set_global(Saved(settings));
 }
 
 fn load() -> Settings {
@@ -188,8 +220,8 @@ fn load() -> Settings {
     migrated
 }
 
-/// 写盘（不动内存里的设置）。一般用 `update` / `persist`；设置对话框「关于」页的开关要只写那一项（`settings_dialog::saved_with`）。
-pub fn save(settings: &Settings) {
+/// 写盘（不动内存里的设置）。外面用 `update` / `persist`，它们同时记下磁盘上是哪一份。
+fn save(settings: &Settings) {
     let Some(path) = path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -411,6 +443,22 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains(r#""keyBindings":{"quick-connect":["ctrl-alt-k"],"show-system":[]}"#), "{json}");
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+    }
+
+    /// 设置对话框开着、预览着没保存的配色 / 语言 / 紧凑标题栏时按 ⌘B（或在更新提示里点「以后再说」）：
+    /// 写盘的只有这次改的那一项，预览的不跟着写进去（以前整份写盘，关掉对话框不保存，下次启动还是预览的）。
+    #[test]
+    fn an_update_while_settings_are_previewed_writes_only_its_own_change() {
+        let saved = Settings::default();
+        let previewing = Settings { terminal_theme: "nord".into(), language: Language::En, compact_title_bar: false, ..saved.clone() };
+        let after = Settings { sidebar_collapsed: true, ..previewing.clone() };
+        assert_eq!(with_changes(&saved, &previewing, &after), Settings { sidebar_collapsed: true, ..Settings::default() });
+        // 「关于」页的开关、「以后再说」也是这样：只写这一项
+        let after = Settings { auto_check_updates: false, skipped_update: "v0.8.0".into(), ..previewing.clone() };
+        assert_eq!(with_changes(&saved, &previewing, &after), Settings { auto_check_updates: false, skipped_update: "v0.8.0".into(), ..Settings::default() });
+        // 没有预览时就是改完的整份
+        let after = Settings { font_size: 18., ..saved.clone() };
+        assert_eq!(with_changes(&saved, &saved, &after), after);
     }
 
     #[test]

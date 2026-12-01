@@ -1036,7 +1036,7 @@ impl SettingsDialog {
     /// 主体是一张和系统页指标卡一样的卡片：三段同色浅底，各一个圆形图标位、小标题、大号的值、一行能点的小字——
     /// 版本（复制版本信息）、更新（状态跟着检查结果换颜色，检查更新 / 前往下载）、数据目录（在访达中打开）。
     /// 上面图标、名字、一句介绍；下面打开时检查的开关、一排链接，最底下版权和特别感谢 Voilà Pro（小图标一行字，不放横幅）。
-    /// 开关点了就生效、马上写盘（只写这一项，见 [`saved_with`]）。
+    /// 开关点了就生效、马上写盘（只写这一项，见 `toggle_auto_check`）。
     fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let auto_check = settings::get(cx).auto_check_updates;
         let version = update::current_version();
@@ -1341,12 +1341,12 @@ impl SettingsDialog {
         .detach();
     }
 
-    /// 「关于」页的「打开 SSHL 时检查更新」：点了就生效、马上写盘（只写这一项）。
+    /// 「关于」页的「打开 SSHL 时检查更新」：点了就生效、马上写盘（`settings::update` 只写这一项，别的页预览着没保存的不跟着写）。
+    /// 也记进打开时的设置（`snapshot`）：关掉对话框时不再把它还原回去。
     fn toggle_auto_check(&mut self, cx: &mut Context<Self>) {
         let on = !settings::get(cx).auto_check_updates;
-        settings::preview(cx, |s| s.auto_check_updates = on);
-        let written = saved_with(&mut self.snapshot, settings::get(cx), |s| s.auto_check_updates = on);
-        settings::save(&written);
+        settings::update(cx, |s| s.auto_check_updates = on);
+        self.snapshot.auto_check_updates = on;
         cx.notify();
     }
 
@@ -1695,13 +1695,6 @@ fn home_relative(path: &std::path::Path) -> String {
     }
 }
 
-/// 「关于」页的开关点了就写盘：把这一项记进打开时的设置（`snapshot`，关掉对话框时不再还原它），
-/// 写盘的是当前设置去掉别的页预览着没保存的（同关掉不保存），再带上这一项。返回要写盘的设置。
-fn saved_with(snapshot: &mut Settings, current: &Settings, change: impl FnOnce(&mut Settings)) -> Settings {
-    change(snapshot);
-    unsaved_reverted(snapshot, current)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1745,20 +1738,6 @@ mod tests {
             reverted,
             Settings { sidebar_collapsed: true, collapsed_groups: vec!["k3s".into()], ..Settings::default() }
         );
-    }
-
-    /// 「关于」页的开关点了就写盘（这一页没有保存按钮）：写的是打开对话框时的设置加上这一项，
-    /// 别的页预览着没保存的（这里是字号、深色）不跟着写进去；之后关掉对话框，这一项也不会被还原。
-    #[test]
-    fn an_about_switch_is_saved_alone() {
-        let mut snapshot = Settings::default();
-        let previewed = Settings { font_size: 22., appearance: Appearance::Dark, sidebar_collapsed: true, ..Settings::default() };
-        let written = saved_with(&mut snapshot, &previewed, |s| s.auto_check_updates = false);
-        assert_eq!(written, Settings { auto_check_updates: false, sidebar_collapsed: true, ..Settings::default() });
-        assert!(!snapshot.auto_check_updates, "关掉对话框时按打开时的设置还原：这一项已经存了，不能被还原回去");
-        let closed = unsaved_reverted(&snapshot, &Settings { auto_check_updates: false, ..previewed });
-        assert!(!closed.auto_check_updates);
-        assert_eq!(closed.font_size, DEFAULT_FONT_SIZE);
     }
 
     #[test]
