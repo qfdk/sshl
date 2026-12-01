@@ -190,13 +190,16 @@ async fn open_sftp_as(
     via: Via,
     password: Option<&str>,
 ) -> AppResult<Sftp> {
-    let ready = if su_needs_password(via, password, login_user) {
-        // 没密码就不跑 su：空密码同样会记一次认证失败
-        Err(AppError::Other(format!("SUDO_PASSWORD_REQUIRED: {}", crate::tr!("需要 {} 的密码", user))))
-    } else {
-        wait_for_sftp_ready(&mut channel, user, via, password).await
-    };
-    if let Err(e) = ready {
+    if su_needs_password(via, password, login_user) {
+        // 没密码就不跑 su：空密码同样会记一次认证失败。先看他的登录 shell：是 nologin 的话不是 root 跟不过去，
+        // 直接说清楚，不去要一个他多半根本没有的密码（这条通道上跑完就关了，不用再关）
+        let (_, out, _) = exec_capture(channel, &terminal_user::login_shell_check(user), None).await?;
+        return Err(AppError::Other(match terminal_user::su_refusal(user, &out) {
+            Some(why) => format!("SUDO_FAILED: {why}"),
+            None => format!("SUDO_PASSWORD_REQUIRED: {}", crate::tr!("需要 {} 的密码", user)),
+        }));
+    }
+    if let Err(e) = wait_for_sftp_ready(&mut channel, user, via, password).await {
         // russh 的 Channel 丢弃时不会关通道：不显式关，密码错后 sudo 会一直等第二次输入、
         // 占着该用户的 sudo 时间戳锁，之后所有 sudo 都卡住
         let _ = channel.eof().await;
@@ -243,6 +246,9 @@ async fn wait_for_sftp_ready(
                 if log.contains(terminal_user::NO_SFTP_SERVER) {
                     return Err(AppError::Other(format!("SUDO_FAILED: {}", crate::tr!("服务器上找不到 sftp-server，无法以该用户身份管理文件"))));
                 }
+                if let Some(why) = terminal_user::su_refusal(user, &log) {
+                    return Err(AppError::Other(format!("SUDO_FAILED: {why}")));
+                }
                 let text = terminal_user::clean_auth_noise(&log);
                 let marker = if via == Via::Sudo { sudo_failure(&text) } else { terminal_user::su_failure(&text) };
                 return Err(AppError::Other(format!("{marker}: {text}")));
@@ -269,7 +275,8 @@ pub(crate) async fn exec_as_file_user_watching(
     let input = e.password.as_ref().map(|p| format!("{p}\n"));
     let wrapped = terminal_user::run_as_command(&e.user, e.via, e.password.is_some(), cmd);
     let (status, out, err) = exec_capture_watching(channel, &wrapped, input.as_deref().map(str::as_bytes), on_stdout).await?;
-    Ok((status, terminal_user::clean_auth_noise(&out), terminal_user::clean_auth_noise(&err)))
+    let err = terminal_user::su_refusal(&e.user, &err).unwrap_or_else(|| terminal_user::clean_auth_noise(&err));
+    Ok((status, terminal_user::clean_auth_noise(&out), err))
 }
 
 pub(crate) async fn run_as_file_user(session: &SshSession, cmd: &str) -> AppResult<String> {
@@ -2519,6 +2526,90 @@ mod tests {
         file_switch_user(&state, "alice".into(), Some("frank".into()), Some("su".into()), Some("frankpw".into()), None).await.unwrap();
         assert_eq!(file_shell(&state, "alice".into(), "id -un".into()).await.unwrap().trim(), "frank");
         round(&state, "alice", "frank").await;
+    }
+
+    /// SSH 以 root 登录，终端里 `su -s /bin/bash www-data`（www-data 的登录 shell 是 /usr/sbin/nologin，`su www-data -c` 进不去）：
+    /// 文件管理照样跟过去——认出是 www-data，以他的身份起 SFTP（主目录 /var/www，上传的文件归他）、执行命令、读终端目录，系统页的命令也以他跑。
+    /// /etc/shells 里没有的 shell（sync 的 /bin/sync）一样绕开；登录 shell 正常的 bob 照旧。普通用户 alice 跟不过去：不要密码，直接说清楚。
+    /// 容器同 sudo_upload_against_real_linux（要能以 root 登录 SSH）：
+    /// `SSHL_SUDO_IT=127.0.0.1:2223 cargo test --lib nologin_account_against_real_linux -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "需要 SSHL_SUDO_IT=host:port 指向 sudo 测试容器"]
+    async fn nologin_account_against_real_linux() {
+        use super::{exec_capture, file_list, file_shell, file_switch_user, file_terminal_cwd, file_terminal_user, open_sftp_as};
+        use crate::server_info::Machine;
+        use crate::ssh::SshSession;
+        use crate::state::AppState;
+        use crate::terminal_user::Via;
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        let Ok(target) = std::env::var("SSHL_SUDO_IT") else { return };
+        let (host, port) = target.split_once(':').unwrap();
+        let port: u16 = port.parse().unwrap();
+        let login = |user: &'static str, pw: &'static str| async move {
+            crate::ssh::do_handshake(host, port, user, crate::ssh::Credentials::Password(pw), crate::known_hosts::HostKeyCheck::trust_any_for_tests()).await.unwrap()
+        };
+        type H = std::sync::Arc<russh::client::Handle<crate::ssh::ClientHandler>>;
+        async fn exec(h: &H, cmd: &str) -> (u32, String, String) {
+            exec_capture(h.channel_open_session().await.unwrap(), cmd, None).await.unwrap()
+        }
+        let root = login("root", "rootpw").await;
+        assert_eq!(exec(&root, "getent passwd www-data | cut -d: -f7").await.1.trim(), "/usr/sbin/nologin", "前提");
+        let (status, out, _) = exec(&root, "su www-data -c 'id -un'").await;
+        assert!(status != 0 && out.contains("not available"), "前提：不绕开 nologin 的话 su 进不去：{out}");
+
+        let state = AppState::new();
+        state.insert("root".into(), Arc::new(SshSession::for_test(root.clone(), "root"))).await;
+        let mut term = root.channel_open_session().await.unwrap();
+        term.request_pty(false, "xterm-256color", 120, 40, 0, 0, &[]).await.unwrap();
+        term.request_shell(false).await.unwrap();
+        let mut seen = String::new();
+        for (line, until) in [("echo ready", "ready"), ("su -s /bin/bash www-data", ""), ("cd /tmp && echo who=$(id -un)", "who=www-data")] {
+            term.data(format!("{line}\n").as_bytes()).await.unwrap();
+            let wait = async {
+                while let Some(msg) = term.wait().await {
+                    if let russh::ChannelMsg::Data { data } = msg {
+                        seen.push_str(&String::from_utf8_lossy(&data));
+                        if seen.contains(until) {
+                            return;
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("终端里等不到 {until:?}：{seen}"));
+            seen.clear();
+        }
+        let who = file_terminal_user(&state, "root".into()).await.unwrap();
+        assert_eq!((who.user.as_str(), who.via), ("www-data", Some("su")), "认出终端是 www-data");
+        // root 跑 su 不要密码，同应用：不带密码切
+        file_switch_user(&state, "root".into(), Some("www-data".into()), Some("su".into()), None, None).await.unwrap();
+        assert_eq!(file_shell(&state, "root".into(), "id -un".into()).await.unwrap().trim(), "www-data");
+        assert_eq!(file_terminal_cwd(&state, "root".into()).await.unwrap().as_deref(), Some("/tmp"), "以 www-data 读终端目录");
+        assert!(file_list(&state, "root".into(), "/var/www".into()).await.is_ok());
+        assert!(file_list(&state, "root".into(), "/root".into()).await.is_err(), "SFTP 以 www-data 运行：/root 看不了");
+        let procs = crate::server_info::processes(&state, &Machine::Remote("root".into())).await.unwrap();
+        assert!(procs.iter().any(|p| p.user == "www-data"), "系统页的命令也以 www-data 跑通了");
+        let sftp = open_sftp_as(root.channel_open_session().await.unwrap(), "root", "www-data", Via::Su, None).await.unwrap();
+        assert_eq!(sftp.canonicalize(".").await.unwrap(), "/var/www", "主目录是 www-data 的");
+        let mut f = sftp.create("/var/www/by-www.txt").await.unwrap();
+        f.write_all(b"www").await.unwrap();
+        f.shutdown().await.unwrap();
+        assert_eq!(exec(&root, "stat -c %U /var/www/by-www.txt && rm -f /var/www/by-www.txt").await.1.trim(), "www-data", "上传的文件归 www-data");
+
+        // /etc/shells 里没有的 shell 也绕开；登录 shell 正常的 bob 照旧（su bob -c）
+        file_switch_user(&state, "root".into(), Some("sync".into()), Some("su".into()), None, None).await.unwrap();
+        assert_eq!(file_shell(&state, "root".into(), "id -un".into()).await.unwrap().trim(), "sync");
+        file_switch_user(&state, "root".into(), Some("bob".into()), Some("su".into()), None, None).await.unwrap();
+        assert_eq!(file_shell(&state, "root".into(), "id -un; echo $HOME".into()).await.unwrap().trim(), "bob\n/home/bob");
+        let sftp = open_sftp_as(root.channel_open_session().await.unwrap(), "root", "bob", Via::Su, None).await.unwrap();
+        assert_eq!(sftp.canonicalize(".").await.unwrap(), "/home/bob");
+
+        // 普通用户：su 绕不过 nologin。没密码时不找用户要（www-data 本来就没密码），给了密码也不去跑 su
+        let alice = login("alice", "alicepw").await;
+        for pw in [None, Some("whatever")] {
+            let err = open_sftp_as(alice.channel_open_session().await.unwrap(), "alice", "www-data", Via::Su, pw).await.err().expect("应当失败").to_string();
+            assert!(err.contains("SUDO_FAILED") && err.contains("/usr/sbin/nologin"), "{pw:?}: {err}");
+        }
     }
 
     /// 真的 GNU chmod：权限对话框把 2775 的目录改成 775，setgid 真的去掉了；再改回 2775 也行。

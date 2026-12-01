@@ -35,6 +35,10 @@ pub const TABLE: super::Table = &[
     ("需要密码", "A password is required"),
     ("切换到 {} 超时 {}", "Timed out switching to {} {}"),
     (
+        "{0} 的登录 shell 是 {1}，不能执行命令，只有 root 才能用 su 绕过它。以 root 登录 SSH，或者在登录 shell 里直接用 sudo -u {0} -s 切过去，文件管理就能跟上。",
+        "{0}'s login shell is {1}, which can't run commands, and only root can get past it with su. Log in over SSH as root, or switch with sudo -u {0} -s straight from your login shell, and the file manager can follow.",
+    ),
+    (
         "服务器上找不到 sftp-server，无法以该用户身份管理文件",
         "sftp-server was not found on the server, so files can't be managed as that user",
     ),

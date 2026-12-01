@@ -176,15 +176,69 @@ pub const SU_PROMPT: &str = "Password:";
 /// 以 `user` 身份跑 `cmd`（POSIX sh 脚本），密码从 stdin 给：sudo 要登录用户的密码，su 要目标用户的密码
 /// （util-linux su 没有 tty 也从 stdin 读）。LC_ALL=C 让提示和报错保持英文，便于识别。
 /// 结果本身也是 sh 脚本，经 exec 发出去时同样要包 [`shell_command::remote`]。su 的 `-c` 由目标用户自己的 shell 解析
-/// （可能是 fish，FreeBSD 的 root 是 csh），所以那一层也是 remote。
+/// （可能是 fish，FreeBSD 的 root 是 csh），所以那一层也是 remote；那个 shell 不能执行命令时见 [`su_command`]。
 pub fn run_as_command(user: &str, via: Via, with_password: bool, cmd: &str) -> String {
     match via {
         Via::Sudo => {
             let auth = if with_password { format!("-S -p {}", quote(SUDO_PROMPT)) } else { "-n".into() };
             format!("LC_ALL=C sudo {auth} -u {} sh -c {}", quote(user), quote(cmd))
         }
-        Via::Su => format!("LC_ALL=C su {} -c {}", quote(user), quote(&shell_command::remote(cmd))),
+        Via::Su => su_command(user, &shell_command::remote(cmd)),
     }
+}
+
+/// 目标用户的登录 shell 不能执行命令（nologin、false）、跑 su 的又不是 root 时，su 脚本不去跑 su，
+/// 在 stderr 打这个标记（`标记:那个 shell`）就退出：普通用户的 su 绕不过这种 shell，跑了也只会看到
+/// 「This account is currently not available.」或者什么都没有（false）。界面上的说明见 [`su_refusal`]。
+pub const NO_LOGIN_SHELL: &str = "SSHL_NO_LOGIN_SHELL";
+
+/// 在服务器上查 `$u` 的家目录和登录 shell（getent；没有 getent 的读 /etc/passwd；macOS 的用户在 dscl 里），
+/// 设好 h（家目录）、s（登录 shell）和 x：`no` = nologin / false，不能执行命令；`odd` = /etc/shells 里没有
+/// （su 自己也把这种当受限 shell：git-shell、sync 的 /bin/sync…）；空 = 正常的 shell，或者查不到。都不读 stdin（su 的密码在那儿）。
+const LOGIN_SHELL_LOOKUP: &str = "p=$( { getent passwd \"$u\" || awk -F: -v u=\"$u\" '$1 == u' /etc/passwd; } 2>/dev/null </dev/null | head -n 1 | cut -d: -f6-7); \
+     if [ -z \"$p\" ] && command -v dscl >/dev/null 2>&1; then \
+     p=$(dscl . -read \"/Users/$u\" NFSHomeDirectory 2>/dev/null </dev/null | sed -n 's/^NFSHomeDirectory: //p'):$(dscl . -read \"/Users/$u\" UserShell 2>/dev/null </dev/null | sed -n 's/^UserShell: //p'); fi; \
+     h=${p%:*}; s=${p##*:}; x=; \
+     case \"$s\" in */nologin|*/false) x=no ;; '') ;; *) if [ -r /etc/shells ] && ! grep -qxF -- \"$s\" /etc/shells; then x=odd; fi ;; esac";
+
+/// `su 用户 -c 命令`，`-c` 由目标用户的登录 shell 解析。它不能执行命令时（www-data 的 nologin，见 [`LOGIN_SHELL_LOOKUP`]），
+/// root 跑 su 就绕开它：Linux 的 su（util-linux、shadow、BusyBox）用 `-s /bin/sh`；macOS / BSD 的 su 没有 -s，
+/// 用 `-m`（man su 的例子 `su -m operator -c poweroff` 就是这个用法）——它跑调用者自己的登录 shell（FreeBSD 老版本的 root 是 csh，
+/// `命令` 已经是 remote 包好的一行）、环境原样不动，所以先把 HOME / USER / LOGNAME / SHELL 换成目标用户的（同 su 平常设的，
+/// sftp-server 从 $HOME 开始，也不去读 root 的 shell 配置）。这两个只有 root 能对受限账户用（util-linux 对普通用户忽略 -s，BSD 拒绝 -m），
+/// 所以不是 root、登录 shell 又是 nologin / false 时不跑 su，打 [`NO_LOGIN_SHELL`] 退出。
+/// 其余情况（正常账户）照旧是 `su 用户 -c 命令`，一个字不变。在服务器上现查现定，不在本机猜。
+fn su_command(user: &str, cmd: &str) -> String {
+    format!(
+        "LC_ALL=C; export LC_ALL; u={}; c={}; {LOGIN_SHELL_LOOKUP}; \
+         if [ -n \"$x\" ] && [ \"$(id -u)\" = 0 ]; then \
+         if [ \"$(uname -s)\" = Linux ]; then exec su -s /bin/sh \"$u\" -c \"$c\"; fi; \
+         HOME=${{h:-/}}; USER=$u; LOGNAME=$u; SHELL=/bin/sh; export HOME USER LOGNAME SHELL; exec su -m \"$u\" -c \"$c\"; fi; \
+         if [ \"$x\" = no ]; then echo \"{NO_LOGIN_SHELL}:$s\" >&2; exit 126; fi; \
+         exec su \"$u\" -c \"$c\"",
+        quote(user),
+        quote(cmd)
+    )
+}
+
+/// 不跑 su，只看要不要跟过去也是白搭：`user` 的登录 shell 不能执行命令、我们又不是 root 时在 stdout 打 [`NO_LOGIN_SHELL`]。
+/// 没有密码、正要找用户要的时候先跑它——这种账户多半根本没设密码，要了也跟不过去。
+pub fn login_shell_check(user: &str) -> String {
+    format!(
+        "u={}; {LOGIN_SHELL_LOOKUP}; if [ \"$x\" = no ] && [ \"$(id -u)\" != 0 ]; then echo \"{NO_LOGIN_SHELL}:$s\"; fi",
+        quote(user)
+    )
+}
+
+/// 输出里有 [`NO_LOGIN_SHELL`]（su 脚本 / [`login_shell_check`] 打的）：给用户看的说明。
+pub fn su_refusal(user: &str, output: &str) -> Option<String> {
+    let (_, rest) = output.split_once(NO_LOGIN_SHELL)?;
+    let shell = rest.strip_prefix(':')?.lines().next().unwrap_or("").trim();
+    Some(crate::tr!(
+        "{0} 的登录 shell 是 {1}，不能执行命令，只有 root 才能用 su 绕过它。以 root 登录 SSH，或者在登录 shell 里直接用 sudo -u {0} -s 切过去，文件管理就能跟上。",
+        user,
+        shell
+    ))
 }
 
 /// 切到目标用户后起 sftp-server：先进他的家目录（文件管理的「主目录」随之变成 /root 等），
@@ -224,31 +278,89 @@ mod tests {
 
     /// 同服务器上：登录 shell 是 `login`（`login -c 发出去的命令`），su 过去的用户的 shell 是 `target`（`target -c su 的 -c 参数`）。
     fn run_with_fakes_in(login: &str, target: &str, cmd: &str, stdin: &[u8]) -> std::process::Output {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let bin = std::env::temp_dir().join(format!("sshl-fake-su-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&bin).unwrap();
-        // 假 su / sudo：只认密码 rootpw / alicepw，然后照常执行 -c 后的命令（su 交给目标用户的 shell）
-        let fakes = [
-            ("su", "#!/bin/sh\nread -r pw; [ \"$pw\" = rootpw ] || { echo 'su: Authentication failure' >&2; exit 1; }\nshift; [ \"$1\" = -c ] && exec \"$SSHL_FAKE_TARGET_SHELL\" -c \"$2\"\n"),
-            ("sudo", "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -S) read -r pw; [ \"$pw\" = alicepw ] || exit 1; shift;; -p|-u) shift 2;; -n) shift;; *) break;; esac; done\nexec \"$@\"\n"),
-        ];
-        for (name, body) in fakes {
-            std::fs::write(bin.join(name), body).unwrap();
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        Fake { login, target, ..Fake::default() }.run(cmd, stdin).out
+    }
+
+    /// 一台假服务器：su / sudo / getent / dscl / id / uname 都是假的，放在 PATH 最前面。
+    struct Fake<'a> {
+        /// 登录 shell：解析 exec 发出去的那一层。
+        login: &'a str,
+        /// su 过去的用户在 passwd 里记的登录 shell，也是假 su 拿来解析 `-c` 的那个；
+        /// `nologin` / `false` 指这台假服务器 sbin 里的（不能执行命令）。
+        target: &'a str,
+        /// 跑 su 的是 root：su 不要密码，`-s` / `-m` 才管用。
+        root: bool,
+        /// `uname -s`。
+        os: &'a str,
+        /// passwd 从哪查得到：`getent`（Linux / BSD）、`dscl`（macOS），都不是就哪儿都查不到。
+        db: &'a str,
+        /// `su -m` 跑的调用者自己的登录 shell（FreeBSD 老版本的 root 是 csh）。
+        caller_shell: &'a str,
+    }
+
+    impl Default for Fake<'_> {
+        fn default() -> Self {
+            Fake { login: "sh", target: "sh", root: false, os: "Linux", db: "", caller_shell: "sh" }
         }
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        // HOME 指到空目录：不读这台机器上 zsh / fish / csh 的个人配置
-        let mut child = std::process::Command::new(login).arg("-c").arg(crate::shell_command::remote(cmd))
-            .env("PATH", path).env("SSHL_FAKE_TARGET_SHELL", target).env("HOME", &bin).env("XDG_CONFIG_HOME", &bin).current_dir(&bin)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-            .spawn().unwrap();
-        child.stdin.take().unwrap().write_all(stdin).unwrap();
-        let out = child.wait_with_output().unwrap();
-        let injected = bin.join("pwned").exists();
-        let _ = std::fs::remove_dir_all(&bin);
-        assert!(!injected, "{login} → {target}：注入的命令跑了");
-        out
+    }
+
+    struct Ran {
+        out: std::process::Output,
+        /// 假 su 收到的参数；没跑 su 为 None。
+        su_args: Option<Vec<String>>,
+    }
+
+    impl Fake<'_> {
+        fn run(&self, cmd: &str, stdin: &[u8]) -> Ran {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            let bin = std::env::temp_dir().join(format!("sshl-fake-su-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(bin.join("sbin")).unwrap();
+            // 假 su（同 util-linux / BSD）：-s 只对 root 管用（普通用户的被忽略）；-m 跑调用者的登录 shell、环境不动，
+            // 普通用户对受限账户用会被拒绝。不是 root 要密码 rootpw，然后把 -c 后的命令交给选定的 shell。
+            // 假 sudo：只认密码 alicepw。getent / dscl 按 db 答 passwd，id -u / uname -s 按设定答。
+            let fakes = [
+                ("su", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SSHL_FAKE_BIN/su.args\"\nshell=$SSHL_FAKE_TARGET_SHELL\n\
+                        while :; do case \"$1\" in -s) [ \"$(id -u)\" = 0 ] && shell=$2; shift 2;; \
+                        -m) [ \"$(id -u)\" = 0 ] || { echo 'su: permission denied (shell)' >&2; exit 1; }; shell=$SSHL_FAKE_CALLER_SHELL; shift;; *) break;; esac; done\n\
+                        [ \"$(id -u)\" = 0 ] || { read -r pw; [ \"$pw\" = rootpw ] || { echo 'su: Authentication failure' >&2; exit 1; }; }\n\
+                        shift; [ \"$1\" = -c ] && exec \"$shell\" -c \"$2\"\n"),
+                ("sudo", "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -S) read -r pw; [ \"$pw\" = alicepw ] || exit 1; shift;; -p|-u) shift 2;; -n) shift;; *) break;; esac; done\nexec \"$@\"\n"),
+                ("getent", "#!/bin/sh\n[ \"$SSHL_FAKE_DB\" = getent ] && [ \"$1\" = passwd ] || exit 2\necho \"$2:x:33:33:svc:/home/$2:$SSHL_FAKE_TARGET_SHELL\"\n"),
+                ("dscl", "#!/bin/sh\n[ \"$SSHL_FAKE_DB\" = dscl ] || exit 1\ncase \"$4\" in NFSHomeDirectory) echo 'NFSHomeDirectory: /Library/WebServer';; UserShell) echo \"UserShell: $SSHL_FAKE_TARGET_SHELL\";; esac\n"),
+                ("id", "#!/bin/sh\n[ \"$1\" = -u ] && [ -n \"$SSHL_FAKE_UID\" ] && { echo \"$SSHL_FAKE_UID\"; exit 0; }\nexec /usr/bin/id \"$@\"\n"),
+                ("uname", "#!/bin/sh\n[ \"$1\" = -s ] && { echo \"$SSHL_FAKE_OS\"; exit 0; }\nexec /usr/bin/uname \"$@\"\n"),
+                ("sbin/nologin", "#!/bin/sh\necho 'This account is currently not available.'\nexit 1\n"),
+                ("sbin/false", "#!/bin/sh\nexit 1\n"),
+            ];
+            for (name, body) in fakes {
+                std::fs::write(bin.join(name), body).unwrap();
+                std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let target = match self.target {
+                "nologin" | "false" => bin.join("sbin").join(self.target).display().to_string(),
+                other => other.to_string(),
+            };
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            // HOME 指到空目录：不读这台机器上 zsh / fish / csh 的个人配置
+            let mut command = std::process::Command::new(self.login);
+            command.arg("-c").arg(crate::shell_command::remote(cmd))
+                .env("PATH", path).env("SSHL_FAKE_BIN", &bin).env("SSHL_FAKE_TARGET_SHELL", &target).env("SSHL_FAKE_DB", self.db)
+                .env("SSHL_FAKE_OS", self.os).env("SSHL_FAKE_CALLER_SHELL", self.caller_shell)
+                .env("HOME", &bin).env("XDG_CONFIG_HOME", &bin).env_remove("SSHL_FAKE_UID").current_dir(&bin)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            if self.root {
+                command.env("SSHL_FAKE_UID", "0");
+            }
+            let mut child = command.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let su_args = std::fs::read_to_string(bin.join("su.args")).ok().map(|s| s.lines().map(String::from).collect());
+            let injected = bin.join("pwned").exists();
+            let _ = std::fs::remove_dir_all(&bin);
+            assert!(!injected, "{} → {target}：注入的命令跑了", self.login);
+            Ran { out, su_args }
+        }
     }
 
     /// 登录 shell、su 过去的用户的 shell（FreeBSD 的 root 是 csh）都可能不是 POSIX 的：两层都原样，文件名里的东西不会被当成命令。
@@ -270,6 +382,101 @@ mod tests {
             assert!(out.status.success(), "{login} sudo: {}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{login} sudo");
         }
+        // 绕开 nologin 的两条路也一样：Linux 的 su -s /bin/sh；BSD 的 su -m 跑 root 自己的登录 shell（可能是 csh、fish）
+        let csh = ["/bin/csh", "/bin/tcsh"].into_iter().filter(|s| std::path::Path::new(s).exists());
+        for (os, caller_shell) in std::iter::once(("Linux", "sh")).chain(login_shells().into_iter().chain(csh).map(|s| ("FreeBSD", s))) {
+            let fake = Fake { login, target: "nologin", root: true, os, db: "getent", caller_shell };
+            let out = fake.run(&run_as_command("www-data", Via::Su, false, &cmd), b"").out;
+            assert!(out.status.success(), "{os} su → {caller_shell}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{os} su → {caller_shell}");
+        }
+    }
+
+    /// SSH 以 root 登录、终端里 `su -s /bin/bash www-data`：www-data 的登录 shell 是 nologin，`su www-data -c 命令` 只会得到
+    /// 「This account is currently not available」。root 跑 su 时绕开它：Linux 用 -s /bin/sh，macOS / BSD 用 -m（换上他的 HOME 等）。
+    #[test]
+    fn root_follows_into_accounts_whose_login_shell_refuses_commands() {
+        use crate::shell_command::remote;
+        let cmd = "printf '%s|' \"it's\" \"$LC_ALL\"";
+        let expected_args = |opts: &[&str]| -> Vec<String> {
+            opts.iter().map(|s| s.to_string()).chain(["www-data".into(), "-c".into(), remote(cmd)]).collect()
+        };
+        for target in ["nologin", "false"] {
+            let ran = Fake { target, root: true, os: "Linux", db: "getent", ..Fake::default() }.run(&run_as_command("www-data", Via::Su, false, cmd), b"");
+            assert!(ran.out.status.success(), "{target}: {}", String::from_utf8_lossy(&ran.out.stderr));
+            assert_eq!(String::from_utf8_lossy(&ran.out.stdout), "it's|C|", "{target}");
+            assert_eq!(ran.su_args, Some(expected_args(&["-s", "/bin/sh"])), "{target}");
+        }
+        // macOS / BSD 的 su 没有 -s：-m 跑调用者的登录 shell、环境不动，所以 HOME / USER / LOGNAME / SHELL 先换成他的
+        let cmd_env = "printf '%s|' \"$HOME\" \"$USER\" \"$LOGNAME\" \"$SHELL\" \"$LC_ALL\"";
+        for (os, db, home) in [("FreeBSD", "getent", "/home/www-data"), ("Darwin", "dscl", "/Library/WebServer")] {
+            let ran = Fake { target: "false", root: true, os, db, ..Fake::default() }.run(&run_as_command("www-data", Via::Su, false, cmd_env), b"");
+            assert!(ran.out.status.success(), "{os}: {}", String::from_utf8_lossy(&ran.out.stderr));
+            assert_eq!(String::from_utf8_lossy(&ran.out.stdout), format!("{home}|www-data|www-data|/bin/sh|C|"), "{os}");
+            assert_eq!(ran.su_args.as_deref().map(|a| &a[..2]), Some(&["-m".to_string(), "www-data".to_string()][..]), "{os}");
+        }
+        // 不在 /etc/shells 里的（sync 的 /bin/sync、git-shell）su 也当受限 shell：root 一样绕开
+        let odd = std::env::temp_dir().join(format!("sshl-odd-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&odd, "#!/bin/sh\necho refused\nexit 1\n").unwrap();
+        std::fs::set_permissions(&odd, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
+        let ran = Fake { target: odd.to_str().unwrap(), root: true, db: "getent", ..Fake::default() }.run(&run_as_command("www-data", Via::Su, false, cmd), b"");
+        let _ = std::fs::remove_file(&odd);
+        assert_eq!(String::from_utf8_lossy(&ran.out.stdout), "it's|C|", "{}", String::from_utf8_lossy(&ran.out.stderr));
+        assert_eq!(ran.su_args, Some(expected_args(&["-s", "/bin/sh"])));
+    }
+
+    /// 登录 shell 正常的账户（在 /etc/shells 里）、查不到 passwd 的，su 照旧是 `su 用户 -c 命令`，root 和普通用户一样；
+    /// 普通用户碰上 /etc/shells 里没有、但能执行命令的 shell（自己装的 fish）也照旧跑。
+    #[test]
+    fn ordinary_accounts_still_get_plain_su() {
+        let cmd = "printf ok";
+        let plain = Some(vec!["bob".to_string(), "-c".into(), crate::shell_command::remote(cmd)]);
+        let fish = crate::shell_command::tests::fish().filter(|f| !std::fs::read_to_string("/etc/shells").unwrap_or_default().lines().any(|l| l == *f));
+        for (target, db) in [("/bin/sh", "getent"), ("/bin/zsh", "getent"), ("/bin/sh", ""), ("/bin/sh", "dscl")].into_iter().chain(fish.map(|f| (f, "getent"))) {
+            for root in [true, false] {
+                if root && db == "getent" && target.contains("fish") {
+                    continue; // root 会绕开 /etc/shells 里没有的 shell，见上一个测试
+                }
+                let ran = Fake { target, root, db, os: "FreeBSD", ..Fake::default() }.run(&run_as_command("bob", Via::Su, true, cmd), b"rootpw\n");
+                assert!(ran.out.status.success(), "{target} {db} root={root}: {}", String::from_utf8_lossy(&ran.out.stderr));
+                assert_eq!(String::from_utf8_lossy(&ran.out.stdout), "ok", "{target} {db} root={root}");
+                assert_eq!(ran.su_args, plain, "{target} {db} root={root}");
+            }
+        }
+    }
+
+    /// 不是 root：su 绕不过 nologin（util-linux 忽略普通用户的 -s，BSD 拒绝 -m），不跑 su、说清楚为什么；
+    /// 没密码时的预检（login_shell_check）同样认得出，不必先找用户要一个他多半没有的密码。
+    #[test]
+    fn non_root_cannot_follow_into_nologin_accounts_and_says_why() {
+        for target in ["nologin", "false"] {
+            for (os, db) in [("Linux", "getent"), ("Darwin", "dscl")] {
+                let fake = Fake { target, os, db, ..Fake::default() };
+                let ran = fake.run(&run_as_command("www-data", Via::Su, true, "touch pwned"), b"rootpw\n");
+                assert!(!ran.out.status.success(), "{target} {os}");
+                assert_eq!(ran.su_args, None, "{target} {os}: 没跑 su（不会进服务器认证日志）");
+                let err = String::from_utf8_lossy(&ran.out.stderr);
+                let why = su_refusal("www-data", &err).unwrap_or_else(|| panic!("{target} {os}: {err}"));
+                assert!(why.contains(&format!("sbin/{target}，")) && why.contains("www-data"), "{why}");
+                let check = fake.run(&login_shell_check("www-data"), b"").out;
+                let why = su_refusal("www-data", &String::from_utf8_lossy(&check.stdout)).unwrap_or_default();
+                assert!(why.contains(&format!("sbin/{target}，")), "{target} {os}: {why}");
+            }
+        }
+        // 正常账户、root 自己：预检什么都不说，照常要密码 / 不要密码
+        for fake in [Fake { target: "/bin/sh", db: "getent", ..Fake::default() }, Fake { target: "nologin", db: "getent", root: true, ..Fake::default() }] {
+            let check = fake.run(&login_shell_check("www-data"), b"").out;
+            assert!(check.status.success() && check.stdout.is_empty(), "{}", String::from_utf8_lossy(&check.stderr));
+        }
+        assert_eq!(su_refusal("bob", "Password: su: Authentication failure"), None);
+        assert_eq!(
+            su_refusal("www-data", "Password: SSHL_NO_LOGIN_SHELL:/usr/sbin/nologin\n"),
+            Some(crate::tr!(
+                "{0} 的登录 shell 是 {1}，不能执行命令，只有 root 才能用 su 绕过它。以 root 登录 SSH，或者在登录 shell 里直接用 sudo -u {0} -s 切过去，文件管理就能跟上。",
+                "www-data",
+                "/usr/sbin/nologin"
+            ))
+        );
     }
 
     #[test]
@@ -313,6 +520,19 @@ mod tests {
     fn su_to_root_is_root_via_su() {
         let (sshd, procs) = probe("  101   100  1001 pts/0    Ss   bash\n  102   101     0 pts/0    S    su\n  103   102     0 pts/0    S+   bash\n");
         assert_eq!(terminal_user(sshd, &procs), Some((0, Some(Via::Su))));
+    }
+
+    /// SSH 以 root 登录，切到登录 shell 是 nologin 的 www-data（uid 33）：要自己给 shell 才进得去，认出来的还是 www-data。
+    #[test]
+    fn switching_into_a_nologin_account_with_an_explicit_shell_is_that_account() {
+        let user = |rows| { let (sshd, procs) = probe(rows); terminal_user(sshd, &procs) };
+        // su -s /bin/bash www-data
+        assert_eq!(user("  101   100     0 pts/0    Ss   bash\n  102   101     0 pts/0    S    su\n  103   102    33 pts/0    S+   bash\n"), Some((33, Some(Via::Su))));
+        // su -s /bin/sh -l www-data：登录 shell 的进程名带 -
+        assert_eq!(user("  101   100     0 pts/0    Ss   -bash\n  102   101     0 pts/0    S    su\n  103   102    33 pts/0    S+   -sh\n"), Some((33, Some(Via::Su))));
+        // sudo -u www-data bash；sudo 1.9.14+ 的 use_pty 多一层 sudo、换一个 pty
+        assert_eq!(user("  101   100     0 pts/0    Ss   bash\n  102   101     0 pts/0    S+   sudo\n  103   102    33 pts/0    S+   bash\n"), Some((33, Some(Via::Sudo))));
+        assert_eq!(user("  101   100     0 pts/0    Ss   bash\n  102   101     0 pts/0    S+   sudo\n  103   102     0 pts/1    Ss   sudo\n  104   103    33 pts/1    Ss+  bash\n"), Some((33, Some(Via::Sudo))));
     }
 
     #[test]

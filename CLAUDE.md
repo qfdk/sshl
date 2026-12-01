@@ -371,6 +371,12 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   远程删除 / chmod / chown 必须走 `exec_as_file_user` / `file_shell`，不能用普通 exec。chmod 的模式一律写 5 位（`00775`）：
   GNU chmod 遇到 3、4 位数字时保留目录原来的 setuid / setgid，对话框里去掉了也不生效。只自动用所需用户自己保存的密码，
   不去试别的已保存密码。SSH 登录用户是 root 时 su 到谁都不要密码（`su_needs_password`），直接切、不弹框。
+  su 的 `-c` 由目标用户的登录 shell 解析，登录 shell 不能执行命令的账户（root 登录后 `su -s /bin/bash www-data`，www-data 是 nologin）
+  照 `su 用户 -c` 跟不过去：`terminal_user::su_command` 生成的脚本在服务器上现查他的登录 shell（getent → /etc/passwd → macOS 的 dscl），
+  是 nologin / false 或 /etc/shells 里没有、跑 su 的又是 root 时绕开它——Linux 用 `su -s /bin/sh`，macOS / BSD 的 su 没有 -s，用 `su -m`
+  （跑 root 自己的登录 shell、环境不动，所以先把 HOME / USER / LOGNAME / SHELL 换成他的）。不是 root 绕不过去（util-linux 忽略 -s、BSD 拒绝 -m）：
+  脚本不跑 su、打 `SSHL_NO_LOGIN_SHELL` 退出，没密码时先跑 `login_shell_check`，不去要他多半没有的密码，界面说明白（`su_refusal`）。
+  登录 shell 正常的账户照旧是 `su 用户 -c 命令`，一个字不变（有测试）。集成测试 `nologin_account_against_real_linux`（容器开了 root 登录）。
   拖文件到终端上传前先同步一次身份（`after_sync` 队列，身份对上了才传），root `su - 某人` 后传上去的文件归那个人。
   排着的上传（`WaitingUpload`）记着拖在哪个会话上，只等那个会话同步、只传到那个会话（`settle_waiting`）：同步途中切了标签、又拖到别的终端上的排着，
   同步完接着同步那个会话。
