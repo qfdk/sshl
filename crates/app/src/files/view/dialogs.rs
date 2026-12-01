@@ -21,6 +21,11 @@ pub(super) struct NewFolderDialog {
     _subscription: Subscription,
 }
 
+/// 在远程的 `directory` 里新建 `name`。还不知道在哪个目录（刚换了身份、正在重新找终端目录）时不建：空目录拼出来是 `/名字`。
+pub(super) fn new_folder_path(directory: &str, name: &str) -> Option<String> {
+    (!directory.is_empty()).then(|| join_path(directory, name))
+}
+
 impl FileManager {
     pub(super) fn open_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_none() {
@@ -51,7 +56,7 @@ impl FileManager {
             return;
         }
         let Some(session_id) = self.session_id() else { return };
-        let full = if self.remote.path == "/" { format!("/{name}") } else { format!("{}/{name}", self.remote.path) };
+        let Some(full) = new_folder_path(&self.remote.path, &name) else { return };
         let created = backend::spawn(async move { sftp::file_create_remote_directory(&backend::get().state, session_id, full).await });
         cx.spawn_in(window, async move |this, cx| match Outcome::from_result(created.await) {
             Outcome::Failed(error) => alert(cx, tr!("新建文件夹失败"), error),

@@ -46,7 +46,11 @@ impl FileManager {
 
     pub(super) fn upload_items(&mut self, items: Vec<FileEntry>, directory: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
+        // 远程栏还不知道在哪个目录（刚换了身份、正在重新找终端目录）：不传，空目录拼出来是 `/名字`
         let directory = directory.unwrap_or_else(|| self.remote.path.clone());
+        if directory.is_empty() {
+            return;
+        }
         let jobs = items
             .into_iter()
             .map(|item| {
@@ -129,7 +133,10 @@ impl FileManager {
     pub(super) fn select_folder_to_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
         let directory = self.remote.path.clone();
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        if directory.is_empty() {
+            return;
+        }
+        let picked =cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.first()

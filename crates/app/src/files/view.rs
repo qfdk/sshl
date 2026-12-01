@@ -926,6 +926,28 @@ mod tests {
         });
     }
 
+    /// 远程栏还没有目录（刚换了身份、正在重新找终端目录）时，右键「上传文件」「新建文件夹」不动手。
+    /// 以前空目录拼出来是 `/名字`：sudo -i 之后切到文件管理、列表还没出来就上传，文件以 root 落在服务器的根目录里。
+    #[gpui::test]
+    fn nothing_lands_in_the_server_root_before_the_remote_folder_is_known(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.worker = true;
+                files.session = Some(session("a"));
+                assert!(files.remote.path.is_empty());
+                let entry = super::FileEntry { name: "a.txt".into(), path: "/tmp/a.txt".into(), is_directory: false, size: 1, modified: None, permissions: None, owner: None };
+                files.upload_items(vec![entry.clone()], None, window, cx);
+                assert!(files.queue.is_empty(), "不传到 /a.txt");
+                files.upload_items(vec![entry], Some("/srv".into()), window, cx);
+                assert_eq!(files.queue.len(), 1, "拖到某个目录行上的照传");
+            })
+        });
+        assert_eq!(super::dialogs::new_folder_path("", "logs"), None);
+        assert_eq!(super::dialogs::new_folder_path("/", "logs").as_deref(), Some("/logs"));
+        assert_eq!(super::dialogs::new_folder_path("/srv", "logs").as_deref(), Some("/srv/logs"));
+    }
+
     /// macOS 上按 ⌘⇧. 送来的按键：Shift 并进字符，key 是「>」、只剩 ⌘（gpui-pre-macos 的 parse_keystroke）。
     /// 绑定写成 cmd-shift-. 永远对不上。
     #[test]
