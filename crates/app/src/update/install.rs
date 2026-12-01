@@ -61,7 +61,7 @@ pub fn self_updatable() -> Option<&'static Updatable> {
     ANSWER
         .get_or_init(|| {
             let app = crate::launchers::bundle()?;
-            if app.components().any(|part| part.as_os_str() == "AppTranslocation") {
+            if crate::launchers::translocated(&app) {
                 return None;
             }
             let team = team_id(&app)?;

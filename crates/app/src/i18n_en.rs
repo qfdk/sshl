@@ -351,6 +351,7 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("从访达工具栏移除失败", "Couldn't remove the button from Finder's toolbar"),
     ("移除命令行失败", "Couldn't remove the command"),
     ("开发版没有打包，这两样只在装好的 SSHL 里有", "This development build isn't bundled; these are only in an installed SSHL"),
+    ("SSHL 现在在系统给的临时位置运行：先把它移到「应用程序」文件夹，再打开它", "macOS is running SSHL from a temporary location: move it to the Applications folder, then open it again"),
     ("安装", "Install"),
     ("安装命令行失败", "Couldn't install the command"),
     ("{} 已经有别的文件，没有覆盖", "{} is another program's file; left it alone"),

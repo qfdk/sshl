@@ -40,14 +40,25 @@ pub(crate) fn bundle() -> Option<PathBuf> {
     (app.extension()? == "app").then(|| app.to_path_buf())
 }
 
+/// 系统隔离出来的只读临时副本（App Translocation）：从「下载」里直接打开、没用访达挪过的应用，系统在一个随机的只读路径上跑它，
+/// 下次打开路径就变了。指向它的命令行链接、访达按钮重启后就失效，包也改不了（自己更新不了、设不了图标）。
+pub(crate) fn translocated(app: &Path) -> bool {
+    app.components().any(|part| part.as_os_str() == "AppTranslocation")
+}
+
 /// SSHL.app 里的访达按钮。
 pub fn finder_button() -> Option<PathBuf> {
-    bundle().map(|app| app.join("Contents/Helpers/Open in SSHL.app")).filter(|path| path.is_dir())
+    inside(bundle()?, "Contents/Helpers/Open in SSHL.app").filter(|path| path.is_dir())
 }
 
 /// 命令行脚本。
 pub fn cli_script() -> Option<PathBuf> {
-    bundle().map(|app| app.join("Contents/Resources/bin/sshl")).filter(|path| path.is_file())
+    inside(bundle()?, "Contents/Resources/bin/sshl").filter(|path| path.is_file())
+}
+
+/// 包里能从外面指过来的东西：临时副本里的不算。
+fn inside(app: PathBuf, path: &str) -> Option<PathBuf> {
+    (!translocated(&app)).then(|| app.join(path))
 }
 
 /// 按钮加到访达工具栏上（已经有了就不重复加），按系统外观设好图标，重启访达。会阻塞，别在界面线程上调。
@@ -369,6 +380,17 @@ mod tests {
         assert!(!dark.is_empty(), "深色图标设上了");
         assert_ne!(light, dark, "换成了另一套");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 系统隔离出来的临时副本（从「下载」里直接打开的）：路径下次打开就变了，不往外装指向它的按钮和命令行。
+    #[test]
+    fn a_translocated_copy_offers_nothing_to_point_at() {
+        let moved = Path::new("/private/var/folders/x1/abc/T/AppTranslocation/0A1B2C3D/d/SSHL.app");
+        let installed = Path::new("/Applications/SSHL.app");
+        assert!(translocated(moved));
+        assert!(!translocated(installed));
+        assert_eq!(inside(moved.to_path_buf(), "Contents/Resources/bin/sshl"), None);
+        assert_eq!(inside(installed.to_path_buf(), "Contents/Resources/bin/sshl"), Some(installed.join("Contents/Resources/bin/sshl")));
     }
 
     #[test]

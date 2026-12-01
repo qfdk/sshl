@@ -835,12 +835,17 @@ impl SettingsDialog {
     }
 
     /// 「集成」页：从 SSHL 外面开终端的两个入口（`launchers`），访达工具栏按钮和命令行 sshl，都是一键装上、一键去掉，不用保存。
-    /// 每项一行：名字 + ⓘ（说明在悬停提示里，用户：「不要写这么多字」）、右边是按钮。开发版（`cargo run`，没打包）没有这两样，只说一句。
+    /// 每项一行：名字 + ⓘ（说明在悬停提示里，用户：「不要写这么多字」）、右边是按钮。开发版（`cargo run`，没打包）没有这两样，只说一句；
+    /// 系统隔离出来的临时副本（`launchers::translocated`，从「下载」里直接打开的）装了也是指向一个下次就没了的路径，同样不给装，说先移到「应用程序」。
     fn integration_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let button = launchers::finder_button();
         let script = launchers::cli_script();
         if button.is_none() && script.is_none() {
-            return div().text_sm().text_color(theme::color(ui::MUTED_FOREGROUND)).child(tr!("开发版没有打包，这两样只在装好的 SSHL 里有")).into_any_element();
+            let note = match launchers::bundle() {
+                Some(app) if launchers::translocated(&app) => tr!("SSHL 现在在系统给的临时位置运行：先把它移到「应用程序」文件夹，再打开它"),
+                _ => tr!("开发版没有打包，这两样只在装好的 SSHL 里有"),
+            };
+            return div().text_sm().text_color(theme::color(ui::MUTED_FOREGROUND)).child(note).into_any_element();
         }
         let status = self.launchers;
         let row = |id: &'static str, title: &'static str, tip: &'static str, installed: Option<bool>, done: &'static str, install: AnyElement, remove: AnyElement| {
