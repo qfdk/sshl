@@ -1698,6 +1698,9 @@ mod tests {
     /// 不复制，开着鼠标上报的程序（vim、tmux）也一直以为键还按着。
     #[gpui::test]
     fn dragging_a_selection_out_of_the_terminal_keeps_selecting(cx: &mut gpui::TestAppContext) {
+        // 「选中即复制」的回复从终端线程回来、叫醒界面上等它的任务：GPUI 的测试调度器默认把别的线程上的动静当成不确定，
+        // 赶上它已经在等时测试偶尔失败。这里本来就是真的终端线程，放开
+        cx.executor().allow_parking();
         use gpui::AppContext as _;
         cx.update(|cx| {
             gpui_base::init(cx);
