@@ -43,8 +43,9 @@ impl OpenedFile {
 }
 
 /// 再打开同一个远程文件时直接用手上这份副本吗：服务器上没变，或者副本上还有没传回去的改动（不能冲掉）。否则重新下载。
+/// 副本没了（`modified` 读不到：清理工具删了缓存目录）就重新下载。
 fn keep_copy(server: Option<RemoteStamp>, recorded: Option<RemoteStamp>, modified: Option<SystemTime>, synced: Option<SystemTime>) -> bool {
-    server == recorded || modified != synced
+    modified.is_some() && (server == recorded || modified != synced)
 }
 
 impl FileManager {
@@ -312,5 +313,13 @@ mod tests {
         file.done(at(30), Some(server(3)));
         assert!(keep_copy(server(3), file.stamp, at(30), file.synced), "传回去了、服务器上没再变：打开手上这份");
         assert!(!keep_copy(server(4), file.stamp, at(30), file.synced), "传回去之后服务器上又被改了、副本没动：重新下载");
+    }
+
+    /// 副本被清掉了（清理工具删了 ~/Library/Caches、手动删了）：重新下载。以前读不到修改时间也算「副本上有改动」，
+    /// 双击这个远程文件去打开一个不存在的副本，什么都不发生。
+    #[test]
+    fn a_deleted_copy_is_downloaded_again() {
+        assert!(!keep_copy(server(1), server(1), None, at(10)), "服务器上没变也要重新下载");
+        assert!(!keep_copy(server(2), server(1), None, at(10)));
     }
 }
