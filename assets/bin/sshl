@@ -9,12 +9,19 @@ if [ $# -gt 1 ]; then
   exit 2
 fi
 target=${1:-.}
-if [ ! -e "$target" ]; then
+# 相对路径前面补 ./：cd 把单独一个「-」当成「回到上一个目录」，-- 也挡不住
+case $target in
+  /*) at=$target ;;
+  *) at=./$target ;;
+esac
+if [ ! -e "$at" ]; then
   echo "sshl: $target: No such file or directory" >&2
   exit 1
 fi
-[ -d "$target" ] || target=$(dirname -- "$target")
-dir=$(CDPATH= cd -- "$target" && pwd -P) || exit 1
+# 给的是文件就用它所在的目录。不用 dirname、pwd 后面垫一个字符再去掉：命令替换会吃掉结尾的换行，目录名以换行结尾时开错地方
+[ -d "$at" ] || at=${at%/*}/
+dir=$(CDPATH= cd -- "$at" && pwd -P && echo .) || exit 1
+dir=${dir%??}
 
 # PATH 里的是指向 SSHL.app 里这个文件的链接：顺着找回那个 SSHL.app（开发时打的包也对得上自己）
 self=$0

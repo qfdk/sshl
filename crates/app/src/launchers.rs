@@ -393,6 +393,40 @@ mod tests {
         assert_eq!(inside(installed.to_path_buf(), "Contents/Resources/bin/sshl"), Some(installed.join("Contents/Resources/bin/sshl")));
     }
 
+    /// 命令行 `sshl 目录`：交给 open 的正是那个目录（名字叫「-」、以换行结尾、带空格引号的都对；给文件开它所在的目录）。
+    #[test]
+    fn the_command_line_opens_exactly_the_directory_given() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("cli-script");
+        let fake = dir.join("bin");
+        let opened = dir.join("opened");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("open"), format!("#!/bin/sh\nfor last; do :; done\nprintf '%s' \"$last\" > {}\n", shell_quote(&opened))).unwrap();
+        std::fs::set_permissions(fake.join("open"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/bin/sshl");
+        let work = dir.join("work");
+        let weird = "a b 'c\" $(id)";
+        for name in ["-", "nl\n", weird, "-x"] {
+            std::fs::create_dir_all(work.join(name)).unwrap();
+        }
+        std::fs::write(work.join(weird).join("file"), "").unwrap();
+        std::fs::write(work.join("plain"), "").unwrap();
+        let run = |arg: &str| {
+            let _ = std::fs::remove_file(&opened);
+            let status = Command::new("/bin/sh").arg(&script).arg(arg).current_dir(&work).env("PATH", format!("{}:/usr/bin:/bin", fake.display())).status().unwrap();
+            assert!(status.success(), "{arg:?}");
+            std::fs::read(&opened).unwrap()
+        };
+        for (arg, want) in [("-", work.join("-")), ("nl\n", work.join("nl\n")), (weird, work.join(weird)), ("-x", work.join("-x"))] {
+            assert_eq!(run(arg), want.as_os_str().as_bytes(), "{arg:?}");
+        }
+        assert_eq!(run(&format!("{weird}/file")), work.join(weird).as_os_str().as_bytes(), "文件开它所在的目录");
+        assert_eq!(run("plain"), work.as_os_str().as_bytes());
+        assert_eq!(run(work.join("-").to_str().unwrap()), work.join("-").as_os_str().as_bytes(), "绝对路径");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn paths_are_quoted_for_the_shell() {
         assert_eq!(shell_quote(Path::new("/Applications/SSHL.app/x")), "'/Applications/SSHL.app/x'");
