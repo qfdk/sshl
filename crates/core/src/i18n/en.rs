@@ -39,4 +39,8 @@ pub const TABLE: super::Table = &[
     ("SFTP 通道已关闭", "The SFTP channel was closed"),
     ("SFTP 通道出错: {}", "SFTP channel error: {}"),
     ("SFTP 通道 {} 秒没有收到任何数据", "No data received on the SFTP channel for {} seconds"),
+    (
+        "进程 {} 已经不是要结束的那个了（它已退出，或者进程号被别的程序用了），没有结束它。",
+        "Process {} is no longer the one you chose to end (it exited, or another program now has its PID), so it was left alone.",
+    ),
 ];

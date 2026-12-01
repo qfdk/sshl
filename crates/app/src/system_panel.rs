@@ -884,16 +884,18 @@ impl SystemPanel {
                 return;
             }
             let started = started.await.flatten();
-            let target = machine.clone();
+            let (target, checked) = (machine.clone(), started.clone());
             let result =
-                backend::spawn(async move { server_info::kill_started(&backend::get().state, &target, pid, started.as_deref(), force).await }).await;
+                backend::spawn(async move { server_info::kill_started(&backend::get().state, &target, pid, checked.as_deref(), force).await }).await;
             // 给进程一点时间退出，再刷新列表
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(Err(error)) = result {
                     let error = error.to_string();
-                    let command = format!("sudo {}", server_info::kill_command(pid, force));
-                    if !services::needs_root(&error) || !this.offer_sudo(machine, tr!("结束 {} 需要 root 权限", name), None, command, window, cx) {
+                    // 终端里的 sudo 也先核对启动时间：输完密码时这个进程号可能已经是别的程序了
+                    let command = server_info::sudo_kill_command(pid, started.as_deref(), force);
+                    let note = started.is_some().then_some(tr!("执行前先核对还是不是刚才那个进程，不是就不结束。"));
+                    if !services::needs_root(&error) || !this.offer_sudo(machine, tr!("结束 {} 需要 root 权限", name), note, command, window, cx) {
                         prompts::alert_later(window, cx, Options::new(tr!("没能结束 {}", name)).message(kill_error_message(&error)));
                     }
                 }

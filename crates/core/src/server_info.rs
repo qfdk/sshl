@@ -367,14 +367,15 @@ pub fn parse_overview(out: &str) -> Overview {
     overview
 }
 
-pub fn kill_command(pid: u32, force: bool) -> String {
+fn kill_command(pid: u32, force: bool) -> String {
     format!("kill -{} {pid}", if force { "KILL" } else { "TERM" })
 }
 
 /// 进程的启动时间（`ps -o lstart`，Linux procps 和 macOS / BSD 都认）。进程号会被复用，启动时间跟着进程一辈子不变，
-/// 两个合起来才认得准是哪个进程。
+/// 两个合起来才认得准是哪个进程。时区定死成 UTC：lstart 按当地时间写，读的一次（SSHL 跑的命令）和核对的一次
+/// （[`sudo_kill_command`] 在用户的终端里、sudo 之下）环境不一样，shell 配置里设了 TZ 的话两次写出来不同，每次都当成不是那个进程。
 fn started_command(pid: u32) -> String {
-    format!("LC_ALL=C ps -o lstart= -p {pid}")
+    format!("LC_ALL=C TZ=UTC0 ps -o lstart= -p {pid}")
 }
 
 /// 空白并成一个空格（同 [`checked_kill_command`] 里 sh 的 `"$*"`）。只认 lstart 的样子（`Mon Dec  1 10:00:00 2026`：
@@ -391,16 +392,33 @@ pub async fn started_at(state: &AppState, machine: &Machine, pid: u32) -> Option
     normalize_started(&out)
 }
 
-/// 远程结束进程的命令：给了启动时间就先在服务器上核对，对不上不发信号，照 kill 的样子报 No such process。
-/// 核对和结束在一段脚本里做完，中间不隔一个来回。
-fn checked_kill_command(pid: u32, started: Option<&str>, force: bool) -> String {
-    let kill = kill_command(pid, force);
-    let Some(started) = started else { return kill };
+/// 先核对启动时间、对得上才结束的 sh 脚本：核对和结束在一段脚本里做完，中间不隔一个来回。对不上时跑 `otherwise` 并以 1 退出。
+fn checked_kill_script(pid: u32, started: &str, force: bool, otherwise: &str) -> String {
     format!(
-        "set -- $({}); if [ \"$*\" = {} ]; then {kill}; else echo 'kill: ({pid}) - No such process' >&2; exit 1; fi",
+        "set -- $({}); if [ \"$*\" = {} ]; then {}; else {otherwise}; exit 1; fi",
         started_command(pid),
-        crate::shell_command::quote(started)
+        crate::shell_command::quote(started),
+        kill_command(pid, force)
     )
+}
+
+/// 远程结束进程的命令：给了启动时间就先在服务器上核对，对不上不发信号，照 kill 的样子报 No such process。
+fn checked_kill_command(pid: u32, started: Option<&str>, force: bool) -> String {
+    match started {
+        Some(started) => checked_kill_script(pid, started, force, &format!("echo 'kill: ({pid}) - No such process' >&2")),
+        None => kill_command(pid, force),
+    }
+}
+
+/// 没权限时发到终端里的 sudo 命令（本机、远程一样）。同 [`kill_started`] 先核对启动时间：从点「结束」到在终端里输完 sudo 密码
+/// 可能隔很久，这期间进程号被别的程序拿去的话，不能以 root 把它结束掉。对不上时在终端里说一句为什么没结束。
+/// 命令由用户自己的 shell 读（可能是 fish、csh），所以核对脚本整段交给 `sh -c`，引号用 [`crate::shell_command::quote`]。
+/// `started` 为 None（当时没读到）时不核对，同直接结束那条路。
+pub fn sudo_kill_command(pid: u32, started: Option<&str>, force: bool) -> String {
+    let Some(started) = started else { return format!("sudo {}", kill_command(pid, force)) };
+    let gone = crate::tr!("进程 {} 已经不是要结束的那个了（它已退出，或者进程号被别的程序用了），没有结束它。", pid);
+    let script = checked_kill_script(pid, started, force, &format!("echo {} >&2", crate::shell_command::quote(&gone)));
+    format!("sudo sh -c {}", crate::shell_command::quote(&script))
 }
 
 /// 和 kill(2) 找不到进程时一样的报错（界面认 No such process）。
@@ -842,6 +860,41 @@ Pages stored in compressor:                   128894.\nPages occupied by compres
         for odd in ["", "ps: bad -o argument 'lstart'", "PID TTY TIME CMD\n1 ? 00:00:01 init"] {
             assert_eq!(normalize_started(odd), None, "{odd:?}");
         }
+    }
+
+    /// 没权限时发到终端里的 sudo 命令也先核对：从点「结束」到在终端里输完 sudo 密码可能隔很久，这期间进程号被别的程序拿去的话，
+    /// 不能以 root 把那个程序结束掉。命令由用户自己的 shell 读（zsh、bash、fish…），去掉 sudo 让每种都跑一遍。
+    #[test]
+    fn the_sudo_kill_sent_to_the_terminal_checks_the_start_time_too() {
+        use std::os::unix::process::ExitStatusExt;
+        let cwd = crate::shell_command::tests::temp_dir("sudo-kill");
+        for shell in crate::shell_command::tests::login_shells() {
+            let run = |command: String| {
+                let without_sudo = command.strip_prefix("sudo ").unwrap_or_else(|| panic!("要用 sudo：{command}")).to_string();
+                crate::shell_command::tests::run(shell, &without_sudo, &cwd)
+            };
+            let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            let out = std::process::Command::new("sh").arg("-c").arg(started_command(pid)).output().unwrap();
+            let started = normalize_started(&String::from_utf8_lossy(&out.stdout)).expect("启动时间");
+            let wrong = run(sudo_kill_command(pid, Some("Thu Jan  1 00:00:00 1970"), false));
+            assert!(!wrong.status.success(), "{shell}: {wrong:?}");
+            assert!(child.try_wait().unwrap().is_none(), "{shell}: 启动时间对不上，不是用户点的那个，不能动它");
+            let said = String::from_utf8_lossy(&wrong.stderr);
+            assert!(said.contains(&pid.to_string()) && said.contains("没有结束它"), "{shell}: 终端里看得出为什么没结束：{said}");
+            let right = run(sudo_kill_command(pid, Some(&started), false));
+            assert!(right.status.success(), "{shell}: {right:?}");
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM), "{shell}");
+        }
+        assert_eq!(sudo_kill_command(42, None, true), "sudo kill -KILL 42", "当时没读到启动时间：照旧直接结束");
+        std::fs::remove_dir_all(&cwd).unwrap();
+        // 读的时候是 SSHL 的环境，核对时是终端里 sudo 的环境：shell 配置里设了 TZ 也要读出一样的启动时间
+        let in_zone = |tz: &str| {
+            let out = std::process::Command::new("sh").arg("-c").arg(started_command(1)).env("TZ", tz).output().unwrap();
+            normalize_started(&String::from_utf8_lossy(&out.stdout))
+        };
+        assert!(in_zone("Asia/Tokyo").is_some());
+        assert_eq!(in_zone("Asia/Tokyo"), in_zone("America/Los_Angeles"));
     }
 
     /// 0 和超出 pid_t 的数（转过去是负数）在 kill(2) 里是进程组 / 所有进程，一个信号都不能发。

@@ -443,6 +443,10 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("强制结束", "Force kill"),
     ("结束进程", "End process"),
     ("结束 {} 需要 root 权限", "Ending {} requires root"),
+    (
+        "执行前先核对还是不是刚才那个进程，不是就不结束。",
+        "Before it runs, the command checks that this is still the same process, and leaves it alone if not.",
+    ),
     ("没能结束 {}", "Couldn't end {}"),
     ("在终端里用 sudo 执行", "Run with sudo in the terminal"),
     ("{} {} 需要 root 权限", "{} {} requires root"),
