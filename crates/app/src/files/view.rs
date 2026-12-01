@@ -235,8 +235,10 @@ pub struct FileManager {
     worker: bool,
     /// 这一轮（队列从空到空）连着传完的同一批有几个：传完的提示说「3 个已上传到 …」。
     finished: Finished,
-    /// 这一轮里同名冲突勾了「后面也这样」：Some(true) 都覆盖，Some(false) 都跳过。
-    on_conflict: Option<bool>,
+    /// 同名冲突勾了「后面也这样」：(true 都覆盖 / false 都跳过, 管到编号几的任务为止)。见 `remember_conflict`。
+    on_conflict: Option<(bool, u64)>,
+    /// 上一个加进队列的任务的编号。
+    next_job: u64,
     /// 正在传的那一个的停止开关；None = 没在传。
     current: Option<Arc<AtomicBool>>,
     speed: SpeedMeter,
@@ -316,6 +318,7 @@ impl FileManager {
             worker: false,
             finished: Finished::default(),
             on_conflict: None,
+            next_job: 0,
             current: None,
             speed: SpeedMeter::default(),
             status: TransferStatus::default(),
@@ -765,6 +768,7 @@ mod tests {
     };
     use gpui_base::input::InputEvent;
 
+    use super::transfer::{Job, Op};
     use super::{
         DragSource, DropTarget, FILE_LIST_CONTEXT, FileManager, FileSession, PaneKind, SyncStatus, ToggleHiddenFiles, WaitingUpload,
         key_bindings, plan_drop,
@@ -891,6 +895,33 @@ mod tests {
                 files.upload_to_terminal_cwd(vec!["/tmp/x".into()], window, cx);
                 files.forget_session("a");
                 assert!(files.after_sync.is_empty());
+            })
+        });
+    }
+
+    fn upload(session_id: &str, name: &str) -> Job {
+        Job::new(session(session_id), Op::UploadFile, format!("/tmp/{name}"), format!("/srv/{name}"))
+    }
+
+    /// 同名时勾「后面再遇到同名的也这样处理」：只管回答时已经排着的。之后才加进来的（另一台服务器、一次下载）照样问。
+    /// 以前管到队列传空为止：给 A 上传一批时勾了「都覆盖」，传着的工夫从 B 拖下来的同名文件也悄悄覆盖了本地的。
+    #[gpui::test]
+    fn the_same_name_answer_covers_only_what_was_queued(cx: &mut TestAppContext) {
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                // 队列在跑（不真的去传）
+                files.worker = true;
+                files.enqueue(vec![upload("a", "1"), upload("a", "2"), upload("a", "3")], window, cx);
+                let first = files.queue.pop_front().unwrap();
+                assert_eq!(files.remembered_conflict(first.seq), None, "还没问过");
+                files.remember_conflict(true, first.seq);
+                let queued: Vec<u64> = files.queue.iter().map(|job| job.seq).collect();
+                assert!(queued.iter().all(|&seq| files.remembered_conflict(seq) == Some(true)), "问的时候排着的：照办");
+
+                files.enqueue(vec![upload("b", "1")], window, cx);
+                let later = files.queue.back().unwrap().seq;
+                assert_eq!(files.remembered_conflict(later), None, "之后才加进来的：照样问");
             })
         });
     }

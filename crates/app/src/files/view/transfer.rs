@@ -49,11 +49,9 @@ impl FileManager {
         let directory = directory.unwrap_or_else(|| self.remote.path.clone());
         let jobs = items
             .into_iter()
-            .map(|item| Job {
-                session: session.clone(),
-                op: if item.is_directory { Op::UploadDir } else { Op::UploadFile },
-                destination: join_path(&directory, &basename(&item.path)),
-                source: item.path,
+            .map(|item| {
+                let op = if item.is_directory { Op::UploadDir } else { Op::UploadFile };
+                Job::new(session.clone(), op, item.path.clone(), join_path(&directory, &basename(&item.path)))
             })
             .collect();
         self.enqueue(jobs, window, cx);
@@ -67,11 +65,9 @@ impl FileManager {
         }
         let jobs = items
             .into_iter()
-            .map(|item| Job {
-                session: session.clone(),
-                op: if item.is_directory { Op::DownloadDir } else { Op::DownloadFile },
-                destination: join_path(&directory, &basename(&item.path)),
-                source: item.path,
+            .map(|item| {
+                let op = if item.is_directory { Op::DownloadDir } else { Op::DownloadFile };
+                Job::new(session.clone(), op, item.path.clone(), join_path(&directory, &basename(&item.path)))
             })
             .collect();
         self.enqueue(jobs, window, cx);
@@ -85,11 +81,10 @@ impl FileManager {
             let jobs = paths
                 .into_iter()
                 .enumerate()
-                .map(|(index, local)| Job {
-                    session: session.clone(),
-                    op: if kinds.get(index).copied().unwrap_or(false) { Op::UploadDir } else { Op::UploadFile },
-                    destination: join_path(&directory, &basename(&local)),
-                    source: local,
+                .map(|(index, local)| {
+                    let op = if kinds.get(index).copied().unwrap_or(false) { Op::UploadDir } else { Op::UploadFile };
+                    let destination = join_path(&directory, &basename(&local));
+                    Job::new(session.clone(), op, local, destination)
                 })
                 .collect();
             let _ = this.update_in(cx, |this, window, cx| this.enqueue(jobs, window, cx));
@@ -102,7 +97,11 @@ impl FileManager {
         if jobs.is_empty() {
             return;
         }
-        self.queue.extend(jobs);
+        for mut job in jobs {
+            self.next_job += 1;
+            job.seq = self.next_job;
+            self.queue.push_back(job);
+        }
         cx.notify();
         if self.worker {
             return;
@@ -140,6 +139,18 @@ impl FileManager {
             }
         })
         .detach();
+    }
+
+    /// 同名时勾了「后面再遇到同名的也这样处理」：只管回答时已经排着的（编号到此刻的队尾为止）。之后才加进来的
+    /// （另一台服务器、一次下载）照样问：回答的时候用户没看到它们，不能悄悄覆盖。
+    pub(super) fn remember_conflict(&mut self, overwrite: bool, seq: u64) {
+        let last = self.queue.back().map_or(seq, |job| job.seq);
+        self.on_conflict = Some((overwrite, last));
+    }
+
+    /// 编号 `seq` 的这一个同名时是不是已经有了回答（Some(true) 覆盖，Some(false) 跳过）。
+    pub(super) fn remembered_conflict(&self, seq: u64) -> Option<bool> {
+        self.on_conflict.filter(|(_, last)| seq <= *last).map(|(overwrite, _)| overwrite)
     }
 
     pub(super) fn transfer_finished(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,6 +265,14 @@ pub(super) struct Job {
     op: Op,
     source: String,
     destination: String,
+    /// 加进队列时的编号（越晚越大，`enqueue` 给）：同名的回答管到哪一个为止（见 `remember_conflict`）。
+    pub(super) seq: u64,
+}
+
+impl Job {
+    pub(super) fn new(session: FileSession, op: Op, source: String, destination: String) -> Self {
+        Self { session, op, source, destination, seq: 0 }
+    }
 }
 
 /// 一次传输（旧 useTransfer.run）：进度条、完成后刷新目标一侧、失败弹框、3 秒后收起。
@@ -354,7 +373,7 @@ pub(super) fn finished_message(op: Op, destination: &str, count: usize) -> Strin
 }
 
 pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncWindowContext, job: Job) -> Outcome {
-    let Job { session, op, source, destination } = job;
+    let Job { session, op, source, destination, seq } = job;
     let destination_for_message = destination.clone();
     let verb = op.verb();
     let name = basename(&source);
@@ -372,7 +391,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
     }
     // 目标已有同名的：问覆盖还是跳过（勾过「后面也这样」就照办，不再问）
     if let Some(existing_dir) = destination_exists(&session, op, &destination).await {
-        let (remembered, queued) = this.read_with(cx, |this, _| (this.on_conflict, this.queue.len())).unwrap_or((None, 0));
+        let (remembered, queued) = this.read_with(cx, |this, _| (this.remembered_conflict(seq), this.queue.len())).unwrap_or((None, 0));
         let overwrite = match remembered {
             Some(choice) => choice,
             None => {
@@ -385,7 +404,7 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
                 let Ok(answer) = cx.update(|window, cx| prompts::confirm_with_check(window, cx, options)) else { return Outcome::Cancelled };
                 let (overwrite, remember) = answer.await.unwrap_or((false, false));
                 if remember {
-                    let _ = this.update(cx, |this, _| this.on_conflict = Some(overwrite));
+                    let _ = this.update(cx, |this, _| this.remember_conflict(overwrite, seq));
                 }
                 overwrite
             }
