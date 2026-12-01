@@ -45,7 +45,27 @@ impl Focusable for ImportDialog {
 
 /// 已有连接里有没有同一台主机（主机名不分大小写）。
 pub fn already_saved(candidate: &ImportCandidate, saved: &[StoredConnection]) -> bool {
-    saved.iter().any(|c| c.host.eq_ignore_ascii_case(&candidate.host) && c.port == candidate.port && c.username == candidate.user)
+    let target = machine(&candidate.host, candidate.port, &candidate.user);
+    saved.iter().any(|c| machine(&c.host, c.port, &c.username) == target)
+}
+
+/// 认同一台主机：用户 @ 主机:端口，主机名不分大小写。
+fn machine(host: &str, port: u16, user: &str) -> (String, u16, String) {
+    (host.to_ascii_lowercase(), port, user.to_string())
+}
+
+/// 列表里的每一行：已经有连接的标成已存在（不能勾）；config 里几个别名指着同一台主机（`Host web web.example.com`）时
+/// 只默认勾第一个，不然一次导入出好几个一样的连接（之后再打开导入，它们都是「已存在」）。
+fn rows(candidates: Vec<ImportCandidate>, saved: &[StoredConnection]) -> Vec<Row> {
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .map(|candidate| {
+            let exists = already_saved(&candidate, saved);
+            let first = seen.insert(machine(&candidate.host, candidate.port, &candidate.user));
+            Row { candidate, exists, checked: !exists && first }
+        })
+        .collect()
 }
 
 /// 导入项 → 要保存的连接。
@@ -72,15 +92,7 @@ impl ImportDialog {
         cx.spawn(async move |this, cx| {
             let candidates = candidates.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
-                this.rows = Some(
-                    candidates
-                        .into_iter()
-                        .map(|candidate| {
-                            let exists = already_saved(&candidate, &saved);
-                            Row { candidate, exists, checked: !exists }
-                        })
-                        .collect(),
-                );
+                this.rows = Some(rows(candidates, &saved));
                 cx.notify();
             });
         })
@@ -227,5 +239,15 @@ mod tests {
         assert!(already_saved(&candidate(None), std::slice::from_ref(&saved)));
         assert!(!already_saved(&candidate(None), &[StoredConnection { port: 22, ..saved.clone() }]));
         assert!(!already_saved(&candidate(None), &[StoredConnection { username: "root".into(), ..saved }]));
+    }
+
+    /// `Host web web.example.com` 共用一个 HostName：两个别名是同一台主机，只默认勾第一个，一次导入不出两个一样的连接。
+    #[test]
+    fn aliases_of_one_host_are_imported_once() {
+        let alias = |name: &str, host: &str| ImportCandidate { alias: name.into(), host: host.into(), port: 22, user: "deploy".into(), identity: None };
+        let rows = rows(vec![alias("web", "10.0.0.5"), alias("web.example.com", "10.0.0.5"), alias("db", "10.0.0.6"), alias("WEB", "10.0.0.5")], &[]);
+        let checked: Vec<&str> = rows.iter().filter(|row| row.checked).map(|row| row.candidate.alias.as_str()).collect();
+        assert_eq!(checked, ["web", "db"]);
+        assert!(rows.iter().all(|row| !row.exists), "后面几个照样能勾上");
     }
 }
