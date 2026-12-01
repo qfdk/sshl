@@ -241,19 +241,48 @@ pub fn conflicts(id: &str, keys: &str, active: &Active) -> Vec<&'static Command>
         .collect()
 }
 
-/// 撞上了、用户点了「改用」：`keys` 给 `id`，撞上的每一条（`others`）都去掉这个键（还有别的键就留着别的）。
+/// 撞上了、用户点了「改用」：`keys` 给 `id`，撞上的每一条（`others`）都去掉这些键（还有别的键就留着别的）。
 /// 只去掉第一条的话另一条还绑着它：文件管理里 ⌘A 照旧是全选，新给的命令在那儿不管用。
-pub fn take_over(overrides: &mut Overrides, id: &str, keys: &str, others: &[&Command], active: &Active, layout: Layout) {
+pub fn take_over(overrides: &mut Overrides, id: &str, keys: Vec<String>, others: &[&Command], active: &Active, layout: Layout) {
     for other in others {
-        let remaining: Vec<String> = active.get(other.id).into_iter().flatten().filter(|k| *k != keys).cloned().collect();
+        let remaining: Vec<String> = active.get(other.id).into_iter().flatten().filter(|k| !keys.contains(k)).cloned().collect();
         assign(overrides, other.id, remaining, layout);
     }
-    assign(overrides, id, vec![keys.to_string()], layout);
+    assign(overrides, id, keys, layout);
 }
 
 /// 按当前键盘布局做 [`take_over`]。
-pub fn take_over_in(cx: &App, overrides: &mut Overrides, id: &str, keys: &str, others: &[&Command]) {
+pub fn take_over_in(cx: &App, overrides: &mut Overrides, id: &str, keys: Vec<String>, others: &[&Command]) {
     with_layout(cx, |layout| take_over(overrides, id, keys, others, active(cx), layout));
+}
+
+/// 某一条的「恢复默认」：默认键没被别的命令占着就恢复（Ok）。占着的话（这个键改给过别的命令）什么都不动，
+/// 返回占着的那些，问过用户再用 [`take_over`] 拿回来。以前直接恢复，两条命令绑着同一个键，列表里都写着它，只有一条管用。
+pub fn reset(overrides: &mut Overrides, id: &str, active: &Active, layout: Layout) -> Result<(), Vec<&'static Command>> {
+    let Some(command) = find(id) else { return Ok(()) };
+    let mut others: Vec<&'static Command> = Vec::new();
+    for keys in localized_defaults(command, layout) {
+        for other in conflicts(id, &keys, active) {
+            if !others.iter().any(|seen| seen.id == other.id) {
+                others.push(other);
+            }
+        }
+    }
+    if !others.is_empty() {
+        return Err(others);
+    }
+    overrides.remove(id);
+    Ok(())
+}
+
+/// 按当前键盘布局做 [`reset`]。
+pub fn reset_in(cx: &App, overrides: &mut Overrides, id: &str) -> Result<(), Vec<&'static Command>> {
+    with_layout(cx, |layout| reset(overrides, id, active(cx), layout))
+}
+
+/// 这条命令按当前键盘布局的默认快捷键。
+pub fn defaults_in(cx: &App, command: &Command) -> Vec<String> {
+    with_layout(cx, |layout| localized_defaults(command, layout))
 }
 
 /// 录快捷键时按下的一个键怎么算。
@@ -548,15 +577,42 @@ mod tests {
         let active = resolve(&Overrides::new(), &us);
         let others = conflicts("new-connection", "cmd-a", &active);
         let mut overrides = Overrides::new();
-        take_over(&mut overrides, "new-connection", "cmd-a", &others, &active, &us);
-        let after = resolve(&overrides, &us);
-        let holders: Vec<&str> = COMMANDS.iter().filter(|c| after[c.id].iter().any(|k| k == "cmd-a")).map(|c| c.id).collect();
-        assert_eq!(holders, ["new-connection"]);
+        take_over(&mut overrides, "new-connection", vec!["cmd-a".into()], &others, &active, &us);
+        assert_eq!(holders(&overrides, "cmd-a"), ["new-connection"]);
         // 还有别的键的命令留着别的
         let others = conflicts("quick-connect", "ctrl-tab", &active);
         let mut overrides = Overrides::new();
-        take_over(&mut overrides, "quick-connect", "ctrl-tab", &others, &active, &us);
+        take_over(&mut overrides, "quick-connect", vec!["ctrl-tab".into()], &others, &active, &us);
         assert_eq!(resolve(&overrides, &us)["next-tab"], ["cmd-}"]);
+    }
+
+    fn holders(overrides: &Overrides, keys: &str) -> Vec<&'static str> {
+        let active = resolve(overrides, &us);
+        COMMANDS.iter().filter(|c| active[c.id].iter().any(|k| k == keys)).map(|c| c.id).collect()
+    }
+
+    /// ⌘K 改给了「新建连接」，再点「快速连接」那一行的「恢复默认」：先问（同录快捷键撞上时），问之前什么都不动；
+    /// 改用的话 ⌘K 回到「快速连接」，「新建连接」不再用它。以前直接恢复，两条都写着 ⌘K、只有一条管用。
+    #[test]
+    fn restoring_a_default_that_was_given_away_asks_before_taking_it_back() {
+        let mut overrides = Overrides::new();
+        let active = resolve(&overrides, &us);
+        take_over(&mut overrides, "new-connection", vec!["cmd-k".into()], &conflicts("new-connection", "cmd-k", &active), &active, &us);
+        let active = resolve(&overrides, &us);
+        let before = overrides.clone();
+        let others = reset(&mut overrides, "quick-connect", &active, &us).expect_err("默认的 ⌘K 被占着：要问");
+        assert_eq!(others.iter().map(|c| c.id).collect::<Vec<_>>(), ["new-connection"]);
+        assert_eq!(overrides, before, "问之前什么都不动");
+        take_over(&mut overrides, "quick-connect", localized_defaults(find("quick-connect").unwrap(), &us), &others, &active, &us);
+        assert_eq!(holders(&overrides, "cmd-k"), ["quick-connect"]);
+        assert!(!overrides.contains_key("quick-connect"), "恢复成默认：设置里不留这一条");
+
+        // 默认键没人占：直接恢复
+        let mut overrides = Overrides::new();
+        overrides.insert("quick-connect".into(), vec!["ctrl-alt-k".into()]);
+        let active = resolve(&overrides, &us);
+        assert!(reset(&mut overrides, "quick-connect", &active, &us).is_ok());
+        assert!(overrides.is_empty());
     }
 
     #[test]

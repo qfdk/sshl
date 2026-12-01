@@ -359,7 +359,7 @@ impl SettingsDialog {
                 if others.is_empty() {
                     self.set_keys(id, vec![keys], cx);
                 } else {
-                    self.confirm_takeover(command, others, keys, window, cx);
+                    self.confirm_takeover(command, others, vec![keys], window, cx);
                 }
             }
         }
@@ -375,9 +375,9 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// 录的键已经给了别的命令（可能不止一条：⌘A 是终端和文件管理各自的「全选」）：问一下，
-    /// 改用的话那些命令都去掉这个键（还有别的键就留着别的）。
-    fn confirm_takeover(&mut self, command: &'static Command, others: Vec<&'static Command>, keys: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// 要给 `command` 的键（录的那一个，或者「恢复默认」的默认键）已经给了别的命令（可能不止一条：⌘A 是终端和文件管理
+    /// 各自的「全选」）：问一下，改用的话那些命令都去掉这些键（还有别的键就留着别的）。
+    fn confirm_takeover(&mut self, command: &'static Command, others: Vec<&'static Command>, keys: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let mut other_labels: Vec<String> = Vec::new();
         for other in &others {
             let label = other.label();
@@ -385,8 +385,12 @@ impl SettingsDialog {
                 other_labels.push(label);
             }
         }
+        // 标题里只写撞上的那几个键（下一个标签的默认键有两个，可能只有一个被占着）
+        let active = keymap::active(cx);
+        let taken: Vec<String> =
+            keys.iter().filter(|k| others.iter().any(|other| active.get(other.id).is_some_and(|set| set.contains(k)))).map(|k| keymap::display(k)).collect();
         let (label, other_label) = (command.label(), other_labels.join(" / "));
-        let options = prompts::Options::new(tr!("{} 已经是「{}」的快捷键", keymap::display(&keys), other_label))
+        let options = prompts::Options::new(tr!("{} 已经是「{}」的快捷键", taken.join(" / "), other_label))
             .message(tr!("改给「{}」后，「{}」就不再用这个快捷键。", label, other_label))
             .confirm(tr!("改用"));
         let answer = prompts::confirm(window, cx, options);
@@ -396,12 +400,25 @@ impl SettingsDialog {
             }
             let _ = this.update(cx, |_, cx| {
                 let mut overrides = settings::get(cx).key_bindings.clone();
-                keymap::take_over_in(cx, &mut overrides, command.id, &keys, &others);
+                keymap::take_over_in(cx, &mut overrides, command.id, keys, &others);
                 settings::preview(cx, |s| s.key_bindings = overrides);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 某一条的「恢复默认」：默认键这时可能已经改给了别的命令，那样先问（同录快捷键撞上时），不然两条命令绑着同一个键。
+    fn reset_command(&mut self, command: &'static Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
+        let mut overrides = settings::get(cx).key_bindings.clone();
+        match keymap::reset_in(cx, &mut overrides, command.id) {
+            Ok(()) => settings::preview(cx, |s| s.key_bindings = overrides),
+            Err(others) => {
+                let defaults = keymap::defaults_in(cx, command);
+                self.confirm_takeover(command, others, defaults, window, cx);
+            }
+        }
     }
 
     fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
@@ -1425,12 +1442,8 @@ impl SettingsDialog {
             .child(div().flex_1().min_w_0().text_sm().child(label.clone()))
             .when(changed && !recording, |row| {
                 row.child(
-                    kit::mini_button(("shortcut-reset", index), Icon::RotateCcw, tr!("恢复默认"), ui::MUTED_FOREGROUND).on_click(cx.listener(move |this, _, _, cx| {
-                        settings::preview(cx, |s| {
-                            s.key_bindings.remove(id);
-                        });
-                        this.stop_recording(cx);
-                    })),
+                    kit::mini_button(("shortcut-reset", index), Icon::RotateCcw, tr!("恢复默认"), ui::MUTED_FOREGROUND)
+                        .on_click(cx.listener(move |this, _, window, cx| this.reset_command(command, window, cx))),
                 )
             })
             .child(
