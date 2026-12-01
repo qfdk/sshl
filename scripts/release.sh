@@ -18,19 +18,22 @@ scripts/bundle.sh
 APP="$ROOT/target/release/bundle/SSHL.app"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 ZIP="$ROOT/target/release/SSHL-v${VERSION}-macos.zip"
+# 送去公证的包用另一个名字，公证、装订、系统检查都过了才打最终的包：哪一步没过，最终的名字上都不留东西。
+# 没公证的包被误传到发布页的话，浏览器下载的人打不开，应用内更新却照装（签名要求里不含公证）。
+SUBMIT="$ROOT/target/release/SSHL-v${VERSION}-notarize.zip"
+rm -f "$ZIP" "$SUBMIT"
+trap 'rm -f "$SUBMIT"' EXIT
 
 # 公证要求 Hardened Runtime 和带时间戳的签名
 source "$ROOT/scripts/sign.sh"
 sign_app "$APP" "$SIGN_ID" --options runtime --timestamp
 
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
-xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+ditto -c -k --keepParent "$APP" "$SUBMIT"
+xcrun notarytool submit "$SUBMIT" --keychain-profile "$NOTARY_PROFILE" --wait
 
-# 票据装订进 app 后重新打包：没联网的机器首次打开也能通过检查
+# 票据装订进 app 后再打最终的包：没联网的机器首次打开也能通过检查
 xcrun stapler staple "$APP"
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
 spctl -a -vv "$APP"
+ditto -c -k --keepParent "$APP" "$ZIP"
 
 echo "✓ ${ZIP}（$(du -h "$ZIP" | cut -f1)）"
