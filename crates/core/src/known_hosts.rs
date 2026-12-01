@@ -65,6 +65,7 @@ impl HostKeyCheck {
 }
 
 /// `pattern`（记录的第一栏，逗号分开的几个名字）里有没有这台主机；认 HashKnownHosts 的 `|1|盐|HMAC-SHA1(盐, 主机)`。
+/// `field` 是 [`host_field`] 给的（已转小写）；明文的名字不分大小写比（同 OpenSSH，以前的版本按原样的大小写记过）。
 fn names_host(pattern: &str, field: &str) -> bool {
     use base64::Engine;
     use hmac::{Hmac, Mac};
@@ -74,7 +75,7 @@ fn names_host(pattern: &str, field: &str) -> bool {
             let (Ok(salt), Ok(hash)) = (b64.decode(salt), b64.decode(hash)) else { return false };
             Hmac::<sha1::Sha1>::new_from_slice(&salt).is_ok_and(|mac| mac.chain_update(field).verify_slice(&hash).is_ok())
         }
-        None => name == field,
+        None => name.eq_ignore_ascii_case(field),
     })
 }
 
@@ -168,8 +169,11 @@ fn entry(field: &str, key: &PublicKey) -> String {
     format!("{field} {} {}\n", key_type(key), key.public_key_base64())
 }
 
+/// 记录里这台主机的写法。主机名转成小写（同 OpenSSH：ssh 先把主机名转小写再查、再记，哈希的也是小写的），
+/// 不然连接里写成 `Server.Example.com` 的对不上 ssh 记下的 `server.example.com`，密钥变了也只当第一次连接。
 fn host_field(host: &str, port: u16) -> String {
-    if port == 22 { host.to_string() } else { format!("[{host}]:{port}") }
+    let host = host.to_ascii_lowercase();
+    if port == 22 { host } else { format!("[{host}]:{port}") }
 }
 
 /// 用户确认后记下这把密钥：先删掉 SSHL 记录里这台主机同类型的旧密钥，再追加。只写 `ours`。
@@ -184,7 +188,7 @@ pub fn trust(host: &str, port: u16, key: &PublicKey, ours: &Path) -> std::io::Re
         .filter(|line| {
             let mut parts = line.split_whitespace();
             let (Some(hosts), Some(kind)) = (parts.next(), parts.next()) else { return true };
-            !(hosts.split(',').any(|h| h == field) && recorded_kind(kind) == key_type(key))
+            !(hosts.split(',').any(|h| h.eq_ignore_ascii_case(&field)) && recorded_kind(kind) == key_type(key))
         })
         .collect();
     let mut content = kept.join("\n");
@@ -323,6 +327,31 @@ mod tests {
         // 只有一行读不懂的记录：这台主机认过，但认的不是这把
         fs::write(&openssh, "odd.example sk-unknown-type@example.com AAAAnotakey\n").unwrap();
         assert_eq!(verdict("odd.example", 22, &first, &ours, Some(&openssh)), Verdict::Changed);
+    }
+
+    /// 主机名不分大小写（同 OpenSSH：先转小写再查，HashKnownHosts 哈希的也是小写的名字）。连接里写的是 `Server.Example.com`、
+    /// ~/.ssh/known_hosts 里 ssh 记的是 `server.example.com`：同一台主机，密钥对得上是认识，对不上是变了——
+    /// 不能当成第一次连接（那样中间人换了密钥只弹一个普通的「第一次连接」）。
+    #[test]
+    fn host_names_match_regardless_of_case() {
+        use hmac::{Hmac, Mac};
+        let dir = Dir::new();
+        let (ours, openssh) = (dir.0.join("ours"), dir.0.join("openssh"));
+        let (k, other) = (key(), key());
+        let salt = [9u8; 20];
+        let hash = Hmac::<sha1::Sha1>::new_from_slice(&salt).unwrap().chain_update("[hashed.example]:2222").finalize().into_bytes();
+        let hashed = format!("|1|{}|{}", data_encoding::BASE64.encode(&salt), data_encoding::BASE64.encode(&hash));
+        fs::write(&openssh, format!("{}{}", line("server.example.com", &k), line(&hashed, &k))).unwrap();
+        assert_eq!(verdict("Server.Example.COM", 22, &k, &ours, Some(&openssh)), Verdict::Known);
+        assert_eq!(verdict("Server.Example.COM", 22, &other, &ours, Some(&openssh)), Verdict::Changed);
+        assert_eq!(verdict("Hashed.Example", 2222, &k, &ours, Some(&openssh)), Verdict::Known);
+        assert_eq!(recorded_types("SERVER.example.com", 22, &ours, Some(&openssh)), ["ssh-ed25519"]);
+        // SSHL 自己的记录也一样，再确认一次只留一行（以前按原样的大小写记下的也换掉）
+        fs::write(&ours, line("Mixed.Example", &k)).unwrap();
+        assert_eq!(verdict("mixed.example", 22, &k, &ours, None), Verdict::Known);
+        trust("MIXED.example", 22, &other, &ours).unwrap();
+        assert_eq!(fs::read_to_string(&ours).unwrap().lines().count(), 1);
+        assert_eq!(verdict("Mixed.Example", 22, &other, &ours, None), Verdict::Known);
     }
 
     #[test]
