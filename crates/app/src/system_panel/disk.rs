@@ -14,9 +14,13 @@
 //! 本机标签也有：第一次扫描时 macOS 可能会问 SSHL 能不能访问「文稿」「桌面」这些文件夹，不允许的就算不进来。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use futures::FutureExt as _;
+use futures::channel::oneshot;
+use futures::future::{Shared, join_all};
 use gpui::{Animation, AnimationExt, Font, TextRun, Transformation, container_query, percentage, svg};
 use sshl_core::disk_usage::{self, DiskEntry, DiskTree, Filesystem, ScanProgress};
 
@@ -133,6 +137,8 @@ pub(super) struct DiskState {
     /// 列表（行高跟着内容：名字长了折行）。
     rows: kit::Rows,
     hovered: Option<Hover>,
+    /// 后台还在跑的扫描任务（哪台机器的, 任务结束时完）：会话要断开时等它们真停下（见 `forget`）。
+    tasks: Vec<(Machine, Shared<oneshot::Receiver<()>>)>,
 }
 
 impl DiskState {
@@ -161,9 +167,16 @@ impl DiskState {
         stopped
     }
 
+    /// 记下一个后台扫描任务：任务结束时（扫完、失败、叫停后远程的 du 被杀掉）`done` 的另一头被丢掉，这一头就完了。
+    fn track(&mut self, machine: Machine, done: oneshot::Receiver<()>) {
+        self.tasks.retain(|(_, task)| task.peek().is_none());
+        self.tasks.push((machine, done.shared()));
+    }
+
     /// 会话没了（关了标签、掉线、原地重连换了会话）：这台机器的扫描停下，扫描结果、看到哪一层、列过的文件都丢掉——
-    /// 远程按会话 id 记，会话没了就再也用不上（重连是新的 id）。
-    fn forget(&mut self, machine: &Machine) {
+    /// 远程按会话 id 记，会话没了就再也用不上（重连是新的 id）。返回的等待在它的扫描任务都结束时完：
+    /// 叫停后远程的 du 要以同一身份经这个会话杀掉，关标签、重新连接时要等它完了再断开（见 `Workspace::disconnect_now`）。
+    fn forget(&mut self, machine: &Machine) -> impl Future<Output = ()> + Send + use<> {
         for (_, scan) in self.scans.extract_if(|(owner, _), _| owner == machine) {
             if let Scan::Running { progress, .. } | Scan::Done { deeper: Some((_, _, progress)), .. } = scan {
                 progress.stop();
@@ -172,6 +185,8 @@ impl DiskState {
         self.at.remove(machine);
         self.files.retain(|(owner, _), _| owner != machine);
         self.version += 1;
+        let running: Vec<_> = self.tasks.extract_if(.., |(owner, _)| owner == machine).map(|(_, task)| task).filter(|task| task.peek().is_none()).collect();
+        join_all(running).map(|_| ())
     }
 
     /// 整个分区扫完：只认还在跑的这一次（期间停下过、又开始了一次新的，旧的结果不要）。收下了返回 true。
@@ -339,10 +354,12 @@ impl SystemPanel {
         }
     }
 
-    /// 会话没了（关了标签、掉线、原地重连换了会话）：它的磁盘扫描停下，扫描结果丢掉。
-    pub fn forget_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) {
-        self.disk.forget(machine);
+    /// 会话没了（关了标签、掉线、原地重连换了会话）：它的磁盘扫描停下，扫描结果丢掉。返回的等待在扫描任务真停下
+    /// （远程的 du 杀掉了）时完：还连着的会话等它完了再断开。
+    pub fn forget_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) -> impl Future<Output = ()> + Send + use<> {
+        let stopped = self.disk.forget(machine);
         cx.notify();
+        stopped
     }
 
     /// 看这个分区：只是切过去（扫过的直接显示），不自己开始扫——读遍一个大分区很重，要用户点。换了分区，别的扫描停下。
@@ -371,7 +388,12 @@ impl SystemPanel {
         self.disk.version += 1;
         self.tick_while_scanning(key.clone(), cx);
         let running = progress.clone();
-        let scanned = backend::spawn(async move { disk_usage::scan(&backend::get().state, &machine, &mount, progress).await });
+        let (finished, done) = oneshot::channel::<()>();
+        self.disk.track(machine.clone(), done);
+        let scanned = backend::spawn(async move {
+            let _finished = finished;
+            disk_usage::scan(&backend::get().state, &machine, &mount, progress).await
+        });
         cx.spawn(async move |this, cx| {
             let scan = match scanned.await {
                 Some(Ok(tree)) => Scan::Done { tree: Arc::new(tree), at: Instant::now(), deeper: None, failed: None },
@@ -404,7 +426,12 @@ impl SystemPanel {
         self.tick_while_scanning(key.clone(), cx);
         let running = progress.clone();
         let (machine, root) = (key.0.clone(), path);
-        let scanned = backend::spawn(async move { disk_usage::scan(&backend::get().state, &machine, &root, progress).await });
+        let (finished, done) = oneshot::channel::<()>();
+        self.disk.track(machine.clone(), done);
+        let scanned = backend::spawn(async move {
+            let _finished = finished;
+            disk_usage::scan(&backend::get().state, &machine, &root, progress).await
+        });
         cx.spawn(async move |this, cx| {
             let result = match scanned.await {
                 Some(Ok(tree)) => Ok(tree),
@@ -1358,12 +1385,38 @@ mod tests {
         disk.files.insert((other.clone(), "/var".into()), Files::Loading);
         let version = disk.version;
 
-        disk.forget(&gone);
+        drop(disk.forget(&gone));
         assert!(full.stopped() && deeper.stopped(), "还在跑的停下");
         assert_eq!(disk.scans.keys().cloned().collect::<Vec<_>>(), [(other.clone(), "/".to_string())]);
         assert_eq!(disk.at.keys().collect::<Vec<_>>(), [&other]);
         assert_eq!(disk.files.keys().cloned().collect::<Vec<_>>(), [(other, "/var".to_string())]);
         assert!(disk.version > version, "当前这一层的列表跟着重算");
+    }
+
+    /// 关标签、标签右键「重新连接」时要等扫描真停下（远程的 du 杀掉了）再断开：kill 要以同一身份经这个会话发出去，
+    /// 会话先断了就杀不掉，du 一直跑到下次写输出（深目录可能几分钟）。`forget` 给的等待在这台机器的扫描任务都结束时才完；
+    /// 别的机器的、已经结束的不等。
+    #[test]
+    fn forgetting_a_session_waits_until_its_scans_have_stopped() {
+        let (a, b) = (Machine::Remote("a".into()), Machine::Remote("b".into()));
+        let mut disk = DiskState::default();
+        let (a_running, a_done) = oneshot::channel::<()>();
+        let (a_finished, a_done_earlier) = oneshot::channel::<()>();
+        let (b_running, b_done) = oneshot::channel::<()>();
+        disk.track(a.clone(), a_done);
+        disk.track(a.clone(), a_done_earlier);
+        disk.track(b.clone(), b_done);
+        drop(a_finished);
+
+        let mut stopped = Box::pin(disk.forget(&a));
+        assert!(stopped.as_mut().now_or_never().is_none(), "a 的扫描任务还没结束：先别断开");
+        drop(a_running);
+        assert!(stopped.as_mut().now_or_never().is_some(), "结束了（du 杀掉了）：可以断开");
+        assert_eq!(disk.tasks.len(), 1, "b 的还记着");
+
+        drop(b_running);
+        assert!(Box::pin(disk.forget(&b)).as_mut().now_or_never().is_some());
+        assert!(Box::pin(disk.forget(&Machine::Remote("c".into()))).as_mut().now_or_never().is_some(), "没扫过的不用等");
     }
 
     /// 在深处点了「重新扫描」：新树只有前 4 层，退到树上最深的祖先，不退出分区。

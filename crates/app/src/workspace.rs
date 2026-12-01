@@ -49,6 +49,9 @@ const LOADING_DELAY: Duration = Duration::from_millis(300);
 const LATENCY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// 按住 ⌘ 多久后浮出快捷键角标：太短则 ⌘C / ⌘V 这类快捷键会让角标一闪。
 const HINT_DELAY: Duration = Duration::from_millis(250);
+/// 关标签 / 重新连接时等磁盘扫描停下（服务器上的 du 杀掉）最多这么久：平常不到一秒；连接正卡住时 kill 发不出去，
+/// 不能一直等着不断开。
+const SCAN_STOP_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainTab {
@@ -415,12 +418,16 @@ impl Workspace {
             return;
         }
         let old = self.session(id).and_then(|s| s.view.read(cx).session_id().map(str::to_string));
-        if let Some(old) = old {
-            self.revalidating.remove(&old);
-            self.forget_session(&old, cx);
-            backend::get().runtime.spawn(async move { ssh::disconnect(&backend::get().state, &old).await });
-        }
-        self.reconnect_in_place(id, window, cx);
+        let Some(old) = old else { return self.reconnect_in_place(id, window, cx) };
+        self.revalidating.remove(&old);
+        // 断开、重连都等它的磁盘扫描停下以后（服务器上的 du 要经旧会话杀掉；重连换终端通道时旧连接跟着断）
+        let disconnected = disconnect_after(self.forget_session(&old, cx), old);
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            disconnected.await;
+            let _ = this.update_in(cx, |this, window, cx| this.reconnect_in_place(&id, window, cx));
+        })
+        .detach();
     }
 
     /// 关窗口（红点、没有标签时 ⌘W）：只把应用藏起来，会话、预热连接、界面都留着；记下来，回来时当作重新打开（`reopened`）。
@@ -937,18 +944,20 @@ impl Workspace {
             let attempt = session.view.read(cx).attempt_id.clone();
             backend::get().runtime.spawn(async move { ssh::cancel_connect(&backend::get().state, &attempt).await });
         }
-        if let Some(session_id) = session.view.read(cx).session_id().map(str::to_string) {
-            // 用户主动断开：探活结果回来时不能把它当成「连接失效」去自动重连
-            self.revalidating.remove(&session_id);
-            backend::get().runtime.spawn(async move { ssh::disconnect(&backend::get().state, &session_id).await });
+        match session.view.read(cx).session_id().map(str::to_string) {
+            Some(session_id) => {
+                // 用户主动断开：探活结果回来时不能把它当成「连接失效」去自动重连
+                self.revalidating.remove(&session_id);
+                // 终端通道一关整条连接就断了：等磁盘扫描停下（服务器上的 du 杀掉）再一起断开
+                drop(disconnect_after(self.forget_session(&session_id, cx), session_id));
+            }
+            None => session.view.read(cx).close(),
         }
-        session.view.read(cx).close();
-        let session_id = session.view.read(cx).session_id().map(str::to_string);
         let was_active = self.active.as_deref() == Some(connection_id);
         // 关掉的是当前标签、还剩别的标签：切到相邻的那个，不要停在「点击左侧连接」的空页面上（标签明明还在）
         let remaining: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).collect();
         let next = if was_active { groups::tab_after_close(&remaining, index) } else { None };
-        self.session_gone(session_id.as_deref(), connection_id, was_active && next.is_none(), window, cx);
+        self.session_gone(connection_id, was_active && next.is_none(), window, cx);
         if let Some(next) = next {
             self.switch_to(&next, window, cx);
         }
@@ -958,12 +967,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 标签关了：清掉文件管理里它的记录（从它打开的远程文件也不再传回）；是当前会话就回到终端占位、文件管理显示空状态。
-    fn session_gone(&mut self, session_id: Option<&str>, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// 标签关了（它的会话已经忘掉了，见 `disconnect_now`）：从它打开的远程文件不再传回；是当前会话就回到终端占位、
+    /// 文件管理显示空状态。
+    fn session_gone(&mut self, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let connection_id = connection_id.to_string();
-        if let Some(session_id) = session_id {
-            self.forget_session(session_id, cx);
-        }
         self.file_manager.update(cx, |files, cx| {
             files.forget_connection(&connection_id);
             if was_active {
@@ -988,16 +995,17 @@ impl Workspace {
     }
 
     /// 一个 SSH 会话没了：文件管理忘掉它（身份记录、排着的传输、等着它的上传；从它打开的远程文件留着，重连上了接着传回），
-    /// 系统页停下它的磁盘扫描、丢掉扫描结果（按会话 id 记的，以后用不上了）。
-    fn forget_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    /// 系统页停下它的磁盘扫描、丢掉扫描结果（按会话 id 记的，以后用不上了）。返回的等待在扫描真停下（服务器上的 du
+    /// 杀掉了）时完：会话还连着时，要等它完了再断开（`disconnect_after`）。
+    fn forget_session(&mut self, session_id: &str, cx: &mut Context<Self>) -> impl Future<Output = ()> + Send + use<> {
         self.file_manager.update(cx, |files, _| files.forget_session(session_id));
-        self.system_panel.update(cx, |panel, cx| panel.forget_machine(&Machine::Remote(session_id.to_string()), cx));
+        self.system_panel.update(cx, |panel, cx| panel.forget_machine(&Machine::Remote(session_id.to_string()), cx))
     }
 
-    /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：忘掉它（`forget_session`）。
-    /// 是当前标签就显示已断开。
+    /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：忘掉它（`forget_session`，
+    /// 会话已经断了，不用等扫描）。是当前标签就显示已断开。
     fn session_ended(&mut self, connection_id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.forget_session(session_id, cx);
+        drop(self.forget_session(session_id, cx));
         if self.active.as_deref() == Some(connection_id) {
             self.show_disconnected(connection_id, window, cx);
         }
@@ -1647,6 +1655,16 @@ fn transfer_toast(progress: u32, info: String, running: bool, cx: &mut Context<W
                 .bg(theme::alpha(ui::PRIMARY, 0.2))
                 .child(div().h_full().w(gpui::relative(progress.min(100) as f32 / 100.)).bg(theme::color(ui::PRIMARY))),
         )
+}
+
+/// 断开一个还连着的会话，等 `scans`（它的磁盘扫描停下，见 `Workspace::forget_session`）完了再断：停下时要以同一身份
+/// 经这个会话把服务器上的 du 杀掉，会话先断了就杀不掉，du 一直跑到下次写输出（深目录可能几分钟）。终端通道一关
+/// 整条连接就断了，所以终端也交给这里关（`ssh::disconnect` 关它）。返回的等待在断开以后完。
+fn disconnect_after(scans: impl Future<Output = ()> + Send + 'static, session_id: String) -> impl Future<Output = Option<()>> {
+    backend::spawn(async move {
+        let _ = tokio::time::timeout(SCAN_STOP_WAIT, scans).await;
+        ssh::disconnect(&backend::get().state, &session_id).await;
+    })
 }
 
 /// 红绿灯（`traffic_light_position`）连同右边留白占的宽度：侧栏收起时顶栏从这里往右排。
