@@ -80,6 +80,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   结束后按最新的出帧，最长 1s 超时。不认的话擦掉重写的中间状态会被画出来，整块闪。
   键盘 / 鼠标 / 粘贴 / 焦点的编码都交给 libghostty（应用光标键、Kitty 键盘协议、括号粘贴）；
   在终端里按下的键拖出终端（顶栏、侧栏、窗口外）后，移动和松开照样交给选区 / 程序（`drag_button`，元素 paint 时在捕获阶段接住：GPUI 只把它们发给鼠标下面的元素）。
+  选区是 libghostty 的；回滚历史到了上限整页丢最早的行时，它把落在丢掉那页里的选区两头挪到剩下的第一格、不清掉（复制出来是一个错字）。
+  所以选区两头各钉一个 `TrackedGridRef`（`SelectionGesture::ends`），出帧、复制前看两个都没了值就清掉选区；只丢了前面一截的照留着。
   普通字符走 GPUI 的输入法通道（`EntityInputHandler`），中文输入法组字画在光标处。程序藏起光标时（Claude Code / Ink 自己画光标）
   帧里照样带它的位置（`Cursor.visible` 为 false，不画也不闪），组字和候选框跟着它（同 Ghostty）。
   组字里没有可见字符就不画（`visible_composition`）：鼠须管把拼音显示在候选框里时，只往组字里塞一个占位（官方版全角空格、

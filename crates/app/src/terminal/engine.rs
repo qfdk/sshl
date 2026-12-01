@@ -17,7 +17,8 @@ use libghostty_vt::selection::gesture::{DragEvent, Gesture, Geometry, PressEvent
 use libghostty_vt::search::{MatchBuffer, Search, Status as SearchStatus};
 use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use libghostty_vt::screen::{CellWide, Screen, TrackedGridRef};
+use libghostty_vt::screen::{CellWide, GridRef, Screen, TrackedGridRef};
+use libghostty_vt::selection::Selection;
 use libghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
 use libghostty_vt::terminal::{CursorStyle, Mode, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
@@ -674,6 +675,7 @@ impl Engine {
             Input::SelectAll => {
                 if let Ok(Some(all)) = self.term.select_all() {
                     let _ = self.term.set_selection(Some(&all));
+                    self.selection.ends = track_ends(&self.term, &all);
                 }
             }
         }
@@ -835,6 +837,7 @@ impl Engine {
                     .apply(&mut g.gesture, &self.term, grid_ref)?;
                 g.pressed = true;
                 self.term.set_selection(selection.as_ref())?;
+                g.ends = selection.as_ref().and_then(|selection| track_ends(&self.term, selection));
             }
             MouseAction::Motion { pressed: Some(mouse::Button::Left) } if g.pressed => {
                 let grid_ref = self.term.grid_ref(point)?;
@@ -852,6 +855,7 @@ impl Engine {
                     .set_position(f64::from(input.x), f64::from(input.y))?
                     .apply(&mut g.gesture, &self.term, grid_ref, geometry)?;
                 self.term.set_selection(selection.as_ref())?;
+                g.ends = selection.as_ref().and_then(|selection| track_ends(&self.term, selection));
             }
             MouseAction::Release(mouse::Button::Left) if g.pressed => {
                 g.pressed = false;
@@ -880,12 +884,23 @@ impl Engine {
     }
 
     fn clear_selection(&mut self) {
+        self.selection.ends = None;
         if self.term.selection().is_ok_and(|s| s.is_some()) {
             let _ = self.term.set_selection(None);
         }
     }
 
+    /// 回滚历史到了上限、整页丢掉最早的行时，选区整个落在丢掉的行里（两头的锚都没了）：选的字已经没了，清掉选区。
+    /// libghostty 自己不清，只把两头挪到剩下的第一格，复制出来是那一格的一个字，那一格还高亮着。
+    /// 只丢了一头的（选区前面一截被丢掉）留着：丢掉的那头被挪到剩下的第一格，选的正好是还在的那一段。
+    fn forget_dropped_selection(&mut self) {
+        if self.selection.ends.as_ref().is_some_and(|ends| ends.iter().all(|end| !end.has_value())) {
+            self.clear_selection();
+        }
+    }
+
     fn selection_text(&mut self) -> Option<String> {
+        self.forget_dropped_selection();
         let mut formatter = Formatter::new_selection(&self.term).ok()??;
         formatter.set_format(Format::Plain).ok()?;
         formatter.set_unwrap(true).ok()?;
@@ -972,6 +987,7 @@ impl Engine {
     /// 把屏幕整理成帧交给界面：只重建脏行，没变的行沿用上一帧的 Arc。
     /// 出帧：没有 hold 时按终端此刻的样子拼；hold 里只交 hold 开始时留下的那一帧（还没交的话）。
     fn paint(&mut self) -> libghostty_vt::error::Result<()> {
+        self.forget_dropped_selection();
         let mut painter = self.painter.borrow_mut();
         if painter.held_since.is_none() {
             painter.build(&self.term)?;
@@ -1307,6 +1323,9 @@ struct SelectionGesture {
     release: ReleaseEvent<'static>,
     start: Instant,
     pressed: bool,
+    /// 钉在当前选区两头的锚（libghostty 的 tracked grid ref）：回滚历史丢掉最早的一页时，锚在丢掉的行里就没了值，
+    /// 由此知道选的字还在不在（`Engine::forget_dropped_selection`）。
+    ends: Option<[TrackedGridRef; 2]>,
 }
 
 impl SelectionGesture {
@@ -1314,8 +1333,25 @@ impl SelectionGesture {
         let mut press = PressEvent::new()?;
         // 双击 / 三击的间隔（同 macOS 默认）
         press.set_repeat_interval(Duration::from_millis(500))?;
-        Ok(Self { gesture: Gesture::new()?, press, drag: DragEvent::new()?, release: ReleaseEvent::new()?, start: Instant::now(), pressed: false })
+        Ok(Self {
+            gesture: Gesture::new()?,
+            press,
+            drag: DragEvent::new()?,
+            release: ReleaseEvent::new()?,
+            start: Instant::now(),
+            pressed: false,
+            ends: None,
+        })
     }
+}
+
+/// 在选区两头各钉一个锚；钉不上就不要（照旧不清）。
+fn track_ends(term: &Terminal<'static, 'static>, selection: &Selection<'_>) -> Option<[TrackedGridRef; 2]> {
+    let track = |end: GridRef<'_>| {
+        let at = term.point_from_grid_ref(&end, PointSpace::Screen).ok().flatten()?;
+        term.track_grid_ref(Point::Screen(at)).ok()
+    };
+    Some([track(selection.start())?, track(selection.end())?])
 }
 
 /// 两个截止时刻里早的那个（都没有就 None：一直等消息）。
@@ -1688,6 +1724,63 @@ mod tests {
         let selected = info.spans.iter().find(|span| span.selected).expect("选中的匹配还在屏幕上");
         let text = shared.frame.lock().unwrap().rows[usize::from(selected.y)].text();
         assert_eq!(text.trim_end(), "needle 970");
+    }
+
+    /// 复制选区（同 ⌘C）。
+    fn copied(engine: &mut Engine) -> Option<String> {
+        let (reply, mut answer) = futures::channel::oneshot::channel();
+        engine.handle(Input::Copy(reply));
+        answer.try_recv().unwrap().expect("终端线程处理时就答了")
+    }
+
+    /// 写到回滚历史丢掉最早的一页为止。
+    fn write_until_pruned(engine: &mut Engine) {
+        let mut rows = engine.term.total_rows().unwrap();
+        for i in 0..5000 {
+            engine.write_output(format!("filler {i}\r\n").as_bytes());
+            let now = engine.term.total_rows().unwrap();
+            if now < rows {
+                return;
+            }
+            rows = now;
+        }
+        panic!("最早的一页没被丢掉");
+    }
+
+    fn selected_cells(shared: &Shared) -> usize {
+        let frame = shared.frame.lock().unwrap().clone();
+        frame.rows.iter().flat_map(|row| row.cells.iter()).filter(|cell| cell.flags & flags::SELECTED != 0).count()
+    }
+
+    /// 回滚历史到了上限、最早的一页整页丢掉时，选区整个落在丢掉的行里：选的字已经没了，选区清掉（不高亮、复制什么都不给）。
+    /// libghostty 只把选区的两头挪到剩下的第一格、不清掉，复制出来是那一格的一个字。
+    /// 只丢了前面一截的（全选之后）留着剩下的那段。
+    #[test]
+    fn a_selection_whose_rows_were_dropped_from_the_scrollback_is_cleared() {
+        let (mut engine, shared) = engine();
+        // 上限设得很小：libghostty 至少留两页左右，写过一千多行就开始整页丢最早的
+        engine.term.set_scrollback_max_bytes(Some(1)).unwrap();
+        engine.write_output(b"selected words\r\n");
+        // 第一行按下、拖到第 8 格的左边：选中「selected」
+        let at = |action, col: f32| Input::Mouse(MouseInput { action, x: col * 8.0 + 1.0, y: 8.0, mods: key::Mods::empty() });
+        engine.handle(at(MouseAction::Press(mouse::Button::Left), 0.0));
+        engine.handle(at(MouseAction::Motion { pressed: Some(mouse::Button::Left) }, 8.0));
+        engine.handle(at(MouseAction::Release(mouse::Button::Left), 8.0));
+        assert_eq!(copied(&mut engine).as_deref(), Some("selected"));
+
+        write_until_pruned(&mut engine);
+        engine.handle(Input::Scroll(-100_000));
+        engine.paint().unwrap();
+        assert_eq!(first_row(&shared).split_whitespace().next(), Some("filler"), "翻到了最早还留着的那一行");
+        assert_eq!(selected_cells(&shared), 0, "最早的那一格不高亮");
+        assert_eq!(copied(&mut engine), None, "选的字已经丢掉了");
+
+        // 全选之后丢掉前面一截：剩下的照样选着
+        engine.write_output(b"last words\r\n");
+        engine.handle(Input::SelectAll);
+        write_until_pruned(&mut engine);
+        let text = copied(&mut engine).expect("没丢的那段还选着");
+        assert!(text.trim_end().ends_with("last words"), "{:?}", &text[text.len().saturating_sub(40)..]);
     }
 
     /// 搜索开着时新输出里的匹配跟着算进来；没有结果时是 0；关掉（空串）后帧里不再带搜索状态。
