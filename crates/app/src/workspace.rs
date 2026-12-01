@@ -94,8 +94,8 @@ struct Pending {
     connection_id: String,
     name: SharedString,
     view: Entity<TerminalView>,
-    /// 新建连接：连上后再保存。
-    save: Option<SaveConnectionInput>,
+    /// 新建连接：连上后再保存（要存的, 对话框里填的）。没连上时照填的重新打开对话框。
+    save: Option<(SaveConnectionInput, ConnectionForm)>,
     show_overlay: bool,
     _subscription: Subscription,
     _overlay_timer: Task<()>,
@@ -614,7 +614,7 @@ impl Workspace {
         connection_id: String,
         name: SharedString,
         details: ConnectionDetails,
-        save: Option<SaveConnectionInput>,
+        save: Option<(SaveConnectionInput, ConnectionForm)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -660,7 +660,7 @@ impl Workspace {
         match event {
             TerminalEvent::Connected if is_pending => {
                 let pending = self.pending.take().expect("pending");
-                if let Some(save) = pending.save {
+                if let Some((save, _)) = pending.save {
                     if let Err(error) = config_store::save_connection(&backend::get().events, save) {
                         prompts::alert_later(window, cx, Options::new(tr!("保存连接失败")).message(error.to_string()));
                     }
@@ -680,12 +680,12 @@ impl Workspace {
                 self.detect_os(&pending.connection_id, cx);
             }
             TerminalEvent::Failed(error) if is_pending => {
-                self.pending = None;
+                self.reopen_new_connection(window, cx);
                 prompts::alert_later(window, cx, Options::new(tr!("连接失败")).message(error.clone()));
                 cx.notify();
             }
             TerminalEvent::Declined if is_pending => {
-                self.pending = None;
+                self.reopen_new_connection(window, cx);
                 cx.notify();
             }
             // 本机 shell 退出（exit、^D）：标签直接关掉，同 Ghostty / Terminal
@@ -1053,7 +1053,7 @@ impl Workspace {
                 let save = form.to_save_input(Some(id.clone()), form.save_password);
                 let details = form.to_details(Some(id.clone()));
                 self.close_connection_dialog(window, cx);
-                self.start_connect(id, form.name.clone().into(), details, Some(save), window, cx);
+                self.start_connect(id, form.name.clone().into(), details, Some((save, form.clone())), window, cx);
             }
             ConnectionDialogEvent::Save { id, form } => {
                 let input = form.to_save_input(Some(id.clone()), form.save_password);
@@ -1066,6 +1066,20 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// 正在连的没连上（失败、拒绝了主机密钥）：是新建的连接就照刚才填的重新打开「新建连接」（以前填的全丢了，要从头再填），
+    /// 失败的提示框在它上面，关掉后焦点回到对话框里。
+    fn reopen_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, form)) = self.pending.take().and_then(|pending| pending.save) else { return };
+        // 连接途中开了别的对话框（设置、导入）：不再叠一个
+        if self.connection_dialog.is_some() || self.import_dialog.is_some() || self.settings_dialog.is_some() {
+            return;
+        }
+        let groups = groups::group_names(&self.connections, &self.group_order);
+        let dialog = cx.new(|cx| ConnectionDialog::retry(form, groups, window, cx));
+        self._subscriptions.push(cx.subscribe_in(&dialog, window, Self::connection_dialog_event));
+        self.connection_dialog = Some(dialog);
     }
 
     fn close_connection_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

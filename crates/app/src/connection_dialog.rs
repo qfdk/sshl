@@ -95,16 +95,34 @@ impl Focusable for ConnectionDialog {
 
 impl ConnectionDialog {
     pub fn new(editing: Option<StoredConnection>, groups: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let value = |f: &dyn Fn(&StoredConnection) -> String| editing.as_ref().map(f).unwrap_or_default();
+        Self::build(editing, None, groups, window, cx)
+    }
+
+    /// 新建的连接没连上：照刚才填的重新打开（以前框关了、填的全丢了，要从头再填一遍）。名字是从主机地址来的就空着。
+    pub fn retry(form: ConnectionForm, groups: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(None, Some(form), groups, window, cx)
+    }
+
+    fn build(editing: Option<StoredConnection>, draft: Option<ConnectionForm>, groups: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let value = |f: &dyn Fn(&StoredConnection) -> String, d: &dyn Fn(&ConnectionForm) -> String| match (&editing, &draft) {
+            (Some(conn), _) => f(conn),
+            (None, Some(form)) => d(form),
+            (None, None) => String::new(),
+        };
+        let port = match (&editing, &draft) {
+            (Some(conn), _) => conn.port.to_string(),
+            (None, Some(form)) => form.port.to_string(),
+            (None, None) => "22".into(),
+        };
         let fields = [
-            (Field::Name, value(&|c| c.name.clone()), tr!("不填就用主机地址"), false),
-            (Field::Group, value(&|c| c.group.clone()), tr!("选择或输入新分组"), false),
-            (Field::Host, value(&|c| c.host.clone()), tr!("example.com 或 192.168.1.1"), false),
-            (Field::Port, editing.as_ref().map_or("22".into(), |c| c.port.to_string()), "", false),
-            (Field::Username, value(&|c| c.username.clone()), "root", false),
-            (Field::Password, String::new(), tr!("密码"), true),
-            (Field::PrivateKey, value(&|c| c.private_key.clone().unwrap_or_default()), DEFAULT_KEY, false),
-            (Field::Passphrase, String::new(), tr!("私钥密码（可选）"), true),
+            (Field::Name, value(&|c| c.name.clone(), &|f| if f.name == f.host.trim() { String::new() } else { f.name.clone() }), tr!("不填就用主机地址"), false),
+            (Field::Group, value(&|c| c.group.clone(), &|f| f.group.clone()), tr!("选择或输入新分组"), false),
+            (Field::Host, value(&|c| c.host.clone(), &|f| f.host.clone()), tr!("example.com 或 192.168.1.1"), false),
+            (Field::Port, port, "", false),
+            (Field::Username, value(&|c| c.username.clone(), &|f| f.username.clone()), "root", false),
+            (Field::Password, value(&|_| String::new(), &|f| f.password.clone()), tr!("密码"), true),
+            (Field::PrivateKey, value(&|c| c.private_key.clone().unwrap_or_default(), &|f| f.private_key.clone()), DEFAULT_KEY, false),
+            (Field::Passphrase, value(&|_| String::new(), &|f| f.passphrase.clone()), tr!("私钥密码（可选）"), true),
         ];
         let mut inputs = Vec::new();
         let mut subscriptions = Vec::new();
@@ -146,10 +164,14 @@ impl ConnectionDialog {
             }));
             inputs.push((field, input));
         }
-        let auth = editing.as_ref().map_or(AuthKind::Password, |c| c.auth);
+        let auth = match (&editing, &draft) {
+            (Some(conn), _) => conn.auth,
+            (None, Some(form)) => form.auth,
+            (None, None) => AuthKind::Password,
+        };
         let this = Self {
             // 编辑时密码从不回显（密文只在后端）；不勾「保存密码」就不改已存的密码
-            save_password: editing.is_none(),
+            save_password: draft.as_ref().map_or(editing.is_none(), |form| form.save_password),
             editing,
             inputs,
             groups,
@@ -610,6 +632,40 @@ impl Render for ConnectionDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 新建的连接没连上（密码错、主机写错、拒绝了主机密钥）：对话框照刚才填的重新打开，改一处再连。
+    /// 以前框关了、填的全丢了，主机、用户、密码、私钥要从头再填一遍。
+    #[gpui::test]
+    fn a_failed_new_connection_reopens_with_what_was_typed(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+        });
+        let typed = ConnectionForm {
+            name: "web".into(),
+            group: "prod".into(),
+            host: "10.0.0.5".into(),
+            port: 2222,
+            username: "deploy".into(),
+            auth: AuthKind::Key,
+            password: String::new(),
+            private_key: "~/.ssh/deploy".into(),
+            passphrase: "secret phrase".into(),
+            save_password: false,
+        };
+        let (dialog, cx) = cx.add_window_view(|window, cx| ConnectionDialog::retry(typed.clone(), vec!["prod".into()], window, cx));
+        assert_eq!(cx.update(|_, cx| dialog.read(cx).form(cx)), Ok(typed.clone()));
+        // 名字没填（用的是主机地址）：重新打开时名字也空着，改了主机名字跟着变
+        let unnamed = ConnectionForm { name: "10.0.0.5".into(), auth: AuthKind::Password, password: "pw".into(), save_password: true, ..typed };
+        let dialog = cx.update(|window, cx| cx.new(|cx| ConnectionDialog::retry(unnamed.clone(), vec!["prod".into()], window, cx)));
+        cx.update(|_, cx| {
+            let dialog = dialog.read(cx);
+            assert_eq!(dialog.text(Field::Name, cx), "");
+            assert_eq!(dialog.form(cx), Ok(unnamed));
+        });
+    }
 
     /// 分组下拉延后到最上层画（deferred），paint 时不带挂载处的文字样式；当前分组后面的 ✓ 不传颜色、paint 时才取色，
     /// 以前深色外观下画成默认的黑色，刚打开（还没有高亮行）时压在深色卡片上看不见。
