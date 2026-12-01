@@ -385,6 +385,11 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains(r#""appearance":"dark""#), "{json}");
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().appearance, Appearance::Dark);
+        // 不认识的值（手改成 "Dark"、以后的版本加的选项）：按跟随系统，别的设置不能跟着丢（以前整份设置读不出来，全回默认）
+        for odd in [r#""Dark""#, r#""auto""#] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"appearance":{odd},"fontSize":14,"terminalTheme":"nord"}}"#)).unwrap();
+            assert_eq!((s.appearance, s.font_size, s.terminal_theme.as_str()), (Appearance::System, 14.0, "nord"), "{odd}");
+        }
     }
 
     #[test]

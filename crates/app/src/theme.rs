@@ -18,15 +18,16 @@ pub fn set_dark(dark: bool) -> bool {
     DARK.swap(dark, Ordering::Relaxed) != dark
 }
 
-/// 设置里的「外观」。
+/// 设置里的「外观」。不认识的值（手改的、以后加的）按跟随系统：不然整份 settings.json 读不出来，别的设置全回默认。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
-    /// 跟随系统的浅色 / 深色。
-    #[default]
-    System,
     Light,
     Dark,
+    /// 跟随系统的浅色 / 深色。
+    #[default]
+    #[serde(other)]
+    System,
 }
 
 impl Appearance {
