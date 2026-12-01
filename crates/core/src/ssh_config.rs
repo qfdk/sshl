@@ -30,6 +30,10 @@ pub fn host_aliases(config: &str) -> Vec<String> {
             _ => continue,
         };
         for alias in rest {
+            // 行尾注释（同 OpenSSH：`#` 开头的词到行尾都不算；词中间的 `#` 是名字的一部分）
+            if alias.starts_with('#') {
+                break;
+            }
             let alias = alias.trim_matches('"');
             if alias.is_empty() || alias.contains(['*', '?', '!']) || aliases.iter().any(|a| a == alias) {
                 continue;
@@ -109,6 +113,13 @@ mod tests {
     fn lists_concrete_hosts_but_not_patterns() {
         let config = "Host *\n  ServerAliveInterval 30\nHost web web-2 \"db\"\n  HostName 10.0.0.5\nhost=bastion\nHost *.internal !skip\nHost web\nMatch host foo\n";
         assert_eq!(host_aliases(config), ["web", "web-2", "db", "bastion"]);
+    }
+
+    /// 行尾的注释（OpenSSH 8.7 起认：`#` 开头的词到行尾都是注释）不是主机：以前会多出 `#`、`production`、`box` 三个导入项。
+    #[test]
+    fn trailing_comments_on_host_lines_are_not_hosts() {
+        let config = "Host web # production box\n  HostName 10.0.0.5\nHost db#2 cache\t#old\n";
+        assert_eq!(host_aliases(config), ["web", "db#2", "cache"]);
     }
 
     #[test]
