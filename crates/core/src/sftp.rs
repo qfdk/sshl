@@ -471,7 +471,7 @@ async fn upload_file_to(
     remote_path: &str,
     progress_path: &str,
 ) -> AppResult<()> {
-    let total = tokio::fs::metadata(local_path).await.map(|m| m.len()).unwrap_or(0);
+    let total = local_regular_file_len(local_path).await?;
     // 进度事件按 100ms 节流，避免大文件刷爆 webview 事件队列（与下载侧一致）。
     let mut last_emit = std::time::Instant::now();
     upload_file(sftp, local_path, remote_path, |transferred| {
@@ -497,6 +497,17 @@ async fn upload_file_to(
         files_total: None,
     });
     Ok(())
+}
+
+/// 单个文件传输只传普通文件（跟随链接：指向普通文件的链接传它指向的内容），先看类型、不是就不打开：命名管道一打开就等着有人来写，
+/// 停止开关只在两块数据之间看、打断不了，整个传输队列跟着卡住；设备文件读不完。文件夹传输本来就跳过这些（见 [`scan_local`]）。
+/// 返回文件大小。
+async fn local_regular_file_len(path: &str) -> AppResult<u64> {
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(AppError::not_regular_file(path));
+    }
+    Ok(meta.len())
 }
 
 /// 远程路径拆成（父目录, 名字）。"/a/b/" → ("/a", "b")，"/x" → ("/", "x")。
@@ -1287,8 +1298,23 @@ pub async fn file_download(
     let session = state.get(&session_id).await
         .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
     let sftp = sftp_for(&session).await?;
+    download_file_to(events, &sftp, &session_id, remote_path, local_path).await
+}
+
+/// 下载单个文件到 `local_path`。只下普通文件（跟随链接，同 [`local_regular_file_len`]）：服务器上的命名管道一打开，
+/// sftp-server 就卡在那儿等写的人，整个 SFTP 会话等到停滞超时（`SFTP_STALL`）才报错。服务器没给类型时照常下。
+async fn download_file_to(
+    events: &Events,
+    sftp: &SftpSession,
+    session_id: &str,
+    remote_path: String,
+    local_path: String,
+) -> AppResult<()> {
     let meta = sftp.metadata(&remote_path).await
         .map_err(|e| AppError::Sftp(format!("stat {remote_path}: {e}")))?;
+    if meta.permissions.is_some_and(|mode| mode & 0o170000 != 0o100000) {
+        return Err(AppError::not_regular_file(&remote_path));
+    }
     let total = meta.size.unwrap_or(0);
 
     if let Some(parent) = Path::new(&local_path).parent() {
@@ -1302,7 +1328,7 @@ pub async fn file_download(
         let mut last = last_emit.lock().unwrap();
         if last.elapsed() >= std::time::Duration::from_millis(100) {
             emit_download_progress(events, DownloadProgress {
-                session_id: session_id.clone(),
+                session_id: session_id.to_string(),
                 remote_path: remote_path.clone(),
                 transferred,
                 total,
@@ -1313,13 +1339,13 @@ pub async fn file_download(
         }
     };
     let transferred = if total >= SEGMENTED_DOWNLOAD_MIN {
-        download_large(&sftp, &remote_path, Path::new(&local_path), meta.permissions, total, &on_progress).await?
+        download_large(sftp, &remote_path, Path::new(&local_path), meta.permissions, total, &on_progress).await?
     } else {
-        download_small(&sftp, &remote_path, Path::new(&local_path), meta.permissions, &on_progress).await?
+        download_small(sftp, &remote_path, Path::new(&local_path), meta.permissions, &on_progress).await?
     };
     // 收尾事件：保证进度条最终走到 100%（节流可能漏掉最后一段）。
     emit_download_progress(events, DownloadProgress {
-        session_id,
+        session_id: session_id.to_string(),
         remote_path,
         transferred,
         total,
@@ -4695,7 +4721,8 @@ mod tests {
     /// 本机自带的 OpenSSH sftp-server（macOS 的 /usr/libexec/sftp-server）经管道接上：真实的服务端、真实的文件系统，
     /// 不要 Docker。测符号链接、权限这类要看服务端真实行为的。找不到 sftp-server 的机器上这些测试直接跳过。
     mod local_server {
-        use super::super::{create_remote_dir_all, download_tree, list_file_sizes, upload_tree};
+        use super::super::{create_remote_dir_all, download_file_to, download_tree, list_file_sizes, upload_file_to, upload_tree};
+        use crate::events::Events;
         use russh_sftp::client::SftpSession;
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -4836,6 +4863,39 @@ mod tests {
             let done = bounded(&root.join("src/fifo"), download_tree(&sftp, &text(&root.join("src")), &text(&root.join("dst")), |_| {})).await;
             done.expect("下载卡住了").expect("下载失败");
             assert_eq!(contents(&root.join("dst")), expected());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// 单独传一个命名管道（或指向它的链接）：先看类型，直接报「不是普通文件」，不去打开。以前上传时本机打开管道一直等写的人，
+        /// 停止开关只在两块数据之间看、打断不了，点「停止」、关标签都没用，后面排着的全卡住，服务器上还留着 `.sshl-part`；
+        /// 下载时 sftp-server 卡在打开上，整个 SFTP 会话等到 60 秒停滞超时。指向普通文件的链接照传它指向的内容。
+        #[tokio::test]
+        async fn a_single_transfer_refuses_what_is_not_a_regular_file() {
+            let Some((sftp, _server)) = serve().await else { return };
+            let root = temp_dir("single-odd");
+            let (src, up, down) = (root.join("src"), root.join("up"), root.join("down"));
+            odd_tree(&src);
+            std::os::unix::fs::symlink("fifo", src.join("link-fifo")).unwrap();
+            std::fs::create_dir(&up).unwrap();
+            let fifo = src.join("fifo");
+            let events = Events::none();
+            for name in ["fifo", "link-fifo"] {
+                let (from, to) = (text(&src.join(name)), text(&up.join(name)));
+                let uploaded = bounded(&fifo, upload_file_to(&events, &sftp, "s", &from, &to, &to)).await.expect("上传卡住了");
+                let error = uploaded.expect_err("命名管道不能传").to_string();
+                assert!(error.contains("不是普通文件"), "{name}: {error}");
+                let downloaded = bounded(&fifo, download_file_to(&events, &sftp, "s", from, text(&down.join(name)))).await.expect("下载卡住了");
+                let error = downloaded.expect_err("命名管道不能传").to_string();
+                assert!(error.contains("不是普通文件"), "{name}: {error}");
+            }
+            assert_eq!(std::fs::read_dir(&up).unwrap().count(), 0, "服务器上没留下 .sshl-part");
+            assert!(!down.exists() || std::fs::read_dir(&down).unwrap().count() == 0, "本机没留下东西");
+
+            let (from, to) = (text(&src.join("link-file")), text(&up.join("link-file")));
+            upload_file_to(&events, &sftp, "s", &from, &to, &to).await.expect("指向普通文件的链接照传");
+            download_file_to(&events, &sftp, "s", from, text(&down.join("link-file"))).await.expect("指向普通文件的链接照下");
+            assert_eq!(std::fs::read(up.join("link-file")).unwrap(), b"alpha");
+            assert_eq!(std::fs::read(down.join("link-file")).unwrap(), b"alpha");
             std::fs::remove_dir_all(&root).unwrap();
         }
 

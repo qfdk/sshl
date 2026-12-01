@@ -27,9 +27,18 @@ pub enum AppError {
 impl AppError {
     /// 改名的目标已经有东西了：不覆盖它（`path` 是目标的完整路径，报错里只说名字）。
     pub fn name_taken(path: &str) -> Self {
-        let name = path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path);
-        AppError::Other(crate::tr!("「{}」已被占用，请换一个名字。", name))
+        AppError::Other(crate::tr!("「{}」已被占用，请换一个名字。", file_name(path)))
     }
+
+    /// 单个文件传输要传的不是普通文件（命名管道、设备、套接字）：不去打开它（`path` 是完整路径，报错里只说名字）。
+    pub fn not_regular_file(path: &str) -> Self {
+        AppError::Other(crate::tr!("「{}」不是普通文件（命名管道、设备之类），不能传输。", file_name(path)))
+    }
+}
+
+/// 路径的最后一段。
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path)
 }
 
 impl Serialize for AppError {
