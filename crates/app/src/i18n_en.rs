@@ -350,6 +350,7 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("添加到访达工具栏失败", "Couldn't add the button to Finder's toolbar"),
     ("从访达工具栏移除失败", "Couldn't remove the button from Finder's toolbar"),
     ("移除命令行失败", "Couldn't remove the command"),
+    ("{} · 改好 known_hosts 后按 Enter 重试", "{} · Fix known_hosts, then press Enter to try again"),
     ("开发版没有打包，这两样只在装好的 SSHL 里有", "This development build isn't bundled; these are only in an installed SSHL"),
     ("SSHL 现在在系统给的临时位置运行：先把它移到「应用程序」文件夹，再打开它", "macOS is running SSHL from a temporary location: move it to the Applications folder, then open it again"),
     ("安装", "Install"),

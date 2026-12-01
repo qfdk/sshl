@@ -506,7 +506,7 @@ impl TerminalView {
                     }
                     Some(Err(error)) => {
                         let message = error.to_string();
-                        view.notice(&tr!("连接失败：{} · 按 Enter 重试", message));
+                        view.notice(&failure_notice(&error));
                         view.status = Status::Failed(message.clone());
                         cx.emit(TerminalEvent::Failed(message));
                     }
@@ -1585,6 +1585,14 @@ fn same_style(a: &super::frame::Cell, b: &super::frame::Cell) -> bool {
     a.fg == b.fg && (a.flags & STYLE_FLAGS) == (b.flags & STYLE_FLAGS)
 }
 
+/// 连接失败时终端里的那一行提示。密钥被吊销（known_hosts 里标了 `@revoked`）的，不改那份记录重试只会再被拒：说先改好再重试。
+fn failure_notice(error: &AppError) -> String {
+    match error {
+        AppError::HostKeyRevoked(revoked) => tr!("{} · 改好 known_hosts 后按 Enter 重试", revoked),
+        error => tr!("连接失败：{} · 按 Enter 重试", error),
+    }
+}
+
 /// 不交给字体、按格子自己画的字符：方块（`blocks`）和框线（`box_drawing`）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HandDrawn {
@@ -2035,6 +2043,23 @@ mod tests {
                 frames.recv_timeout(Duration::from_secs(5)).expect("出帧");
             }
         }
+    }
+
+    /// 连接失败的提示：一般的「连接失败：原因 · 按 Enter 重试」；密钥被吊销的说先改好 known_hosts，不叫人白白重试。
+    #[test]
+    fn a_revoked_host_key_says_to_fix_known_hosts_before_retrying() {
+        let revoked = AppError::HostKeyRevoked(sshl_core::known_hosts::RevokedHostKey {
+            host: "server.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            file: "/etc/ssh/ssh_known_hosts".into(),
+        });
+        let notice = failure_notice(&revoked);
+        assert!(notice.starts_with("server.example.com 的主机密钥已被吊销"), "{notice}");
+        assert!(notice.ends_with("改好 known_hosts 后按 Enter 重试"), "{notice}");
+        assert!(!notice.contains("连接失败"), "{notice}");
+        assert_eq!(failure_notice(&AppError::Ssh("timed out".into())), "连接失败：ssh error: timed out · 按 Enter 重试");
     }
 
     /// 方块字符和单线框线自己画，双线、带组合字符的、普通字交给字体（框线的画法见 `box_drawing`）。
