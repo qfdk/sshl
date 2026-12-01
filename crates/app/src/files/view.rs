@@ -220,7 +220,8 @@ pub struct FileManager {
     records: HashMap<String, SessionRecord>,
     local_cache: ListCache,
     remote_cache: ListCache,
-    last_selected: Option<(PaneKind, usize)>,
+    /// 上一次点选的那一项（哪一栏, 路径）：⇧ 点选从它开始。按路径记，列表换了排序、刷新时插进新文件也还是它。
+    last_selected: Option<(PaneKind, String)>,
     /// 最近按过的一侧：焦点不在列表上时 ⌘A 全选这一侧；都没碰过时已连接选远程，否则选本地。
     active_pane: Option<PaneKind>,
     remote_empty: Option<RemoteEmpty>,
@@ -498,13 +499,9 @@ impl FileManager {
             if !next.remove(&entry.path) {
                 next.insert(entry.path.clone());
             }
-        } else if let (true, Some((pane, last))) = (modifiers.shift, self.last_selected) {
-            if pane == kind {
-                let files = &self.pane(kind).files;
-                let (first, end) = (last.min(index), last.max(index));
-                for item in files.iter().skip(first).take(end + 1 - first) {
-                    next.insert(item.path.clone());
-                }
+        } else if let (true, Some((pane, anchor))) = (modifiers.shift, &self.last_selected) {
+            if *pane == kind {
+                next = shift_range(&self.pane(kind).files, anchor, index);
             } else {
                 next.insert(entry.path.clone());
             }
@@ -513,7 +510,7 @@ impl FileManager {
         }
         self.pane_mut(kind).selected = next;
         self.pane_mut(kind.other()).selected.clear();
-        self.last_selected = Some((kind, index));
+        self.last_selected = Some((kind, entry.path.clone()));
     }
 
     /// 按键（⌘A、↵）管哪一栏：焦点在哪个列表上就是哪个；都不在时是最近按过的一侧，都没碰过时已连接选远程，否则选本地。
@@ -762,6 +759,15 @@ impl Render for FileManager {
             .children(permission)
             .children(new_folder)
     }
+}
+
+/// ⇧ 点选：从起点（上一次点选的那一项，按路径在当前列表里找）到点的第 `index` 行。起点不在列表里了（删了、换了目录）就只选点的这一项。
+fn shift_range(files: &[FileEntry], anchor: &str, index: usize) -> HashSet<String> {
+    let Some(start) = files.iter().position(|file| file.path == anchor) else {
+        return files.get(index).map(|file| file.path.clone()).into_iter().collect();
+    };
+    let (first, last) = (start.min(index), start.max(index));
+    files.iter().skip(first).take(last + 1 - first).map(|file| file.path.clone()).collect()
 }
 
 #[cfg(test)]
@@ -1016,6 +1022,30 @@ mod tests {
 
     /// macOS 上按 ⌘⇧. 送来的按键：Shift 并进字符，key 是「>」、只剩 ⌘（gpui-pre-macos 的 parse_keystroke）。
     /// 绑定写成 cmd-shift-. 永远对不上。
+    /// ⇧ 点选的起点按路径找：点了 b 之后列表变了（换了排序、刷新时插进了刚传完的文件），起点还是 b，
+    /// 不是原来的第几行。以前记的是行号：插进一个 a0 之后 ⇧ 点 d，选中的是 a0…d，b 前面多出一个。
+    #[test]
+    fn a_shift_click_range_starts_at_the_same_file_after_the_list_changes() {
+        let entry = |name: &str| super::FileEntry {
+            name: name.into(),
+            path: format!("/srv/{name}"),
+            is_directory: false,
+            size: 1,
+            modified: None,
+            permissions: None,
+            owner: None,
+        };
+        let files: Vec<_> = ["a", "a0", "b", "c", "d"].into_iter().map(entry).collect();
+        let mut picked: Vec<String> = super::shift_range(&files, "/srv/b", 4).into_iter().collect();
+        picked.sort();
+        assert_eq!(picked, ["/srv/b", "/srv/c", "/srv/d"]);
+        let mut picked: Vec<String> = super::shift_range(&files, "/srv/d", 1).into_iter().collect();
+        picked.sort();
+        assert_eq!(picked, ["/srv/a0", "/srv/b", "/srv/c", "/srv/d"], "往上选");
+        let picked: Vec<String> = super::shift_range(&files, "/srv/gone", 3).into_iter().collect();
+        assert_eq!(picked, ["/srv/c"], "起点那一项没了：只选点的这一项");
+    }
+
     #[test]
     fn cmd_shift_period_toggles_hidden_files() {
         let keymap = Keymap::new(crate::keymap::default_bindings());
