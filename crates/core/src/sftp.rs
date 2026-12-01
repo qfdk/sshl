@@ -4120,11 +4120,11 @@ mod tests {
             let remote = format!("{base}/t");
             upload_tree(&sftp, &src.to_string_lossy(), &remote, |_| {}).await.unwrap();
 
-            // 小文件失败：指向目录的符号链接，遍历时按文件列出（READDIR 给的是 lstat），打开时跟随到目录，READ 报错
-            exec(&h, &format!("ln -s /home/alice {remote}/zz-link")).await;
+            // 小文件失败：读不了的文件（alice 自己的，权限 000），列得出来、打不开
+            exec(&h, &format!("echo locked > {remote}/zz-locked.bin && chmod 000 {remote}/zz-locked.bin")).await;
             let dst = temp_dir("dl-partial");
             let err = download_tree(&sftp, &remote, &dst.to_string_lossy(), |_| {}).await.unwrap_err();
-            assert!(err.to_string().contains("zz-link"), "{err}");
+            assert!(err.to_string().contains("zz-locked"), "{err}");
             let (want, got) = (snapshot(&src), snapshot(&dst));
             assert!(got.contains_key("sub"), "目录照常建好");
             for (path, content) in &got {
@@ -4132,7 +4132,7 @@ mod tests {
             }
 
             // 大文件失败：小文件都下完后才下大文件，下了 8MB 后在服务器上截短
-            exec(&h, &format!("rm {remote}/zz-link && truncate -s {CUT_FILE_SIZE} {remote}/zz-big.bin")).await;
+            exec(&h, &format!("rm -f {remote}/zz-locked.bin && truncate -s {CUT_FILE_SIZE} {remote}/zz-big.bin")).await;
             let dst_big = temp_dir("dl-partial-big");
             let started = std::sync::Arc::new(tokio::sync::Notify::new());
             let cutter = cut_when(&h, &format!("{remote}/zz-big.bin"), started.clone());
