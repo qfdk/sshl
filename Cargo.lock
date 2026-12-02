@@ -5927,6 +5927,7 @@ dependencies = [
  "futures",
  "gpui-base",
  "gpui-pre",
+ "gpui-pre-apple",
  "gpui-pre-platform",
  "libc",
  "libghostty-vt",

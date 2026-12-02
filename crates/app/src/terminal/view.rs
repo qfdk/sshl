@@ -1555,7 +1555,16 @@ impl Fonts {
     fn new(family: &str) -> Self {
         // 连字关掉：`===`、`->` 一格一个字（同 Ghostty 的 `font-feature = -calt` / `-liga`）
         let features = FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]));
-        let regular = Font { features, fallbacks: Some(FontFallbacks::from_fonts(vec![crate::settings::DEFAULT_FONT_FAMILY.into(), "Apple Color Emoji".into()])), ..font(family.to_string()) };
+        // 字体里没有的字依次在这几个里找，再往后才是系统按语言给的回退列表。那份列表前面是苹方、冬青黑体：
+        // 中文字体里的符号是全角的（▱ 一个 em 宽），按格子放就叠到下一格上（Claude Code 进度条 ▰▰▱▱ 里的 ▱，用户报过）。
+        // 所以先找 Menlo：每台 Mac 都有的等宽字体，一格 0.602 em（JetBrains Mono 0.6），同 Ghostty 主字体没有的字先找等宽字体。
+        // 它没有中文和全角标点，中文照旧走苹方。
+        let fallbacks = [crate::settings::DEFAULT_FONT_FAMILY, "Apple Color Emoji", "Menlo"];
+        let regular = Font {
+            features,
+            fallbacks: Some(FontFallbacks::from_fonts(fallbacks.map(String::from).to_vec())),
+            ..font(family.to_string())
+        };
         let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
         let italic = Font { style: FontStyle::Italic, ..regular.clone() };
         let bold_italic = Font { style: FontStyle::Italic, ..bold.clone() };
@@ -1706,6 +1715,33 @@ mod tests {
         assert!(visible_composition("ni hao"));
         assert!(visible_composition("你好"));
         assert!(visible_composition("\u{3000}a"));
+    }
+
+    /// 内置字体里没有的符号回退到等宽字体，一个字一格：Claude Code 的进度条 `▰▰▱▱` 里，▱ 以前回退到冬青黑体（一个 em 宽），
+    /// 按格子放就叠到下一个 ▱ 上，斜边交叉处亮一截。中文照旧是中文字体的全角字。用真实的 CoreText 排字。
+    #[test]
+    fn fallback_symbols_fit_one_cell() {
+        use gpui::PlatformTextSystem;
+        let text_system = gpui_apple::AppleTextSystem::new();
+        text_system
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../../../../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf").as_slice()),
+                std::borrow::Cow::Borrowed(include_bytes!("../../../../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf").as_slice()),
+            ])
+            .unwrap();
+        let fonts = Fonts::new(settings::DEFAULT_FONT_FAMILY);
+        let width = |font: &Font, text: &str| {
+            let font_id = text_system.font_id(font).unwrap();
+            f32::from(text_system.layout_line(text, px(16.), &[gpui::FontRun { len: text.len(), font_id }]).width)
+        };
+        for font in [&fonts.regular, &fonts.bold] {
+            let cell = width(font, "M");
+            for text in ["▱▱▱▱▱", "▰▰▰▰▰", "★☆♪◐▣"] {
+                let cells = width(font, text) / cell;
+                assert!((cells - 5.).abs() < 0.1, "{text} 占了 {cells} 格");
+            }
+            assert!(width(font, "中文") / cell > 3., "中文要是全角字");
+        }
     }
 
     /// 终端旁边一个能拿焦点的地方（真实界面里是 ⌘F 的搜索条、侧栏、别的标签）。

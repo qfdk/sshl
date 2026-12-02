@@ -45,3 +45,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 # 界面交互测试（测试窗口、模拟按键）；只在测试构建里打开，正式构建不受影响。
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+# 测试里用真实的 CoreText 排字（终端的回退字体，见 terminal/view.rs）：gpui 的 macOS 平台已经带着这一版，不多编一份。
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.12", features = ["font-kit"] }

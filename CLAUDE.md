@@ -194,6 +194,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   系统的选文件面板等跟系统语言走（`Info.plist` 的 `CFBundleLocalizations`），不跟应用里的设置。
   英文比中文长：定宽的列头、一行里带说明的勾选项都在英文下看过一遍（文件管理的权限列头用 Mode）。devhook 的 `language zh|en|system` 只改内存里的语言，看英文界面用。
 - **内置字体**：JetBrainsMono Nerd Font（非 Mono 版，图标是正常大小；Mono 版把图标压成一格，用户嫌不好看）两个字重 `include_bytes` 进二进制并在启动时注册；不要换成系统回退。
+  终端里它没有的字按 设置的字体 → JetBrains Mono → Apple Color Emoji → **Menlo** → 系统按语言给的列表 找（`terminal/view.rs` 的 `Fonts::new`）。
+  Menlo 不能去掉：系统列表前面是苹方、冬青黑体，里面的符号是全角的，按格子放会叠到下一格——Claude Code 进度条 `▰▰▱▱` 里的 ▱ 落到冬青黑体，
+  一个比一格宽 2/3，斜边交叉处亮一截（用户 2026-12-02 报过）。Menlo 是每台 Mac 都有的等宽字体，同 Ghostty「主字体没有的字先找等宽字体」；
+  它没有中文和全角标点，中文照旧走苹方。测试 `fallback_symbols_fit_one_cell` 用真实的 CoreText（`gpui_apple::AppleTextSystem`）排字量格数。
 - **图标**：`ui::icon` 画 Lucide SVG，不传颜色时用继承的文字颜色（currentColor）。gpui 自带 `svg()` 只认自身的
   text_color、不继承，别直接用。图标在 `assets.rs` 的 `icons!` 表里登记。
   位图（`img()`）是双线性采样、没有 mipmap，大图缩小会发毛：侧栏标志用按 2 倍屏缩好的 `assets/sidebar-logo.png`（60px 画 30pt）。
