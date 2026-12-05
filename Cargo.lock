@@ -5918,7 +5918,7 @@ dependencies = [
 
 [[package]]
 name = "sshl"
-version = "0.7.15"
+version = "0.7.16"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -5943,7 +5943,7 @@ dependencies = [
 
 [[package]]
 name = "sshl-core"
-version = "0.7.15"
+version = "0.7.16"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5973,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "sshl-finder-button"
-version = "0.7.15"
+version = "0.7.16"
 dependencies = [
  "objc2 0.6.5",
 ]
