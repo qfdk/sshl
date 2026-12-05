@@ -4,6 +4,7 @@ pub mod engine;
 pub mod frame;
 mod gnu_screen;
 mod keys;
+mod local_path;
 pub mod view;
 
 pub use view::{Metrics, Status, TerminalEvent, TerminalView};

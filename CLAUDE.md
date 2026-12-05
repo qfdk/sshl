@@ -126,6 +126,13 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   网址的主机要整个在它开头那一行上，折在主机中间的照旧按超链接先问；
   多出来的从字开头的（路径里直接写中文的维基百科网址）照旧开超链接。中文字的右半边是占位格，点在上面算点在这个字上（`LogicalLine::at`）。
   SSHL 的本机终端里（`TERM_PROGRAM=SSHL`）Claude Code 2.1.326 照样给回复里的网址和状态栏的「/rc」挂超链接（实测录下的输出）。
+  **本机终端里的路径**也能 ⌘ 悬停 / 点击（用户 2026-12-05：Claude Code 回复里的截图路径「我需要里面的可以按住 cmd 打开」；它的路径是纯文本，2.1.337 实测没挂超链接）。
+  认法照 Ghostty 的 `url.zig`（`frame::path_end`，用例照搬在测试里）：`/…`、`~/…`、`./…`、`../…`、`.config/…`，和有点的相对路径（`src/main.rs:12`，没点的 `and/or` 不算），
+  路径里不带空格（Ghostty 的带空格那套不做）；逗号、括号、引号、全角标点（「截图：/tmp/a.png」的「：」）都是边界，句末的 `:.;!?` 不算进去。网址优先。
+  SSH 会话里不认（路径在服务器上）。点了在后台找文件（`terminal/local_path.rs`）：`~/` 换主目录，相对路径接在前台进程的目录后面（`local_cwd`，跑 Claude Code 时是它的目录），
+  照写的不存在就去掉结尾的 `:行:列` 再试，都没有弹「找不到这个文件」。打开不照 Ghostty 一律交给默认程序：终端里的路径是程序打印的，⌘ 点 `./build` 不该把它运行了——
+  图片 / PDF / 音视频（按扩展名）交给默认程序，文本进文本编辑器（`open -t`，`.command`、没扩展名的脚本也只当文字开），普通文件夹在访达里打开，
+  其余（可执行文件、安装包、磁盘映像、`.app` 这类带 `Contents/Info.plist` 的包、命名管道）只在访达里选中（`open -R`）。规则在 `files::open_with_local`，测试口开着时只记日志 `open path: …`。
   ⌘+（⌘=）/ ⌘- / ⌘0 放大 / 缩小 / 回默认字号：改的是全局字号并存盘（`settings::update`，所有终端一起变）。
 - **GNU screen 不进备用屏**（`terminal/gnu_screen.rs`，效果同 `~/.screenrc` 里的 `termcapinfo xterm* ti@:te@`，服务器上不用配）：
   screen 每次连上（启动、`screen -r`、挂起后 fg）都先发 is2（`\e[!p\e[?3;4l\e[4l\e>`）再紧跟 smcup，认出连着的这一整串就把 smcup 吞掉，之后它的 rmcup 也吞掉。

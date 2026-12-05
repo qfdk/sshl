@@ -2002,7 +2002,7 @@ mod tests {
         engine.write_output(format!("门户地址是\x1b[12G\x1b]8;id=16ahx31;{target}\x07{target}\x1b]8;;\x07\r\n").as_bytes());
         engine.paint().unwrap();
         let rows = shared.frame.lock().unwrap().rows.clone();
-        let click = |engine: &mut Engine, col: u16| frame::link_click(&rows, usize::from(col), 0, hyperlink(engine, col));
+        let click = |engine: &mut Engine, col: u16| frame::link_click(&rows, usize::from(col), 0, hyperlink(engine, col), false);
         let url = Some(frame::LinkClick::Open("https://dkb-test.nuxman.net".into()));
         // 「门户地址是」占 0–9 格，网址占 11–37 格，后面的「，」占 38、39
         assert_eq!(click(&mut engine, 11), url);

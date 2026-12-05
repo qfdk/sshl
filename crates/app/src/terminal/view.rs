@@ -29,6 +29,7 @@ use super::box_drawing::{self, BoxChar};
 use super::engine::{self, GridSize, Input, MouseAction, MouseInput, TerminalHandle};
 use super::frame::{Frame, Link, LinkClick, MatchSpan, Rgb, SearchInfo, flags, link_at, link_click, openable};
 use super::keys;
+use super::local_path;
 use crate::assets::Icon;
 use crate::backend;
 use crate::prompts::{self, Options};
@@ -767,10 +768,10 @@ impl TerminalView {
         grid_cell(position, self.grid_origin, size(m.cell_width, m.line_height), self.grid)
     }
 
-    /// 按住 ⌘ 时找鼠标下的网址；变了才重绘。
+    /// 按住 ⌘ 时找鼠标下的网址（本机终端里也找路径）；变了才重绘。
     fn update_hover_link(&mut self, cx: &mut Context<Self>) {
         let link = if self.cmd_down {
-            self.pointer.and_then(|p| self.cell_at(p)).and_then(|(x, y)| link_at(&self.frame.rows, x, y))
+            self.pointer.and_then(|p| self.cell_at(p)).and_then(|(x, y)| link_at(&self.frame.rows, x, y, self.is_local()))
         } else {
             None
         };
@@ -788,16 +789,20 @@ impl TerminalView {
     }
 
     /// ⌘ 点击：先问终端线程那一格有没有 OSC 8 超链接，再按屏幕上的字定打开哪个（`frame::link_click`）。
-    /// 只开 http / https / mailto。
+    /// 网址只开 http / https / mailto；本机终端里的路径交给 `open_path`。
     fn open_link_at(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((col, row)) = self.cell_at(position) else { return };
         let rows = self.frame.rows.clone();
+        let paths = self.is_local();
+        // 相对路径按终端此刻的目录找（在跑 Claude Code 时是它的目录）
+        let cwd = if paths { self.local_cwd() } else { None };
         let (x, y) = self.mouse_position(position);
         let (reply, answer) = oneshot::channel();
         self.handle.send(Input::LinkAt { x, y, reply });
         cx.spawn_in(window, async move |_, cx| {
-            let url = match link_click(&rows, col, row, answer.await.ok().flatten()) {
+            let url = match link_click(&rows, col, row, answer.await.ok().flatten(), paths) {
                 None => return,
+                Some(LinkClick::Path(text)) => return open_path(text, cwd, cx).await,
                 Some(LinkClick::Open(url)) => url,
                 Some(LinkClick::Confirm { shown, target }) => {
                     let options = Options::new(tr!("这个链接指向别处"))
@@ -1220,6 +1225,19 @@ fn highlighted(spans: &[MatchSpan], x: usize) -> bool {
 fn grid_offset(available: f32, cells: u16, cell: f32, scale: f32, share: f32) -> f32 {
     let leftover = (available - TERMINAL_PADDING * 2. - cell * f32::from(cells)).max(0.);
     TERMINAL_PADDING + (leftover * share * scale).floor() / scale
+}
+
+/// 本机终端里 ⌘ 点的路径：在后台找到是哪个文件（`~/`、相对路径、去掉行号的都试），按类型打开（`local_path`）；找不到说一声。
+async fn open_path(text: String, cwd: Option<std::path::PathBuf>, cx: &mut gpui::AsyncWindowContext) {
+    let candidates = local_path::candidates(&text, dirs::home_dir().as_deref(), cwd.as_deref());
+    let shown = candidates.first().map_or_else(|| text.clone(), |path| path.display().to_string());
+    match cx.background_executor().spawn(async move { local_path::find(&candidates) }).await {
+        Some((path, action)) => local_path::open(&path, action),
+        None => {
+            let options = Options::new(tr!("找不到这个文件")).message(shown);
+            let _ = cx.update(|window, cx| prompts::alert_later(window, cx, options));
+        }
+    }
 }
 
 /// 用默认程序打开链接（只开 `openable` 认的那几种）。

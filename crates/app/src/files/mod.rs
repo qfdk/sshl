@@ -13,4 +13,5 @@ mod view;
 
 pub use delete::shell_quote;
 pub use model::{bookmark_label, bookmark_lines};
+pub use open::{OpenWith, open_with_local, read_head};
 pub use view::{FILE_LIST_CONTEXT, FileManager, FileManagerEvent, FileSession, RenameFile, SelectAllFiles, ToggleBookmark, ToggleHiddenFiles, key_bindings};

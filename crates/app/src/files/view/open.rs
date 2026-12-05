@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use sshl_core::sftp::RemoteStamp;
 
-use super::super::open::{HEAD_BYTES, LARGE_FILE, OpenWith, open_with, ready_to_upload};
+use super::super::open::{LARGE_FILE, OpenWith, open_with, read_head, ready_to_upload};
 use super::transfer::upload_with_sudo;
 use super::*;
 
@@ -303,15 +303,6 @@ async fn remote_stamp(session_id: &str, path: &str) -> Option<RemoteStamp> {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
-}
-
-fn read_head(path: &Path) -> Vec<u8> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        let _ = file.take(HEAD_BYTES as u64).read_to_end(&mut head);
-    }
-    head
 }
 
 fn cache_root() -> PathBuf {

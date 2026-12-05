@@ -236,23 +236,33 @@ pub struct LinkSpan {
     pub end: u16,
 }
 
-/// 屏幕上的一个纯文本网址：按住 ⌘ 时画下划线、点击打开。
+/// 屏幕上认出来的是网址还是路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Url,
+    /// 本机的文件 / 文件夹（只在本机终端里认）。
+    Path,
+}
+
+/// 屏幕上的一个纯文本网址或路径：按住 ⌘ 时画下划线、点击打开。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
-    pub url: String,
-    /// 网址占的格子，按行切好（折行的网址有好几段）。
+    /// 屏幕上的字。
+    pub text: String,
+    pub kind: LinkKind,
+    /// 占的格子，按行切好（折行的有好几段）。
     pub spans: Vec<LinkSpan>,
 }
 
 /// 认作网址开头的 scheme（ASCII 字母不分大小写）。
 const URL_SCHEMES: &[&str] = &["http://", "https://", "ftp://"];
 
-/// 格子 `(x, y)` 处的纯文本网址。整条逻辑行一起看：上一行是软换行就接着往上找开头，本行是软换行就接着往下，
-/// 登录类命令打印的长链接折成几行也是同一个。
-pub fn link_at(rows: &[Arc<Row>], x: usize, y: usize) -> Option<Link> {
+/// 格子 `(x, y)` 处的纯文本网址，`paths` 时也认路径（本机终端）。整条逻辑行一起看：上一行是软换行就接着往上找开头，
+/// 本行是软换行就接着往下，登录类命令打印的长链接折成几行也是同一个。
+pub fn link_at(rows: &[Arc<Row>], x: usize, y: usize, paths: bool) -> Option<Link> {
     let line = LogicalLine::at(rows, x, y)?;
-    let range = line.url_at()?;
-    Some(Link { url: line.text(range.clone()), spans: link_spans(&line.cells[range]) })
+    let (range, kind) = line.link_at(paths)?;
+    Some(Link { text: line.text(range.clone()), kind, spans: link_spans(&line.cells[range]) })
 }
 
 /// `(x, y)` 所在的逻辑行（软换行接起来的几行）；比对超链接时是整屏（`joined`）。
@@ -374,6 +384,34 @@ impl LogicalLine {
         self.urls_from_start().find(|range| self.at < range.end)
     }
 
+    /// `at` 那个字所在的网址；不在网址里、`paths` 时再找路径。
+    fn link_at(&self, paths: bool) -> Option<(std::ops::Range<usize>, LinkKind)> {
+        if let Some(url) = self.url_at() {
+            return Some((url, LinkKind::Url));
+        }
+        paths.then(|| self.path_at()).flatten().map(|range| (range, LinkKind::Path))
+    }
+
+    /// `at` 那个字所在的路径。路径里只有 `path_char`，所以只在 `at` 所在的那一串里从左往右找（同网址，找到一个就跳到它后面），
+    /// 往前最多看 `PATH_MAX` 个字：一大段没有空格的字（base64）里不会每个字都从头扫一遍。不跨硬换行（只用在 `at` 上）。
+    fn path_at(&self) -> Option<std::ops::Range<usize>> {
+        if !path_char(*self.chars.get(self.at)?) {
+            return None;
+        }
+        let mut start = self.at;
+        while start > 0 && path_char(self.chars[start - 1]) && self.at - start < PATH_MAX {
+            start -= 1;
+        }
+        while start <= self.at {
+            match path_end(&self.chars, start) {
+                Some(end) if self.at < end => return Some(start..end),
+                Some(end) => start = end,
+                None => start += 1,
+            }
+        }
+        None
+    }
+
     fn text(&self, range: std::ops::Range<usize>) -> String {
         self.chars[range].iter().collect()
     }
@@ -443,6 +481,76 @@ fn url_end(chars: &[char], start: usize) -> Option<usize> {
     (end > body).then_some(end)
 }
 
+/// 路径最长多少个字（macOS 的 PATH_MAX）：再长的不当路径，也免得在一大段没有空格的字里来回扫。
+const PATH_MAX: usize = 1024;
+
+/// 路径里的字（同 Ghostty 的 path_chars）：字母数字（含中文）和 `_-.~:/?#@!$&*+;=%`。
+/// 空白、逗号、括号、引号和全角标点都不算：`截图：/tmp/a.png`、`Read(src/x.rs)` 里认出来的只是路径。
+fn path_char(c: char) -> bool {
+    c.is_alphanumeric() || "_-.~:/?#@!$&*+;=%".contains(c)
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `start` 处是路径开头的话，路径的结尾（不含）。认法同 Ghostty（`src/config/url.zig`，只是路径里不带空格）：
+/// `/…`、`~/…`、`./…`、`../…`、隐藏目录开头的 `.config/…`，和有点的相对路径（`src/main.rs:12`、`2024/report.txt`；
+/// 没有点的 `and/or`、`12/05` 不算）。结尾的 `:` `.` `;` `!` `?` 属于句子，`.`、`..` 这一段本身除外（`cd ../..`）。
+fn path_end(chars: &[char], start: usize) -> Option<usize> {
+    let prev = start.checked_sub(1).map(|i| chars[i]);
+    let at = |i: usize| chars.get(start + i).copied();
+    // 多看一个字：路径比 PATH_MAX 还长就不算
+    let limit = chars.len().min(start + PATH_MAX + 1);
+    let body = match (at(0), at(1), at(2)) {
+        (Some('.'), Some('.'), Some('/')) => start + 3,
+        (Some('.'), Some('/'), _) => start + 2,
+        (Some('~'), Some('/'), _) if !prev.is_some_and(word_char) => start + 2,
+        // 前面紧挨着字母数字、~、/ 的不是开头；`//` 不是（网址 scheme 后面、注释）
+        (Some('/'), next, _) if !prev.is_some_and(|c| word_char(c) || c == '~' || c == '/') && next != Some('/') => start + 1,
+        (Some('/' | '~'), ..) => return None,
+        (first, ..) => {
+            // 相对路径：第一段（字母数字开头；隐藏目录是 `.` + 字母数字开头）后面跟 `/`
+            let hidden = first == Some('.');
+            let name = if hidden { start + 1 } else { start };
+            if !chars.get(name).copied().is_some_and(word_char) || (!hidden && prev.is_some_and(|c| word_char(c) || c == '$')) {
+                return None;
+            }
+            let mut slash = name + 1;
+            while slash < limit && (word_char(chars[slash]) || matches!(chars[slash], '-' | '.')) {
+                slash += 1;
+            }
+            if chars.get(slash) != Some(&'/') {
+                return None;
+            }
+            if !hidden {
+                let run = start + chars[start..limit].iter().take_while(|&&c| path_char(c)).count();
+                if !(start..run).any(|i| chars[i] == '.' && i + 1 < run) {
+                    return None;
+                }
+            }
+            slash + 1
+        }
+    };
+    let mut end = body;
+    while end < limit && path_char(chars[end]) {
+        end += 1;
+    }
+    if end > start + PATH_MAX {
+        return None;
+    }
+    while end > body && matches!(chars[end - 1], ':' | '.' | ';' | '!' | '?') {
+        if chars[end - 1] == '.' && chars.get(end) != Some(&'.') {
+            let segment = chars[..end].iter().rposition(|&c| c == '/').map_or(start, |slash| slash + 1);
+            if segment > start && matches!(&chars[segment..end], ['.'] | ['.', '.']) {
+                break;
+            }
+        }
+        end -= 1;
+    }
+    (end > body).then_some(end)
+}
+
 /// 网址的格子按行切成段。
 fn link_spans(cells: &[(u16, u16)]) -> Vec<LinkSpan> {
     let mut spans: Vec<LinkSpan> = Vec::new();
@@ -502,16 +610,24 @@ pub enum LinkClick {
     Open(String),
     /// 屏幕上显示的是 `shown`，超链接却指向另一个站 `target`：先给用户看真正的目标。
     Confirm { shown: String, target: String },
+    /// 屏幕上的路径（照写的，相对路径、`~/`、行号由打开的地方处理）。
+    Path(String),
 }
 
-/// ⌘ 点击格子 `(x, y)`：`hyperlink` 是那一格的 OSC 8 超链接（终端线程查的），纯文本网址按屏幕上的字认。
+/// ⌘ 点击格子 `(x, y)`：`hyperlink` 是那一格的 OSC 8 超链接（终端线程查的），纯文本网址按屏幕上的字认，`paths` 时也认路径。
 /// 有超链接时以它为准（程序明说的目标，显示的字可能是截断的网址），显示的是一个站、指向另一个站时先问（`disguised`）；
 /// 超链接把网址后面的标点和字也括进去了的，打开屏幕上的网址（`LogicalLine::swallowed_by`）。只开 `openable` 的由打开的地方管。
-pub fn link_click(rows: &[Arc<Row>], x: usize, y: usize, hyperlink: Option<String>) -> Option<LinkClick> {
-    let shown = LogicalLine::at(rows, x, y).and_then(|line| Some(line.text(line.url_at()?)));
+pub fn link_click(rows: &[Arc<Row>], x: usize, y: usize, hyperlink: Option<String>, paths: bool) -> Option<LinkClick> {
     let Some(target) = hyperlink else {
-        return shown.map(LinkClick::Open);
+        let line = LogicalLine::at(rows, x, y)?;
+        let (range, kind) = line.link_at(paths)?;
+        let text = line.text(range);
+        return Some(match kind {
+            LinkKind::Url => LinkClick::Open(text),
+            LinkKind::Path => LinkClick::Path(text),
+        });
     };
+    let shown = LogicalLine::at(rows, x, y).and_then(|line| Some(line.text(line.url_at()?)));
     if let Some(url) = LogicalLine::joined(rows, x, y).and_then(|line| line.swallowed_by(&target)) {
         return Some(LinkClick::Open(url));
     }
@@ -823,7 +939,134 @@ mod tests {
     type Found = (String, Vec<(u16, u16, u16)>);
 
     fn link(lines: &[(&str, bool)], x: usize, y: usize) -> Option<Found> {
-        link_at(&text_rows(lines), x, y).map(|link| (link.url, link.spans.iter().map(|s| (s.y, s.start, s.end)).collect()))
+        link_at(&text_rows(lines), x, y, false).map(|link| (link.text, link.spans.iter().map(|s| (s.y, s.start, s.end)).collect()))
+    }
+
+    /// 本机终端里 `(x, 0)` 处认出来的（字, 是网址还是路径）。
+    fn local_link(line: &str, x: usize) -> Option<(String, LinkKind)> {
+        link_at(&text_rows(&[(line, false)]), x, 0, true).map(|link| (link.text, link.kind))
+    }
+
+    /// 一行里的 `want` 在头、尾两个字上都认得出来，是路径。
+    fn assert_path(line: &str, want: &str) {
+        let start = line[..line.find(want).unwrap_or_else(|| panic!("{line:?} 里没有 {want:?}"))].chars().count();
+        let last = start + want.chars().count() - 1;
+        let found = Some((want.to_string(), LinkKind::Path));
+        assert_eq!(local_link(line, start), found, "{line:?} 点第一个字");
+        assert_eq!(local_link(line, last), found, "{line:?} 点最后一个字");
+    }
+
+    /// 本机终端里认路径，认法同 Ghostty：下面是它 `url.zig` 里的测试用例（带空格的路径不认，去掉了）。
+    #[test]
+    fn paths_are_found_the_way_ghostty_finds_them() {
+        for (line, want) in [
+            ("/tmp/test.txt http://www.google.com", "/tmp/test.txt"),
+            ("/Users/ghostty.user/code/example.py", "/Users/ghostty.user/code/example.py"),
+            ("/Users/ghostty.user/code/../example.py hello world", "/Users/ghostty.user/code/../example.py"),
+            ("../example.py ", "../example.py"),
+            ("first time ../example.py contributor ", "../example.py"),
+            ("[link](/home/user/ghostty.user/example)", "/home/user/ghostty.user/example"),
+            ("./spaces-end.   ", "./spaces-end"),
+            ("diff --git a/src/font/shaper/harfbuzz.zig b/src/font/shaper/harfbuzz.zig", "a/src/font/shaper/harfbuzz.zig"),
+            ("/tmp/foo /tmp/bar", "/tmp/foo"),
+            ("/tmp/foo.txt /tmp/bar.txt", "/tmp/foo.txt"),
+            ("src/config/url.zig", "src/config/url.zig"),
+            ("app/folder/file.rb:1", "app/folder/file.rb:1"),
+            ("modified:   src/config/url.zig", "src/config/url.zig"),
+            ("lib/ghostty/terminal.zig:42:10", "lib/ghostty/terminal.zig:42:10"),
+            ("some-pkg/src/file.txt more text", "some-pkg/src/file.txt"),
+            ("src/foo.c,baz.txt", "src/foo.c"),
+            ("~/foo/bar.txt", "~/foo/bar.txt"),
+            ("open ~/Documents/notes.md please", "~/Documents/notes.md"),
+            ("~/.config/ghostty/config", "~/.config/ghostty/config"),
+            ("directory: ~/src/ghostty-org/ghostty", "~/src/ghostty-org/ghostty"),
+            (".config/ghostty/config", ".config/ghostty/config"),
+            ("loaded from .local/share/ghostty/state.db now", ".local/share/ghostty/state.db"),
+            ("../some/where", "../some/where"),
+            ("  - shared/src/foo/SomeItem.m:12, shared/src/", "shared/src/foo/SomeItem.m:12"),
+            ("foo.local/share", "foo.local/share"),
+            ("2024/report.txt", "2024/report.txt"),
+            ("./.config/ghostty: Needs upstream (main)", "./.config/ghostty"),
+            ("./Downloads: Operation not permitted", "./Downloads"),
+            ("See /etc/hosts.", "/etc/hosts"),
+            ("Wrote ./out/report.pdf.", "./out/report.pdf"),
+            ("Edit src/config/url.zig.", "src/config/url.zig"),
+            ("Loading /usr/share/foo...", "/usr/share/foo"),
+            ("Shift+Cmd+click ~/.config/ghostty/config again.", "~/.config/ghostty/config"),
+            ("Is it in /etc/hosts?", "/etc/hosts"),
+            ("Did you edit src/main.zig?", "src/main.zig"),
+            ("Edit ./config.toml!", "./config.toml"),
+            ("see /etc/hosts; then reload", "/etc/hosts"),
+            ("cd ../..", "../.."),
+            ("cd ../../..", "../../.."),
+            ("ls /tmp/..", "/tmp/.."),
+        ] {
+            assert_path(line, want);
+        }
+        // 第二个也认得出来，网址照旧是网址
+        assert_path("/tmp/foo /tmp/bar", "/tmp/bar");
+        assert_eq!(local_link("/tmp/test.txt http://www.google.com", 16), Some(("http://www.google.com".into(), LinkKind::Url)));
+    }
+
+    /// Claude Code 回复里的路径（录自 2.1.337：纯文本，没挂超链接）：中文和全角标点紧挨着，括号里的、句末的。
+    #[test]
+    fn paths_next_to_chinese_and_brackets_are_found() {
+        assert_path(
+            "  - 载入画面，左浅色、右深色：/private/tmp/claude-501/s/069600852327/scratchpad/shot/brand-1-loading.png",
+            "/private/tmp/claude-501/s/069600852327/scratchpad/shot/brand-1-loading.png",
+        );
+        assert_path("⏺ - 截图：/private/tmp/shot/brand-1-loading.png", "/private/tmp/shot/brand-1-loading.png");
+        assert_path("⏺ Read(crates/app/src/main.rs)", "crates/app/src/main.rs");
+        assert_path("改在 crates/app/src/terminal/frame.rs:252，然后", "crates/app/src/terminal/frame.rs:252");
+        assert_path("保存在 /tmp/a.png。", "/tmp/a.png");
+        assert_path("「~/Downloads/报告.pdf」", "~/Downloads/报告.pdf");
+        assert_path("`/etc/nginx/nginx.conf`", "/etc/nginx/nginx.conf");
+        // 冒号前面的字不算
+        assert_eq!(local_link("截图：/tmp/a.png", 2), None);
+    }
+
+    #[test]
+    fn things_that_only_look_like_paths_are_not_found() {
+        for line in ["and/or", "TCP/IP", "12/05", "a / b", "// comment", "~user/x", "foo/bar", "/", "~/", "./", "$1/a.txt", "x/y/z"] {
+            for x in 0..line.chars().count() {
+                assert_eq!(local_link(line, x), None, "{line:?} 第 {x} 个字");
+            }
+        }
+        // 网址里的斜杠不是路径；不是网址的也不拆出路径来
+        for x in 0..22 {
+            assert_eq!(local_link("https://example.com/a/b.png", x).map(|(_, kind)| kind), Some(LinkKind::Url), "第 {x} 个字");
+        }
+        assert_eq!(local_link("xhttps://a.io", 8), None);
+        // 太长的不是路径（PATH_MAX），也不会在一大串字里来回扫很久
+        assert_eq!(local_link(&format!("/{}.txt", "a".repeat(2000)), 0), None);
+        assert_path(&format!("/{}.txt", "a".repeat(1000)), &format!("/{}.txt", "a".repeat(1000)));
+        let started = std::time::Instant::now();
+        for long in [format!("{}/b.c", "a".repeat(5000)), "-a".repeat(3000)] {
+            for x in [0, 2500, 5002] {
+                assert_eq!(local_link(&long, x), None);
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+        // SSH 会话里路径在服务器上，不认
+        assert_eq!(link_at(&text_rows(&[("/tmp/a.png", false)]), 1, 0, false), None);
+    }
+
+    #[test]
+    fn a_soft_wrapped_path_is_one_link_across_rows() {
+        let rows = text_rows(&[("ls /Users/me/Downl", true), ("oads/a.png done", false)]);
+        let link = link_at(&rows, 2, 1, true).unwrap();
+        assert_eq!(link.text, "/Users/me/Downloads/a.png");
+        assert_eq!(link.spans.iter().map(|s| (s.y, s.start, s.end)).collect::<Vec<_>>(), [(0, 3, 18), (1, 0, 10)]);
+    }
+
+    #[test]
+    fn clicking_a_path_in_a_local_terminal() {
+        let rows = text_rows(&[("see ./out/report.pdf or https://a.io", false)]);
+        assert_eq!(link_click(&rows, 6, 0, None, true), Some(LinkClick::Path("./out/report.pdf".into())));
+        assert_eq!(link_click(&rows, 6, 0, None, false), None, "SSH 会话里不认路径");
+        assert_eq!(link_click(&rows, 26, 0, None, true), open("https://a.io"));
+        // 程序给的超链接照旧优先
+        assert_eq!(link_click(&rows, 6, 0, Some("https://b.io".into()), true), open("https://b.io"));
     }
 
     #[test]
@@ -905,7 +1148,7 @@ mod tests {
     }
 
     fn click(lines: &[(&str, bool)], x: usize, y: usize, hyperlink: Option<&str>) -> Option<LinkClick> {
-        link_click(&text_rows(lines), x, y, hyperlink.map(String::from))
+        link_click(&text_rows(lines), x, y, hyperlink.map(String::from), false)
     }
 
     fn open(url: &str) -> Option<LinkClick> {

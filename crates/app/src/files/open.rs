@@ -1,5 +1,6 @@
 //! 打开文件的规则：用什么打开、什么时候把改过的副本传回服务器（界面在 `view/open.rs`）。
 
+use std::path::Path;
 use std::time::SystemTime;
 
 /// 用什么打开。
@@ -17,8 +18,21 @@ pub fn open_with(name: &str, head: &[u8]) -> Option<OpenWith> {
     if !head.contains(&0) {
         return Some(OpenWith::TextEditor);
     }
-    let (_, extension) = name.rsplit_once('.')?;
-    VIEWABLE.contains(&extension.to_ascii_lowercase().as_str()).then_some(OpenWith::Viewer)
+    viewable(name).then_some(OpenWith::Viewer)
+}
+
+/// 本机终端里 ⌘ 点的文件用什么打开；None = 只在访达里选中它。终端里的路径是程序打印出来的，点它的人不一定想运行它：
+/// 图片、PDF、音视频交给默认程序（按扩展名，`shot.png` 由预览打开、不管内容），文本进文本编辑器（`.command`、
+/// 没扩展名的脚本也只当文字打开），别的（可执行文件、安装包、磁盘映像）交给默认程序会被运行、安装或挂载。
+pub fn open_with_local(name: &str, head: &[u8]) -> Option<OpenWith> {
+    if viewable(name) {
+        return Some(OpenWith::Viewer);
+    }
+    (!head.contains(&0)).then_some(OpenWith::TextEditor)
+}
+
+fn viewable(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| VIEWABLE.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
 const VIEWABLE: &[&str] = &[
@@ -28,6 +42,16 @@ const VIEWABLE: &[&str] = &[
 
 /// 看文件开头多少字节来判断是不是文本。
 pub const HEAD_BYTES: usize = 8192;
+
+/// 文件开头的 `HEAD_BYTES` 个字节（读不了是空的）。只对普通文件调：命名管道打开了会一直等。
+pub fn read_head(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(HEAD_BYTES as u64).read_to_end(&mut head);
+    }
+    head
+}
 
 /// 比这大的先问一句：要整个下载下来才能打开。
 pub const LARGE_FILE: u64 = 50 * 1024 * 1024;
@@ -61,6 +85,21 @@ mod tests {
         // 交给默认程序会被执行、安装或挂载的：不开
         for name in ["app.jar", "setup.pkg", "disk.dmg", "server", "lib.so", "archive.tar.gz", "png"] {
             assert_eq!(open_with(name, b"PK\x03\x04\0\0"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn local_files_clicked_in_the_terminal_are_viewed_edited_or_shown() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        assert_eq!(open_with_local("shot.png", png), Some(OpenWith::Viewer));
+        assert_eq!(open_with_local("Shot.PNG", png), Some(OpenWith::Viewer));
+        assert_eq!(open_with_local("fake.png", b"#!/bin/sh\nrm -rf ~\n"), Some(OpenWith::Viewer), "按扩展名交给预览，不会被执行");
+        for name in ["notes.md", "run.command", "build", "deploy.sh", "Dockerfile"] {
+            assert_eq!(open_with_local(name, b"#!/bin/sh\necho hi\n"), Some(OpenWith::TextEditor), "{name}");
+        }
+        // 二进制：可执行文件、安装包、磁盘映像都只在访达里选中
+        for name in ["server", "setup.pkg", "disk.dmg", "app.jar", "lib.dylib"] {
+            assert_eq!(open_with_local(name, b"\xcf\xfa\xed\xfe\0\0"), None, "{name}");
         }
     }
 
