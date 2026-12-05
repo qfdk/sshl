@@ -12,9 +12,9 @@ use futures::channel::oneshot;
 use gpui::{
     AccessibleAction, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, DispatchPhase, Element, ElementId, ElementInputHandler,
     DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, ModifiersChangedEvent, MouseButton, PathBuilder,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
-    Role, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, LineLayout, ModifiersChangedEvent, MouseButton, PathBuilder,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, ShapedLine, ShapedRun, SharedString,
+    Role, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WindowTextSystem, actions, div,
     fill, font, point, prelude::FluentBuilder, px, quad, relative, size,
 };
 use gpui_base::input::{Input as TextInput, InputEvent, InputState};
@@ -1469,36 +1469,21 @@ impl Element for TerminalElement {
                     x += 1;
                     continue;
                 }
-                let mut text = String::new();
-                let force_width;
-                if cell.has(flags::WIDE) || cell.extra.is_some() {
-                    text.push(cell.ch);
+                let line = if cell.has(flags::WIDE) || cell.extra.is_some() {
+                    let mut text = cell.ch.to_string();
                     if let Some(extra) = &cell.extra {
                         text.push_str(extra);
                     }
-                    force_width = if cell.has(flags::WIDE) { m.cell_width * 2. } else { m.cell_width };
                     x += 1;
-                } else {
-                    while x < cells.len() {
-                        let next = &cells[x];
-                        if next.flags & (flags::WIDE | flags::SPACER | flags::INVISIBLE) != 0
-                            || next.extra.is_some()
-                            || hand_drawn(next).is_some()
-                            || !same_style(cell, next)
-                            || highlighted(row_spans, x) != matched
-                        {
-                            break;
-                        }
-                        text.push(next.ch);
-                        x += 1;
+                    let mut run = text_run(cell, text.len(), &fonts);
+                    if matched {
+                        run.color = hsla(theme::term::SEARCH_FG);
                     }
-                    force_width = m.cell_width;
-                }
-                let mut run = text_run(cell, text.len(), &fonts);
-                if matched {
-                    run.color = hsla(theme::term::SEARCH_FG);
-                }
-                let line = window.text_system().shape_line(SharedString::from(text), m.font_size, &[run], Some(force_width));
+                    let force_width = if cell.has(flags::WIDE) { m.cell_width * 2. } else { m.cell_width };
+                    window.text_system().shape_line(SharedString::from(text), m.font_size, &[run], Some(force_width))
+                } else {
+                    shape_batch(window.text_system(), cells, &mut x, row_spans, &fonts, m)
+                };
                 let _ = line.paint(point(cell_x(start), cell_y(y)), m.line_height, TextAlign::Left, None, window, cx);
             }
         }
@@ -1625,6 +1610,75 @@ const STYLE_FLAGS: u16 = flags::BOLD
 
 fn same_style(a: &super::frame::Cell, b: &super::frame::Cell) -> bool {
     a.fg == b.fg && (a.flags & STYLE_FLAGS) == (b.flags & STYLE_FLAGS)
+}
+
+/// 从 `x` 起同样式的一段格子（一格一个字；`x` 停在段后）排好版，每个字摆回自己的格子（`snap_to_cells`）。
+fn shape_batch(text_system: &WindowTextSystem, cells: &[super::frame::Cell], x: &mut usize, spans: &[MatchSpan], fonts: &Fonts, m: &Metrics) -> ShapedLine {
+    let cell = &cells[*x];
+    let matched = highlighted(spans, *x);
+    let mut text = String::new();
+    while let Some(next) = cells.get(*x) {
+        if next.flags & (flags::WIDE | flags::SPACER | flags::INVISIBLE) != 0
+            || next.extra.is_some()
+            || hand_drawn(next).is_some()
+            || !same_style(cell, next)
+            || highlighted(spans, *x) != matched
+        {
+            break;
+        }
+        text.push(next.ch);
+        *x += 1;
+    }
+    let mut run = text_run(cell, text.len(), fonts);
+    if matched {
+        run.color = hsla(theme::term::SEARCH_FG);
+    }
+    let mut line = text_system.shape_line(SharedString::from(text), m.font_size, &[run], None);
+    snap_to_cells(&mut line, m.cell_width);
+    line
+}
+
+/// 一段一格一个字的排版：第 n 个字画在第 n 格的左边上（一个字排出几个字形的，保持它们之间的相对位置），
+/// 整段宽 = 格数 × 格宽（下划线、删除线画到这儿）。不用 GPUI 的 force_width：它只把偏出格子 1px 以上的字拉回去，
+/// 格宽又按设备像素取整（2 倍屏 16px：字宽 9.6、格宽 9.5），一段里前十来个字跟着段首偏零点几 px；
+/// 选区、搜索高亮改了字的颜色，段在别处断开，字就左右跳（用户 2026-12-05：「选中文字的时候会跳动」）。
+fn snap_to_cells(line: &mut ShapedLine, cell_width: Pixels) {
+    let text = &line.text;
+    let (mut index, mut col) = (0, 0);
+    // 当前这个字：（在文字里的位置，第一个字形排出来的 x，摆好的 x）
+    let mut base: Option<(usize, Pixels, Pixels)> = None;
+    let mut runs = Vec::with_capacity(line.runs.len());
+    for run in &line.runs {
+        let mut glyphs = Vec::with_capacity(run.glyphs.len());
+        for glyph in &run.glyphs {
+            let x = match base {
+                Some((at, shaped, placed)) if at == glyph.index => placed + glyph.position.x - shaped,
+                _ => {
+                    if glyph.index < index {
+                        (index, col) = (0, 0);
+                    }
+                    col += text[index..glyph.index].chars().count();
+                    index = glyph.index;
+                    let placed = cell_width * col as f32;
+                    base = Some((glyph.index, glyph.position.x, placed));
+                    placed
+                }
+            };
+            let mut glyph = glyph.clone();
+            glyph.position.x = x;
+            glyphs.push(glyph);
+        }
+        runs.push(ShapedRun { font_id: run.font_id, glyphs });
+    }
+    let layout = LineLayout {
+        font_size: line.font_size,
+        width: cell_width * text.chars().count() as f32,
+        ascent: line.ascent,
+        descent: line.descent,
+        runs,
+        len: line.len,
+    };
+    **line = Arc::new(layout);
 }
 
 /// 连接失败时终端里的那一行提示。密钥被吊销（known_hosts 里标了 `@revoked`）的，不改那份记录重试只会再被拒：说先改好再重试。
@@ -1775,6 +1829,70 @@ mod tests {
             }
             assert!(width(font, "中文") / cell > 3., "中文要是全角字");
         }
+    }
+
+    /// 拖着选字时字不能动（用户 2026-12-05：「选中文字的时候会跳动」）：每个字都正好在自己那一格，选区、搜索高亮怎么分段都一样。
+    /// 同 `paint`：跳过段首的空格、一段一段排，比较每个字画在哪（空格不算）。用真实的 CoreText 排字；
+    /// 格宽是 2 倍屏上 16px 的（字宽 9.6 按设备像素取整成 9.5）。
+    #[test]
+    fn selecting_text_does_not_move_glyphs() {
+        use gpui::PlatformTextSystem;
+        use super::super::frame::Cell;
+        let platform = Arc::new(gpui_apple::AppleTextSystem::new());
+        platform
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../../../../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf").as_slice()),
+                std::borrow::Cow::Borrowed(include_bytes!("../../../../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf").as_slice()),
+            ])
+            .unwrap();
+        let text_system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)));
+        let fonts = Fonts::new(settings::DEFAULT_FONT_FAMILY);
+        let m = Metrics { font_size: px(16.), cell_width: px(9.5), line_height: px(20.), scale: 2. };
+        let theme = theme::term::find(theme::term::DEFAULT_ID);
+        let glyph_x = |cells: &[Cell], spans: &[MatchSpan]| {
+            let mut xs = vec![None; cells.len()];
+            let mut x = 0;
+            while x < cells.len() {
+                if cells[x].ch == ' ' {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                let line = shape_batch(&text_system, cells, &mut x, spans, &fonts, &m);
+                for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+                    let col = start + line.text[..glyph.index].chars().count();
+                    if cells[col].ch != ' ' {
+                        xs[col] = Some(f32::from(m.cell_width * start as f32 + glyph.position.x));
+                    }
+                }
+            }
+            xs
+        };
+        let row: Vec<Cell> = "selecting words in the terminal moves nothing".chars().map(|ch| Cell { ch, fg: theme.foreground, ..Cell::BLANK }).collect();
+        let plain = glyph_x(&row, &[]);
+        let on_grid: Vec<_> = row.iter().enumerate().map(|(col, cell)| (cell.ch != ' ').then_some(9.5 * col as f32)).collect();
+        assert_eq!(plain, on_grid, "每个字在自己那一格的左边上");
+        let moved = |xs: Vec<Option<f32>>| -> Vec<(usize, f32, f32)> {
+            xs.iter()
+                .zip(&plain)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(col, (a, b))| (col, b.unwrap_or(f32::NAN), a.unwrap_or(f32::NAN)))
+                .collect()
+        };
+        for from in 0..row.len() {
+            for to in from + 1..=row.len() {
+                let mut selected = row.clone();
+                for cell in &mut selected[from..to] {
+                    cell.fg = theme.selection_fg.unwrap();
+                    cell.bg = Some(theme.selection_bg);
+                    cell.flags |= flags::SELECTED;
+                }
+                assert_eq!(moved(glyph_x(&selected, &[])), [], "选中 {from}..{to} 时挪了的字（列, 原来, 现在）");
+            }
+        }
+        let spans = [MatchSpan { y: 0, start: 10, end: 15, selected: true }];
+        assert_eq!(moved(glyph_x(&row, &spans)), [], "搜索高亮");
     }
 
     /// 终端旁边一个能拿焦点的地方（真实界面里是 ⌘F 的搜索条、侧栏、别的标签）。
