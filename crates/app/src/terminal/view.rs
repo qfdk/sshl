@@ -66,6 +66,10 @@ actions!(terminal, [LogSelection]);
 
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
+/// 清掉命令行上敲了一半的字：^E 移到行尾、^U 删到行首（同 ⌘→ ⌘⌫，`keys::text_shortcut`）。zsh、bash、fish 的默认键位都认，
+/// 没有行编辑的 sh 里 ^U 是终端驱动的「删整行」，^E 跟着一起删掉。
+const CLEAR_LINE: &str = "\x05\x15";
+
 /// 终端字体度量：一格多宽、一行多高。按设备像素取整，相邻格子的底色之间不留发丝缝。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metrics {
@@ -551,8 +555,9 @@ impl TerminalView {
         matches!(self.status, Status::Closed | Status::Failed(_))
     }
 
-    /// 命令片段发到终端：按粘贴发（多行命令不会一行一行地先执行），`execute` 时再补一个回车。断开时不发。
-    /// 「只填入」（`execute` 为假）多行的命令、程序又没开括号粘贴时先问：换行会被当成回车，除了最后一行都会马上执行。
+    /// 命令片段、收藏的 `cd`、系统页的 sudo 命令发到终端：按粘贴发（多行命令不会一行一行地先执行），`execute` 时再补一个回车。断开时不发。
+    /// 执行前先清掉命令行上敲了一半的字（`CLEAR_LINE`），不然和命令拼在一起：敲了 `ls` 没回车，再点收藏就成了 `lscd …`。
+    /// 「只填入」（`execute` 为假）不清，填在光标处；多行的命令、程序又没开括号粘贴时先问：换行会被当成回车，除了最后一行都会马上执行。
     pub fn send_command(&mut self, command: &str, execute: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disconnected() || (self.session_id().is_none() && !self.is_local()) {
             return;
@@ -560,6 +565,9 @@ impl TerminalView {
         if send_needs_confirmation(command, execute, self.frame.bracketed_paste) {
             self.paste_text(command.to_string(), window, cx);
             return;
+        }
+        if execute {
+            self.input(Input::Text(CLEAR_LINE.into()));
         }
         self.input(Input::Paste(command.to_string()));
         if execute {
@@ -2246,6 +2254,66 @@ mod tests {
             assert_eq!(height - (top + 18. * f32::from(grid.rows)), TERMINAL_PADDING, "高 {height}");
         }
         assert_eq!(m.grid(size(px(8. + 8. * 80.), px(4. + 18. * 10.))).rows, 9, "上下各扣 4px：差 4px 排不下第 10 行");
+    }
+
+    /// 收藏的 `cd`、命令片段的「执行」：命令行上敲了一半的字先清掉。以前直接接在后面，敲了 `ls` 没回车再点收藏，
+    /// 跑的是 `lscd …`（用户报过 `zsh: command not found: lscd`）。起真的 zsh / bash（macOS 自带的 3.2），敲 `ls` 不回车，
+    /// 再执行一条命令，跑出来的要是它；「只填入」照旧填在光标处，接着已经敲的字。
+    #[gpui::test]
+    fn executing_a_command_clears_what_was_typed(cx: &mut gpui::TestAppContext) {
+        // 真的 shell 和终端线程：别的线程上的动静放开（见上面的测试）
+        cx.executor().allow_parking();
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings::default());
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        for (program, args) in [("/bin/zsh", vec!["-f"]), ("/bin/bash", vec!["--noprofile", "--norc"])] {
+            let (host, cx) = cx.add_window_view(|window, cx| {
+                let terminal = cx.new(|cx| {
+                    let (mut view, shell_rx) = TerminalView::new(grid, window, cx);
+                    // 出帧不通知界面的终端线程（见上面的测试），输出去处也接到它上面
+                    view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                    view.sink = Arc::new(Sink::new(view.handle.sender(), view.sink.ui.clone(), 0));
+                    let program = Some((program.into(), args.iter().map(|arg| arg.to_string()).collect()));
+                    let options = LocalOptions { cwd: None, cols: grid.cols, rows: grid.rows, program };
+                    view.local = Some(local_shell::spawn(options, shell_rx, view.sink.clone()).expect("起 shell"));
+                    view.status = Status::Local;
+                    view
+                });
+                Host { terminal, other: cx.focus_handle() }
+            });
+            let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+            let wait_for = |cx: &mut gpui::VisualTestContext, what: &str, found: &dyn Fn(&str) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let rows: Vec<String> = cx.update(|_, cx| terminal.read(cx).handle.take_frame().rows.iter().map(|row| row.text()).collect());
+                    if rows.iter().any(|row| found(row.trim_end())) {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "{program}: 等不到{what}：{rows:#?}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait_for(cx, "提示符", &|row| row.ends_with('%') || row.ends_with('$'));
+            let send = |cx: &mut gpui::VisualTestContext, typed: &str, command: &str, execute: bool| {
+                cx.update(|window, cx| {
+                    terminal.update(cx, |view, cx| {
+                        view.input(Input::Text(typed.into()));
+                        view.send_command(command, execute, window, cx);
+                        if !execute {
+                            view.input(Input::Text("\r".into()));
+                        }
+                    })
+                });
+            };
+            send(cx, "ls", "echo marker-$((6*7))", true);
+            wait_for(cx, "执行的命令的输出", &|row| row == "marker-42");
+            send(cx, "echo ", "fill-$((6*7))", false);
+            wait_for(cx, "填入的命令的输出", &|row| row == "fill-42");
+            cx.update(|_, cx| terminal.read(cx).close());
+        }
     }
 
     /// 连字关掉（同用户的 Ghostty 配置 `-calt` / `-liga`）：`===`、`->` 一格一个字，四种字重 / 斜体都一样。
