@@ -557,19 +557,18 @@ impl TerminalView {
     }
 
     /// 命令片段、收藏的 `cd`、系统页的 sudo 命令发到终端：按粘贴发（多行命令不会一行一行地先执行），`execute` 时再补一个回车。断开时不发。
-    /// 执行前先清掉命令行上敲了一半的字（`CLEAR_LINE`），不然和命令拼在一起：敲了 `ls` 没回车，再点收藏就成了 `lscd …`。
-    /// 「只填入」（`execute` 为假）不清，填在光标处；多行的命令、程序又没开括号粘贴时先问：换行会被当成回车，除了最后一行都会马上执行。
+    /// 先清掉命令行上敲了一半的字（`CLEAR_LINE`），不然和命令拼在一起：敲了 `ls` 没回车，再点收藏就成了 `lscd …`。
+    /// 命令片段的「只填入」（`execute` 为假）也一样，命令行上就是这条命令（用户 2026-12-05：命令片段也要无视之前输入的内容）；
+    /// 多行的、程序又没开括号粘贴时先问：换行会被当成回车，除了最后一行都会马上执行。
     pub fn send_command(&mut self, command: &str, execute: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_disconnected() || (self.session_id().is_none() && !self.is_local()) {
             return;
         }
         if send_needs_confirmation(command, execute, self.frame.bracketed_paste) {
-            self.paste_text(command.to_string(), window, cx);
+            self.paste_text(command.to_string(), true, window, cx);
             return;
         }
-        if execute {
-            self.input(Input::Text(CLEAR_LINE.into()));
-        }
+        self.input(Input::Text(CLEAR_LINE.into()));
         self.input(Input::Paste(command.to_string()));
         if execute {
             self.input(Input::Text("\r".into()));
@@ -664,13 +663,14 @@ impl TerminalView {
     /// 贴剪贴板里的字。程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`）。
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = clipboard_paste(cx.read_from_clipboard().as_ref()) else { return };
-        self.paste_text(text, window, cx);
+        self.paste_text(text, false, window, cx);
     }
 
-    /// 按粘贴发进终端；程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`）。
-    fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// 按粘贴发进终端（`clear_line` 时先清掉命令行，见 `send_command`）；程序没开括号粘贴、字里又有换行时先问（`paste_needs_confirmation`），
+    /// 答应了才清、才贴。
+    fn paste_text(&mut self, text: String, clear_line: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !paste_needs_confirmation(&text, self.frame.bracketed_paste) {
-            self.input(Input::Paste(text));
+            self.paste_now(text, clear_line);
             return;
         }
         let options = Options::new(tr!("粘贴的内容会马上执行"))
@@ -680,12 +680,19 @@ impl TerminalView {
         cx.spawn(async move |this, cx| {
             if answer.await.unwrap_or(false) {
                 let _ = this.update(cx, |view, cx| {
-                    view.input(Input::Paste(text));
+                    view.paste_now(text, clear_line);
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    fn paste_now(&mut self, text: String, clear_line: bool) {
+        if clear_line {
+            self.input(Input::Text(CLEAR_LINE.into()));
+        }
+        self.input(Input::Paste(text));
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -2274,9 +2281,9 @@ mod tests {
         assert_eq!(m.grid(size(px(8. + 8. * 80.), px(4. + 18. * 10.))).rows, 9, "上下各扣 4px：差 4px 排不下第 10 行");
     }
 
-    /// 收藏的 `cd`、命令片段的「执行」：命令行上敲了一半的字先清掉。以前直接接在后面，敲了 `ls` 没回车再点收藏，
+    /// 收藏的 `cd`、命令片段的「执行」和「只填入」：命令行上敲了一半的字先清掉。以前直接接在后面，敲了 `ls` 没回车再点收藏，
     /// 跑的是 `lscd …`（用户报过 `zsh: command not found: lscd`）。起真的 zsh / bash（macOS 自带的 3.2），敲 `ls` 不回车，
-    /// 再执行一条命令，跑出来的要是它；「只填入」照旧填在光标处，接着已经敲的字。
+    /// 再执行 / 填入一条命令（填入后自己按回车），跑出来的要是它。
     #[gpui::test]
     fn executing_a_command_clears_what_was_typed(cx: &mut gpui::TestAppContext) {
         // 真的 shell 和终端线程：别的线程上的动静放开（见上面的测试）
@@ -2328,7 +2335,7 @@ mod tests {
             };
             send(cx, "ls", "echo marker-$((6*7))", true);
             wait_for(cx, "执行的命令的输出", &|row| row == "marker-42");
-            send(cx, "echo ", "fill-$((6*7))", false);
+            send(cx, "ls", "echo fill-$((6*7))", false);
             wait_for(cx, "填入的命令的输出", &|row| row == "fill-42");
             cx.update(|_, cx| terminal.read(cx).close());
         }
