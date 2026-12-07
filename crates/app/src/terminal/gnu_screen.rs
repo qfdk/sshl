@@ -55,8 +55,16 @@ impl GnuScreen {
     fn scan(&mut self, data: &[u8]) -> (Vec<Range<usize>>, usize) {
         let mut cuts = Vec::new();
         let mut i = 0;
-        while let Some(found) = data[i..].iter().position(|&b| b == 0x1b) {
-            let at = i + found;
+        // 要认的序列都是 `ESC [ !`（is2）或 `ESC [ ?`（smcup / rmcup）打头：只在 ! 和 ? 上停下来看前面是不是 `ESC [`，
+        // 不逐个看 ESC——带颜色的输出里每个词前后都是 ESC，刷屏时逐个看占了终端线程一成
+        let mut from = 2;
+        while let Some(found) = memchr::memchr2(b'!', b'?', data.get(from..).unwrap_or_default()) {
+            let mark = from + found;
+            from = mark + 1;
+            let at = mark - 2;
+            if at < i || &data[at..mark] != b"\x1b[" {
+                continue;
+            }
             let rest = &data[at..];
             if rest.starts_with(IS2) && rest[IS2.len()..].starts_with(SMCUP) {
                 // is2 照常交给终端，只去掉后面的 smcup
@@ -75,8 +83,13 @@ impl GnuScreen {
                 i = at + RMCUP.len();
             } else if self.partial(rest) {
                 return (cuts, at);
-            } else {
-                i = at + 1;
+            }
+        }
+        // 片尾还没收到 ! / ? 的半截只有 `ESC`、`ESC [` 两种，上面找不到
+        let tail = data.len().saturating_sub(2).max(i);
+        for found in memchr::memchr_iter(0x1b, &data[tail..]) {
+            if self.partial(&data[tail + found..]) {
+                return (cuts, tail + found);
             }
         }
         (cuts, data.len())
@@ -115,6 +128,85 @@ mod tests {
     /// 一片一片过滤，拼起来就是终端实际收到的。
     fn run(screen: &mut GnuScreen, pieces: &[&[u8]]) -> Vec<u8> {
         pieces.iter().flat_map(|piece| screen.filter(piece).into_owned()).collect()
+    }
+
+    /// 原来的扫法（逐个 ESC 看），留作参照。
+    #[derive(Default)]
+    struct EachEscape {
+        active: bool,
+        pending: Vec<u8>,
+    }
+
+    impl EachEscape {
+        fn filter(&mut self, bytes: &[u8]) -> Vec<u8> {
+            let mut data = std::mem::take(&mut self.pending);
+            data.extend_from_slice(bytes);
+            let (cuts, end) = self.scan(&data);
+            self.pending = data[end..].to_vec();
+            assemble(&data, &cuts, end)
+        }
+
+        fn scan(&mut self, data: &[u8]) -> (Vec<Range<usize>>, usize) {
+            let mut cuts = Vec::new();
+            let mut i = 0;
+            while let Some(found) = data[i..].iter().position(|&b| b == 0x1b) {
+                let at = i + found;
+                let rest = &data[at..];
+                if rest.starts_with(IS2) && rest[IS2.len()..].starts_with(SMCUP) {
+                    let smcup = at + IS2.len();
+                    cuts.push(smcup..smcup + SMCUP.len());
+                    self.active = true;
+                    i = smcup + SMCUP.len();
+                } else if self.active && rest.starts_with(SMCUP) {
+                    self.active = false;
+                    i = at + SMCUP.len();
+                } else if self.active && rest.starts_with(RMCUP) {
+                    cuts.push(at..at + RMCUP.len());
+                    self.active = false;
+                    i = at + RMCUP.len();
+                } else if (GnuScreen { active: self.active, pending: Vec::new() }).partial(rest) {
+                    return (cuts, at);
+                } else {
+                    i = at + 1;
+                }
+            }
+            (cuts, data.len())
+        }
+    }
+
+    /// 只在 ! / ? 上停下来看的扫法和逐个 ESC 看的结果一样：随机拼出带 screen 序列、各种半截、别的转义序列、带 ! ? 的字的输出，
+    /// 随机切成几片喂进去，交给终端的每个字节、最后的状态都一样。
+    #[test]
+    fn scanning_at_marks_matches_scanning_every_escape() {
+        let fragments: &[&[u8]] = &[
+            IS2, SMCUP, RMCUP, ATTACH, DETACH, b"\x1b[!p", b"\x1b[!", b"\x1b[?", b"\x1b[?1049", b"\x1b[?3;4l", b"\x1b[?25l",
+            b"\x1b[38;5;123m", b"\x1b[0m", b"\x1b", b"\x1b[", b"[", b"!", b"?", b"p", b"hello", b"why?", b"wow!", b"\x1b>",
+            "中文！？".as_bytes(), b"\r\n",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..3000 {
+            let mut data = Vec::new();
+            for _ in 0..next(40) {
+                data.extend_from_slice(fragments[next(fragments.len())]);
+            }
+            let (mut screen, mut reference) = (GnuScreen::default(), EachEscape::default());
+            let (mut got, mut expected) = (Vec::new(), Vec::new());
+            let mut at = 0;
+            while at < data.len() {
+                let end = (at + 1 + next(48)).min(data.len());
+                got.extend_from_slice(&screen.filter(&data[at..end]));
+                expected.extend(reference.filter(&data[at..end]));
+                at = end;
+            }
+            assert_eq!(got, expected, "{:?}", String::from_utf8_lossy(&data));
+            assert_eq!((screen.active, &screen.pending), (reference.active, &reference.pending));
+        }
     }
 
     #[test]

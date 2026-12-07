@@ -637,7 +637,7 @@ pub fn link_click(rows: &[Arc<Row>], x: usize, y: usize, hyperlink: Option<Strin
     })
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub cols: u16,
     pub rows: Vec<Arc<Row>>,

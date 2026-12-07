@@ -74,6 +74,12 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   不能直接退（以前就是直接退，最小化后手滑按 ⌘Q 所有会话不声不响全没了）。已经有提示框开着时 ⌘Q 不再排一个「退出」在后面。
 - **终端线程模型**：libghostty-vt 的类型都是 `!Send`，每个会话一个终端线程独占它（`terminal/engine.rs`）。
   SSH 输出、键鼠、改尺寸都以 `Input` 消息进来；界面只拿 `Frame` 快照来画，行是 `Arc<Row>`，没变的行沿用。
+  程序原样重写的行（Ink 每次重画整块、vim / htop 刷新整屏，libghostty 照样标脏）按内容比，一样就沿用原来那个 `Arc`；
+  整帧一样就不出新帧（`Painter::build`）。
+  拼一行时整行的原始格子一次拿到（`cells_raw`），字、宽度、样式号、底色直接从格子的位上读（`raw_cell`），样式在一行里第一次见到
+  那个样式号才去问（`StyleCache`）；原来逐格问 libghostty，每格九次左右的 C 调用，整屏重画时占终端线程一半。格子各段的位置由
+  `raw_cell_layout_matches_libghostty` 拿 libghostty 自带的类型清单（`ghostty_type_json`）逐段核对：升级 libghostty 后它失败就是格子布局变了。
+  光标模式（`CursorPolicy`）、GNU screen 这类逐字节看输出的地方先用 memchr 找 ESC，一片里没有就整片跳过。
   每轮先处理控制消息（按键、^C 不排在积压输出后面），输出按 64KB 切片解析，刷屏时最多 16ms 出一帧。
   同步输出（DEC 2026，Claude Code / Ink、neovim 重画时用；libghostty 对 DECRQM 2026 答「支持」，Claude Code 据此启用）：
   `on_render_hold` 回调在 hold 开始时（vt_write 中途）就把当时完整的一帧拼好（`Painter`），hold 期间只显示这一帧，
@@ -143,8 +149,9 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   被切在两片输出之间的半截序列留到下一片再判断；断线原地重连时状态清掉。screen 没发 rmcup 就没了（本机标签里 ssh 上去的连接断了）时，
   之后前面没有 is2 的 smcup（别的程序进备用屏，screen 自己从不这样发）也清掉状态，那个程序的 rmcup 照常交给终端。副作用同 ti@:te@：screen 退出 / 断开后它的画面留在屏幕上，
   screen 里切窗口时几个窗口的内容混在回滚历史里。tmux 不管：`set -g mouse on` 之后滚轮走鼠标上报，tmux 自己翻。
-- **终端流控**：shell 通道用 vendored russh 的手动窗口（2MB）。终端线程解析完一片就 `ShellHandle::ack`，
-  core 攒够 64KB 补窗口；刷屏时积压与 ^C 后的尾巴都以 2MB 为界（release 实测刷屏中 ^C 到 `yes` 退出 71ms）。其他通道（SFTP / exec / 探活）用自动窗口
+- **终端流控**：shell 通道用 vendored russh 的手动窗口（2MB）。终端线程解析完的字节攒够 64KB（`ACK_BATCH`）才 `ShellHandle::ack`，
+  闲下来（没有积压、没有要等的事）时剩下的一起确认：每确认一次都要唤醒 SSH / 本机 shell 那边的线程，本机 PTY 一次只读得出 1KB，
+  原来刷屏时每 1KB 确认一次。core 攒够 64KB 补窗口（测试看确认了多少用 core 的 `test-support` feature 打开的 `ShellReceiver::acked_for_tests`，只在 app 的测试里开）；刷屏时积压与 ^C 后的尾巴都以 2MB 为界（release 实测刷屏中 ^C 到 `yes` 退出 71ms）。其他通道（SFTP / exec / 探活）用自动窗口
   （`CONNECTION_WINDOW` 8MB）。不要绕过 ack：不确认的话终端在 2MB 输出后停住。
 - **终端外观**：铺满内容区，四边 4px 内边距。排不下一整行的余量全放在上面（`grid_offset`）：最后一行（nvim 状态栏）下面正好只有 4px。
   底边这 4px 不铺最后一行的颜色，用内边距色（nvim 的背景）。这是试了三种之后用户定的：余量放底下 = 状态栏下一条时宽时窄的深色边；

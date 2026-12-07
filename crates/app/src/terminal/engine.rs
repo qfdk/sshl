@@ -16,10 +16,10 @@ use libghostty_vt::mouse;
 use libghostty_vt::selection::gesture::{DragEvent, Gesture, Geometry, PressEvent, ReleaseEvent};
 use libghostty_vt::search::{MatchBuffer, Search, Status as SearchStatus};
 use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
-use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
+use libghostty_vt::render::{CellIterator, Colors, CursorVisualStyle, Dirty, RowIteration, RowIterator};
 use libghostty_vt::screen::{CellWide, GridRef, Screen, TrackedGridRef};
 use libghostty_vt::selection::Selection;
-use libghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
+use libghostty_vt::style::{PaletteIndex, RgbColor, Style, StyleColor, Underline};
 use libghostty_vt::terminal::{ClipboardLocation, ClipboardWriteError, CursorStyle, Mode, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
 use sshl_core::ssh::ShellHandle;
@@ -32,6 +32,9 @@ use crate::theme::term::Theme;
 const PTY_RESIZE_INTERVAL: Duration = Duration::from_millis(33);
 /// 每轮最多解析这么多输出就回头处理按键、确认流控。
 const OUTPUT_SLICE: usize = 64 * 1024;
+/// 解析完的字节攒到这么多才确认给流控，闲下来（没有要等的事）时剩下的一起确认。每确认一次都要唤醒 SSH / 本机 shell
+/// 那边的线程，本机 PTY 一次只读得出 1KB，原来刷屏时每 1KB 确认一次。远小于流控窗口（2MB），积压上限不变。
+const ACK_BATCH: u32 = 64 * 1024;
 /// 刷屏时出帧的最短间隔（约一个显示刷新周期）。
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// 同步输出（DEC 2026）最多压住画面这么久：程序崩了 / 忘了结束时不至于一直卡在旧画面（同 Ghostty）。
@@ -277,6 +280,8 @@ struct Painter {
     cell_it: CellIterator<'static>,
     rows: Vec<Arc<Row>>,
     text: String,
+    /// 拼一行时解析过的样式（`build_row`）。
+    styles: StyleCache,
     /// 最近拼好的帧；`unsent` = 界面还没拿到。
     built: Arc<Frame>,
     unsent: bool,
@@ -335,7 +340,16 @@ impl CursorPolicy {
     /// 在离开的那个序列后面补一句 `CSI Ps SP q`，形状和闪不闪都回到主屏上的。
     fn feed(&mut self, bytes: &[u8]) -> Vec<(usize, u16)> {
         let mut restores = Vec::new();
-        for (at, &byte) in bytes.iter().enumerate() {
+        let mut at = 0;
+        while at < bytes.len() {
+            // 序列外面的字只有 ESC 有用：直接跳到下一个 ESC（刷屏时大部分是字）
+            if matches!(self.scan, Scan::Ground) {
+                match memchr::memchr(0x1b, &bytes[at..]) {
+                    Some(skip) => at += skip,
+                    None => break,
+                }
+            }
+            let byte = bytes[at];
             self.scan = match (self.scan, byte) {
                 (_, 0x1b) => Scan::Esc,
                 (Scan::Esc, b'[') => {
@@ -382,6 +396,7 @@ impl CursorPolicy {
                 }
                 _ => Scan::Ground,
             };
+            at += 1;
         }
         restores
     }
@@ -478,6 +493,7 @@ impl Engine {
             cell_it: CellIterator::new()?,
             rows: Vec::new(),
             text: String::with_capacity(8),
+            styles: StyleCache::default(),
             built: Arc::new(Frame::default()),
             unsent: false,
             held_since: None,
@@ -571,10 +587,14 @@ impl Engine {
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
-                None => match rx.recv() {
-                    Ok(input) => Some(input),
-                    Err(_) => return,
-                },
+                None => {
+                    // 要一直等下去了：攒着的确认先发掉
+                    self.flush_ack();
+                    match rx.recv() {
+                        Ok(input) => Some(input),
+                        Err(_) => return,
+                    }
+                }
             };
             // 按键、改尺寸等控制消息立刻处理（刷屏时 ^C 不排在积压的输出后面），输出进积压
             // 这一轮终端有没有变（按键、改尺寸、新输出）：搜索结果要跟着刷新
@@ -602,7 +622,7 @@ impl Engine {
                     }
                 }
             }
-            // 解析一片输出，解析完立刻确认给 SSH 流控
+            // 解析一片输出，攒够了就确认给流控
             let mut budget = OUTPUT_SLICE;
             while budget > 0 {
                 let Some(front) = backlog.front() else { break };
@@ -622,8 +642,8 @@ impl Engine {
                 dirty = true;
                 touched = true;
             }
-            if self.unacked > 0 {
-                self.shell.lock().unwrap().ack(std::mem::take(&mut self.unacked));
+            if self.unacked >= ACK_BATCH {
+                self.flush_ack();
             }
             self.flush_pty_size();
             if self.search.is_none() {
@@ -663,6 +683,12 @@ impl Engine {
                 bell = false;
                 (self.notify)(Event::Bell);
             }
+        }
+    }
+
+    fn flush_ack(&mut self) {
+        if self.unacked > 0 {
+            self.shell.lock().unwrap().ack(std::mem::take(&mut self.unacked));
         }
     }
 
@@ -1286,15 +1312,14 @@ impl Painter {
         let dirty = snapshot.dirty()?;
         let cols = snapshot.cols()?;
         let rows = snapshot.rows()?;
-        let full = dirty == Dirty::Full
-            || self.rows.len() != usize::from(rows)
-            || self.rows.first().is_some_and(|row| row.cells.len() != usize::from(cols));
+        let resized = self.rows.len() != usize::from(rows) || self.rows.first().is_some_and(|row| row.cells.len() != usize::from(cols));
+        let full = dirty == Dirty::Full || resized;
         // 格子没变也不能直接返回：只移动光标（← →、Home / End）不会把行标脏
         let clean = dirty == Dirty::Clean && !full;
         let palette = snapshot.colors()?;
         let background = rgb(palette.background);
         let foreground = rgb(palette.foreground);
-        if full {
+        if resized {
             // 空行之间共用一个 Arc（行不可变，重建时整行替换）
             let empty = Arc::new(Row::default());
             self.rows = vec![empty; usize::from(rows)];
@@ -1307,65 +1332,12 @@ impl Painter {
                 break;
             }
             if full || row.dirty()? {
-                let wrapped = row.raw_row()?.is_wrapped()?;
-                let mut cells = Vec::with_capacity(usize::from(cols));
-                let mut cell_it = self.cell_it.update(row)?;
-                while let Some(cell) = cell_it.next() {
-                    let mut out = Cell { fg: foreground, ..Cell::BLANK };
-                    match cell.raw_cell()?.wide()? {
-                        CellWide::Wide => out.flags |= flags::WIDE,
-                        CellWide::SpacerTail | CellWide::SpacerHead => out.flags |= flags::SPACER,
-                        _ => {}
-                    }
-                    if cell.graphemes_len()? > 0 {
-                        self.text.clear();
-                        cell.graphemes_utf8(&mut self.text)?;
-                        let mut chars = self.text.chars();
-                        out.ch = chars.next().unwrap_or(' ');
-                        let rest = chars.as_str();
-                        if !rest.is_empty() {
-                            out.extra = Some(rest.into());
-                        }
-                    }
-                    let mut fg = cell.fg_color()?.map_or(foreground, rgb);
-                    let mut bg = cell.bg_color()?.map(rgb);
-                    if cell.has_styling()? {
-                        let style = cell.style()?;
-                        // 粗体 + 基本 8 色画成亮色（xterm 的 drawBoldTextInBrightColors，旧版 SSHL 的观感）
-                        if style.bold
-                            && let StyleColor::Palette(PaletteIndex(i)) = style.fg_color
-                                && i < 8 {
-                                    fg = rgb(palette.palette[usize::from(i) + 8]);
-                                }
-                        if style.inverse {
-                            let swapped = bg.unwrap_or(background);
-                            bg = Some(fg);
-                            fg = swapped;
-                        }
-                        out.flags |= flag(style.bold, flags::BOLD)
-                            | flag(style.italic, flags::ITALIC)
-                            | flag(style.faint, flags::FAINT)
-                            | flag(style.invisible, flags::INVISIBLE)
-                            | flag(style.strikethrough, flags::STRIKE)
-                            | flag(style.overline, flags::OVERLINE)
-                            | match style.underline {
-                                Underline::None => 0,
-                                Underline::Double => flags::UNDERLINE | flags::UNDERLINE_DOUBLE,
-                                Underline::Curly => flags::UNDERLINE | flags::UNDERLINE_CURLY,
-                                _ => flags::UNDERLINE,
-                            };
-                    }
-                    out.base_bg = bg;
-                    if cell.is_selected()? {
-                        fg = self.theme.selection_fg.unwrap_or(fg);
-                        bg = Some(self.theme.selection_bg);
-                        out.flags |= flags::SELECTED;
-                    }
-                    out.fg = fg;
-                    out.bg = bg;
-                    cells.push(out);
+                let built = build_row(row, &mut self.cell_it, &mut self.styles, &mut self.text, &palette, self.theme)?;
+                // 程序常把没变的行原样再写一遍（Ink 每次重画整块，vim、htop 刷新整屏），libghostty 照样标脏：
+                // 内容一样就沿用原来那个 Arc，界面按它认出这一行没变、不重画（`TextBand`）
+                if *self.rows[y] != built {
+                    self.rows[y] = Arc::new(built);
                 }
-                self.rows[y] = Arc::new(Row { cells, wrapped });
             }
             y += 1;
         }
@@ -1429,6 +1401,10 @@ impl Painter {
             bracketed_paste,
             search: self.search.clone(),
         };
+        // 和上一帧一模一样（程序原样重画了一遍）：不出新帧，界面什么都不用做。行多半是同一个 Arc，比的时候先比指针
+        if *self.built == frame {
+            return Ok(());
+        }
         self.built = Arc::new(frame);
         self.unsent = true;
         Ok(())
@@ -1487,6 +1463,206 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// 一个样式解析好的样子：字色、样式里的底色（None = 没有）、标记（粗体、斜体…）、要不要反显。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Styled {
+    fg: Rgb,
+    bg: Option<Rgb>,
+    flags: u16,
+    inverse: bool,
+}
+
+impl Styled {
+    /// 颜色按这一帧的调色板解析，同 libghostty 渲染状态的 `fg_color` / `bg_color`（调色板也是同一份）。
+    fn new(style: &Style, colors: &Colors) -> Self {
+        let color = |color: StyleColor| match color {
+            StyleColor::None => None,
+            StyleColor::Palette(PaletteIndex(i)) => Some(rgb(colors.palette[usize::from(i)])),
+            StyleColor::Rgb(c) => Some(rgb(c)),
+        };
+        let mut fg = color(style.fg_color).unwrap_or(rgb(colors.foreground));
+        // 粗体 + 基本 8 色画成亮色（xterm 的 drawBoldTextInBrightColors，旧版 SSHL 的观感）
+        if style.bold
+            && let StyleColor::Palette(PaletteIndex(i)) = style.fg_color
+            && i < 8
+        {
+            fg = rgb(colors.palette[usize::from(i) + 8]);
+        }
+        let flags = flag(style.bold, flags::BOLD)
+            | flag(style.italic, flags::ITALIC)
+            | flag(style.faint, flags::FAINT)
+            | flag(style.invisible, flags::INVISIBLE)
+            | flag(style.strikethrough, flags::STRIKE)
+            | flag(style.overline, flags::OVERLINE)
+            | match style.underline {
+                Underline::None => 0,
+                Underline::Double => flags::UNDERLINE | flags::UNDERLINE_DOUBLE,
+                Underline::Curly => flags::UNDERLINE | flags::UNDERLINE_CURLY,
+                _ => flags::UNDERLINE,
+            };
+        Self { fg, bg: color(style.bg_color), flags, inverse: style.inverse }
+    }
+}
+
+/// 拼一行时解析过的样式，按样式号直接放进一个格子（两个样式号撞在同一格时，后来的挤掉先来的，再遇到前一个就重新问）。
+/// 样式号是页内的编号，只在一行里算数（一行的格子都在同一页里）：每行换一个戳，旧戳的都不算。
+struct StyleCache {
+    slots: Box<[(u32, u16, Styled)]>,
+    stamp: u32,
+}
+
+impl Default for StyleCache {
+    fn default() -> Self {
+        Self { slots: vec![(0, 0, Styled::default()); Self::SLOTS].into_boxed_slice(), stamp: 0 }
+    }
+}
+
+impl StyleCache {
+    const SLOTS: usize = 256;
+
+    fn next_row(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.fill((0, 0, Styled::default()));
+            self.stamp = 1;
+        }
+    }
+
+    fn get(&self, id: u16) -> Option<Styled> {
+        let (stamp, slot_id, styled) = self.slots[usize::from(id) % Self::SLOTS];
+        (stamp == self.stamp && slot_id == id).then_some(styled)
+    }
+
+    fn put(&mut self, id: u16, styled: Styled) {
+        self.slots[usize::from(id) % Self::SLOTS] = (self.stamp, id, styled);
+    }
+}
+
+/// libghostty 的格子（`GhosttyCell`）是一个 packed u64，各段的（最低位, 位数）。
+/// libghostty 自己带一份类型清单（`ghostty_type_json`），`raw_cell_layout_matches_libghostty` 拿它逐段核对：升级后布局变了测试就失败。
+mod raw_cell {
+    pub const CONTENT_TAG: (u32, u32) = (0, 2);
+    pub const CODEPOINT: (u32, u32) = (2, 21);
+    pub const PALETTE_INDEX: (u32, u32) = (2, 8);
+    pub const RED: (u32, u32) = (2, 8);
+    pub const GREEN: (u32, u32) = (10, 8);
+    pub const BLUE: (u32, u32) = (18, 8);
+    pub const STYLE_ID: (u32, u32) = (26, 16);
+    pub const WIDE: (u32, u32) = (42, 2);
+
+    /// `GhosttyCellContentTag`
+    pub const TAG_CODEPOINT: u64 = 0;
+    pub const TAG_GRAPHEME: u64 = 1;
+    pub const TAG_BG_PALETTE: u64 = 2;
+    pub const TAG_BG_RGB: u64 = 3;
+    /// `GhosttyCellWide`
+    pub const WIDE_WIDE: u64 = 1;
+    pub const WIDE_SPACER_TAIL: u64 = 2;
+    pub const WIDE_SPACER_HEAD: u64 = 3;
+
+    pub fn bits(cell: u64, (lsb, width): (u32, u32)) -> u64 {
+        (cell >> lsb) & ((1 << width) - 1)
+    }
+
+    pub fn value(cell: libghostty_vt::screen::Cell) -> u64 {
+        // SAFETY: `screen::Cell` 只有一个字段：libghostty 的格子值 `ffi::Cell`（u64）。transmute 在编译时核对两边一样大，
+        // 所以这个字段占满整个结构、在偏移 0 上，取出来的就是那个 u64。
+        unsafe { std::mem::transmute::<libghostty_vt::screen::Cell, u64>(cell) }
+    }
+}
+
+/// 一行的格子。原来逐格问 libghostty（每格九次左右的 C 调用：原始格子、宽度、字、字色、底色、有没有样式、样式、选中…），
+/// 整屏重画时这占了终端线程一半。现在整行的原始格子一次拿到（`cells_raw`），字、宽度、样式号、底色直接从格子的位上读
+/// （`raw_cell`），选区一次拿整行（`selection`）；样式在这一行里第一次见到那个样式号时才去问（`StyleCache`），
+/// 颜色自己按调色板解析（`Styled::new`）。组合字符（一格好几个码点）才单独去取。
+fn build_row(
+    row: &RowIteration<'static, '_>,
+    cell_it: &mut CellIterator<'static>,
+    styles: &mut StyleCache,
+    text: &mut String,
+    colors: &Colors,
+    theme: &Theme,
+) -> libghostty_vt::error::Result<Row> {
+    use raw_cell::*;
+    let (foreground, background) = (rgb(colors.foreground), rgb(colors.background));
+    let wrapped = row.raw_row()?.is_wrapped()?;
+    let raw = row.cells_raw()?;
+    let mut cells = Vec::with_capacity(raw.len());
+    // 要逐格去问时用（样式、组合字符）
+    let mut lookup = cell_it.update(row)?;
+    styles.next_row();
+    for (x, raw) in raw.enumerate() {
+        let raw = value(raw);
+        let mut out = Cell { fg: foreground, ..Cell::BLANK };
+        match bits(raw, WIDE) {
+            WIDE_WIDE => out.flags |= flags::WIDE,
+            WIDE_SPACER_TAIL | WIDE_SPACER_HEAD => out.flags |= flags::SPACER,
+            _ => {}
+        }
+        // 只有底色、没有字的格子（带底色擦除）：底色是格子自己的，不看样式
+        let mut bg = None;
+        match bits(raw, CONTENT_TAG) {
+            TAG_CODEPOINT => {
+                let codepoint = bits(raw, CODEPOINT) as u32;
+                if codepoint != 0 {
+                    out.ch = char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            TAG_GRAPHEME => {
+                lookup.select(x as u16)?;
+                lookup.graphemes_utf8(text)?;
+                let mut chars = text.chars();
+                out.ch = chars.next().unwrap_or(' ');
+                let rest = chars.as_str();
+                if !rest.is_empty() {
+                    out.extra = Some(rest.into());
+                }
+            }
+            TAG_BG_PALETTE => bg = Some(rgb(colors.palette[bits(raw, PALETTE_INDEX) as usize])),
+            TAG_BG_RGB => {
+                let channel = |at| bits(raw, at) as u8;
+                bg = Some(Rgb { r: channel(RED), g: channel(GREEN), b: channel(BLUE) });
+            }
+            _ => unreachable!("内容标记只有两位"),
+        }
+        let mut fg = foreground;
+        // 样式号 0 是默认样式：默认字色、没有底色和标记
+        let style_id = bits(raw, STYLE_ID) as u16;
+        if style_id != 0 {
+            let styled = match styles.get(style_id) {
+                Some(styled) => styled,
+                None => {
+                    lookup.select(x as u16)?;
+                    let styled = Styled::new(&lookup.style()?, colors);
+                    styles.put(style_id, styled);
+                    styled
+                }
+            };
+            fg = styled.fg;
+            bg = bg.or(styled.bg);
+            out.flags |= styled.flags;
+            if styled.inverse {
+                let swapped = bg.unwrap_or(background);
+                bg = Some(fg);
+                fg = swapped;
+            }
+        }
+        out.base_bg = bg;
+        out.fg = fg;
+        out.bg = bg;
+        cells.push(out);
+    }
+    if let Some(selection) = row.selection()? {
+        let selected = usize::from(selection.start_x)..=usize::from(selection.end_x);
+        for cell in cells.iter_mut().take(selected.end() + 1).skip(*selected.start()) {
+            cell.fg = theme.selection_fg.unwrap_or(cell.fg);
+            cell.bg = Some(theme.selection_bg);
+            cell.flags |= flags::SELECTED;
+        }
+    }
+    Ok(Row { cells, wrapped })
 }
 
 fn flag(on: bool, bit: u16) -> u16 {
@@ -1911,6 +2087,255 @@ mod tests {
     fn selected_cells(shared: &Shared) -> usize {
         let frame = shared.frame.lock().unwrap().clone();
         frame.rows.iter().flat_map(|row| row.cells.iter()).filter(|cell| cell.flags & flags::SELECTED != 0).count()
+    }
+
+    /// 逐格问 libghostty 的老拼法（每格取原始格子、宽度、字、字色、底色、样式、选中），留作 `build_row` 的参照。
+    fn rows_cell_by_cell(term: &Terminal<'static, 'static>, theme: &Theme) -> Vec<Row> {
+        let mut render = RenderState::new().unwrap();
+        let mut row_it = RowIterator::new().unwrap();
+        let mut cell_it = CellIterator::new().unwrap();
+        let snapshot = render.update(term).unwrap();
+        let palette = snapshot.colors().unwrap();
+        let (foreground, background) = (rgb(palette.foreground), rgb(palette.background));
+        let mut text = String::new();
+        let mut rows = Vec::new();
+        let mut iteration = row_it.update(&snapshot).unwrap();
+        while let Some(row) = iteration.next() {
+            let wrapped = row.raw_row().unwrap().is_wrapped().unwrap();
+            let mut cells = Vec::new();
+            let mut it = cell_it.update(row).unwrap();
+            while let Some(cell) = it.next() {
+                let mut out = Cell { fg: foreground, ..Cell::BLANK };
+                match cell.raw_cell().unwrap().wide().unwrap() {
+                    CellWide::Wide => out.flags |= flags::WIDE,
+                    CellWide::SpacerTail | CellWide::SpacerHead => out.flags |= flags::SPACER,
+                    _ => {}
+                }
+                if cell.graphemes_len().unwrap() > 0 {
+                    cell.graphemes_utf8(&mut text).unwrap();
+                    let mut chars = text.chars();
+                    out.ch = chars.next().unwrap_or(' ');
+                    let rest = chars.as_str();
+                    if !rest.is_empty() {
+                        out.extra = Some(rest.into());
+                    }
+                }
+                let mut fg = cell.fg_color().unwrap().map_or(foreground, rgb);
+                let mut bg = cell.bg_color().unwrap().map(rgb);
+                if cell.has_styling().unwrap() {
+                    let style = cell.style().unwrap();
+                    if style.bold
+                        && let StyleColor::Palette(PaletteIndex(i)) = style.fg_color
+                        && i < 8
+                    {
+                        fg = rgb(palette.palette[usize::from(i) + 8]);
+                    }
+                    if style.inverse {
+                        let swapped = bg.unwrap_or(background);
+                        bg = Some(fg);
+                        fg = swapped;
+                    }
+                    out.flags |= Styled::new(&style, &palette).flags;
+                }
+                out.base_bg = bg;
+                if cell.is_selected().unwrap() {
+                    fg = theme.selection_fg.unwrap_or(fg);
+                    bg = Some(theme.selection_bg);
+                    out.flags |= flags::SELECTED;
+                }
+                out.fg = fg;
+                out.bg = bg;
+                cells.push(out);
+            }
+            rows.push(Row { cells, wrapped });
+        }
+        rows
+    }
+
+    /// 拼一行的快办法（整行的原始格子一次拿、样式在一行里按样式号只问一次，`build_row`）和逐格问 libghostty 的老办法拼出来的
+    /// 一格不差：各种 SGR（粗体变亮、反显、暗淡、斜体、各种下划线、删除线、隐藏、上划线、256 色、真彩色）、带底色擦除的空格
+    /// （格子自己带底色）、宽字符、组合字符、表情序列、同一行里样式来回切换、软换行、跨几行的选区，两套选区配色。
+    #[test]
+    fn rows_built_from_raw_cells_match_asking_cell_by_cell() {
+        let (mut engine, shared) = engine();
+        engine.write_output(b"plain \x1b[1mbold\x1b[22m \x1b[31mred\x1b[1mbright\x1b[0m \x1b[7minv\x1b[27m \x1b[2mfaint\x1b[0m \x1b[3mital\x1b[23m\r\n");
+        engine.write_output(b"\x1b[4munder\x1b[24m \x1b[4:3mcurly\x1b[4:0m \x1b[21mdouble\x1b[24m \x1b[9mstrike\x1b[29m \x1b[8mhidden\x1b[28m \x1b[53mover\x1b[55m\r\n");
+        engine.write_output(b"\x1b[38;5;208m256\x1b[48;5;24mbg\x1b[0m \x1b[38;2;10;20;30;48;2;200;100;50mtrue\x1b[0m \x1b[1;7;32mbold-inv-green\x1b[0m \x1b[1;38;5;3mbold-256\x1b[0m\r\n");
+        engine.write_output(b"\x1b[44m\x1b[Kerased blue\x1b[0m\r\n\x1b[48;2;1;2;3m\x1b[K\x1b[0m\r\n");
+        engine.write_output("中文字符 ｗｉｄｅ 😀 e\u{301} 👍🏽 👨\u{200D}👩\u{200D}👧 \x1b[31m红色\x1b[0m\r\n".as_bytes());
+        engine.write_output(b"\x1b[7m\x1b[44m inverse on blue \x1b[0m\x1b[7m inverse default \x1b[0m a\x1b[31mb\x1b[32mc\x1b[31md\x1b[32me\x1b[0mf\r\n");
+        engine.write_output(&b"\x1b[35mwrapping-".repeat(12));
+        engine.write_output(b"\x1b[0m\r\n\x1b[41;1;4mtail\x1b[0m\r\n");
+        // 彩虹字（lolcat 这类）：每格一个样式，一页里的样式号过了样式缓存的格数，同一行里会有撞在同一格的
+        let rainbow = |i: usize| format!("\x1b[38;2;{};{};{}m#", i % 256, i / 256 * 40, 255 - i % 256);
+        let row: String = (1..=300).map(rainbow).collect();
+        engine.write_output(row.as_bytes());
+        let row: String = (1..=40).flat_map(|i| [rainbow(i), rainbow(i + StyleCache::SLOTS)]).collect();
+        engine.write_output(format!("\x1b[0m\r\n{row}\x1b[0m").as_bytes());
+        // 第二行第 3 格按下，拖到第七行第 10 格
+        let at = |action, col: f32, row: f32| Input::Mouse(MouseInput { action, x: col * 8.0 + 1.0, y: row * 16.0 + 8.0, mods: key::Mods::empty() });
+        engine.handle(at(MouseAction::Press(mouse::Button::Left), 3.0, 1.0));
+        engine.handle(at(MouseAction::Motion { pressed: Some(mouse::Button::Left) }, 10.0, 6.0));
+        engine.handle(at(MouseAction::Release(mouse::Button::Left), 10.0, 6.0));
+        for theme in [term::find(term::DEFAULT_ID), term::find("nord")] {
+            engine.handle(Input::Theme(theme));
+            engine.paint().unwrap();
+            let frame = shared.frame.lock().unwrap().clone();
+            let reference = rows_cell_by_cell(&engine.term, theme);
+            assert!(frame.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.has(flags::SELECTED)), "有选区");
+            assert!(frame.rows.iter().any(|row| row.wrapped), "有软换行");
+            assert!(frame.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.extra.is_some()), "有组合字符");
+            for (y, (row, expected)) in frame.rows.iter().zip(&reference).enumerate() {
+                assert_eq!(**row, *expected, "第 {y} 行（{}）", theme.id);
+            }
+            assert_eq!(frame.rows.len(), reference.len());
+        }
+    }
+
+    /// 程序把没变的行原样再写一遍（Claude Code 的 Ink 每次重画整块，vim、htop 刷新整屏）：这些行在新帧里还是原来那个 Arc，
+    /// 界面靠它认出哪些行没变、不重画（`TextBand`）；真变了的行是新的。整屏一字不差地重画一遍时干脆不出新帧。
+    #[test]
+    fn rewriting_the_same_text_keeps_rows_and_frames() {
+        let (mut engine, shared) = engine();
+        engine.write_output(b"first line\r\n\x1b[32msecond\x1b[0m line\r\nthird line");
+        engine.paint().unwrap();
+        let before = shared.frame.lock().unwrap().clone();
+        // 回到开头，前两行原样再写一遍，第三行改几个字
+        engine.write_output(b"\x1b[Hfirst line\r\n\x1b[32msecond\x1b[0m line\r\nthird LINE");
+        engine.paint().unwrap();
+        let after = shared.frame.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(&before.rows[0], &after.rows[0]), "原样重写的行沿用原来的");
+        assert!(Arc::ptr_eq(&before.rows[1], &after.rows[1]), "带颜色的也一样");
+        assert!(!Arc::ptr_eq(&before.rows[2], &after.rows[2]), "改了的行是新的");
+        assert_eq!(after.rows[2].text().trim_end(), "third LINE");
+        assert!(Arc::ptr_eq(&before.rows[5], &after.rows[5]), "没碰过的行");
+
+        // 整屏原样再画一遍，光标也回到原处：和上一帧一模一样，不出新帧
+        engine.write_output(b"\x1b[Hfirst line\r\n\x1b[32msecond\x1b[0m line\r\nthird LINE");
+        engine.paint().unwrap();
+        assert!(Arc::ptr_eq(&after, &shared.frame.lock().unwrap()), "一模一样就不出新帧");
+        // 光标挪了就是新的一帧，行照旧沿用
+        engine.write_output(b"\x1b[H");
+        engine.paint().unwrap();
+        let moved = shared.frame.lock().unwrap().clone();
+        assert!(!Arc::ptr_eq(&after, &moved));
+        assert_eq!(moved.cursor.map(|c| (c.x, c.y)), Some((0, 0)));
+        assert!(after.rows.iter().zip(&moved.rows).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+
+    /// 本机 shell 刷屏，量超过流控的积压上限（2MB）：解析完的字节攒着确认也照样一路确认下去，最后的字出得来、
+    /// 不会停在 2MB 那儿（不确认的话 shell 那边读满上限就不读了）。
+    #[test]
+    fn a_flood_past_the_backlog_limit_keeps_flowing() {
+        use sshl_core::local_shell::{self, LocalOptions};
+        struct Forward(Mutex<std::sync::mpsc::Sender<Input>>);
+        impl sshl_core::ssh::TerminalSink for Forward {
+            fn data(&self, bytes: &[u8]) {
+                let _ = self.0.lock().unwrap().send(Input::Output(bytes.to_vec()));
+            }
+            fn closed(&self, _: Option<u32>, _: String) {}
+        }
+        let (shell, shell_rx) = sshl_core::ssh::shell_channel();
+        let size = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let terminal = spawn(size, shell, term::find(term::DEFAULT_ID), |_| {});
+        // NUL 终端直接丢掉，解析得快（debug 版的 libghostty 画 3MB 的字要半分钟）；流控照样要确认完这 3MB
+        let script = "head -c 3000000 /dev/zero; printf '\\r\\nflood done'; sleep 30";
+        let options = LocalOptions { cwd: None, cols: 80, rows: 24, program: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])) };
+        let sink = Arc::new(Forward(Mutex::new(terminal.tx.clone())));
+        let _local = local_shell::spawn(options, shell_rx, sink).expect("起 shell");
+        let started = Instant::now();
+        let shown = || terminal.shared.frame.lock().unwrap().rows.iter().any(|row| row.text().contains("flood done"));
+        while !shown() {
+            // shell 后面还 sleep 30：停住的话等不到它退出时把剩下的一口气读完
+            assert!(started.elapsed() < Duration::from_secs(20), "刷屏停住了");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = terminal.tx.send(Input::Shutdown);
+    }
+
+    /// 确认攒着发，闲下来时剩下的一起发掉：解析完的每个字节最后都确认了，流控的账是平的。
+    #[test]
+    fn every_parsed_byte_is_acknowledged_once_idle() {
+        let (shell, mut shell_rx) = sshl_core::ssh::shell_channel();
+        let size = GridSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let terminal = spawn(size, shell, term::find(term::DEFAULT_ID), |_| {});
+        // 像本机 PTY 那样一次 1KB；总数不是攒够一批的整数倍
+        let mut sent = 0;
+        for _ in 0..100 {
+            let piece = vec![b'.'; 1000];
+            sent += piece.len() as u64;
+            terminal.tx.send(Input::Output(piece)).unwrap();
+        }
+        let marker = b"\r\nall parsed".to_vec();
+        sent += marker.len() as u64;
+        terminal.tx.send(Input::Output(marker)).unwrap();
+        let started = Instant::now();
+        let mut acked = 0;
+        while acked < sent {
+            assert!(started.elapsed() < Duration::from_secs(20), "确认了 {acked} / {sent}");
+            std::thread::sleep(Duration::from_millis(20));
+            acked += shell_rx.acked_for_tests();
+        }
+        assert_eq!(acked, sent);
+        assert!(terminal.shared.frame.lock().unwrap().rows.iter().any(|row| row.text().contains("all parsed")));
+        let _ = terminal.tx.send(Input::Shutdown);
+    }
+
+    /// 样式缓存：撞在同一格的样式号互相挤掉、不会拿错；换一行后以前的都不算。
+    #[test]
+    fn the_style_cache_never_answers_for_another_style() {
+        let styled = |r| Styled { fg: Rgb { r, g: 0, b: 0 }, ..Styled::default() };
+        let mut cache = StyleCache::default();
+        cache.next_row();
+        assert_eq!(cache.get(1), None);
+        cache.put(1, styled(1));
+        assert_eq!(cache.get(1), Some(styled(1)));
+        let colliding = 1 + StyleCache::SLOTS as u16;
+        assert_eq!(cache.get(colliding), None, "同一格里放的是别的样式号");
+        cache.put(colliding, styled(2));
+        assert_eq!(cache.get(1), None, "被挤掉了，要重新问");
+        assert_eq!(cache.get(colliding), Some(styled(2)));
+        cache.next_row();
+        assert_eq!(cache.get(colliding), None, "样式号只在一行里算数");
+    }
+
+    /// `raw_cell` 里写死的格子位布局和 libghostty 自己的类型清单一致。
+    #[test]
+    fn raw_cell_layout_matches_libghostty() {
+        // SAFETY: libghostty 返回一个一直有效、以 NUL 结尾的静态字符串
+        let json = unsafe { std::ffi::CStr::from_ptr(libghostty_vt::ffi::ghostty_type_json()) };
+        let types: serde_json::Value = serde_json::from_str(json.to_str().unwrap()).unwrap();
+        let types = &types["types"];
+        let cell = &types["GhosttyCell"];
+        assert_eq!((cell["kind"].as_str(), cell["underlying"].as_str()), (Some("packed"), Some("u64")));
+        let field = |field: &serde_json::Value| {
+            let n = |key: &str| field[key].as_u64().unwrap_or_else(|| panic!("{field}")) as u32;
+            (n("lsb"), n("width"))
+        };
+        let bits = &cell["bits"];
+        assert_eq!(field(&bits["content_tag"]), raw_cell::CONTENT_TAG);
+        assert_eq!(field(&bits["style_id"]), raw_cell::STYLE_ID);
+        assert_eq!(field(&bits["wide"]), raw_cell::WIDE);
+        let content = &bits["content"];
+        let content_lsb = field(content).0;
+        let arm = |arm: &str, name: &str| {
+            let (lsb, width) = field(&content["arms"][arm]["bits"][name]);
+            (content_lsb + lsb, width)
+        };
+        assert_eq!(arm("CODEPOINT", "codepoint"), raw_cell::CODEPOINT);
+        assert_eq!(arm("CODEPOINT_GRAPHEME", "codepoint"), raw_cell::CODEPOINT);
+        assert_eq!(arm("BG_COLOR_PALETTE", "index"), raw_cell::PALETTE_INDEX);
+        assert_eq!(arm("BG_COLOR_RGB", "r"), raw_cell::RED);
+        assert_eq!(arm("BG_COLOR_RGB", "g"), raw_cell::GREEN);
+        assert_eq!(arm("BG_COLOR_RGB", "b"), raw_cell::BLUE);
+        let value = |ty: &str, name: &str| types[ty]["values"][name].as_u64().unwrap_or_else(|| panic!("{ty}.{name}"));
+        assert_eq!(value("GhosttyCellContentTag", "CODEPOINT"), raw_cell::TAG_CODEPOINT);
+        assert_eq!(value("GhosttyCellContentTag", "CODEPOINT_GRAPHEME"), raw_cell::TAG_GRAPHEME);
+        assert_eq!(value("GhosttyCellContentTag", "BG_COLOR_PALETTE"), raw_cell::TAG_BG_PALETTE);
+        assert_eq!(value("GhosttyCellContentTag", "BG_COLOR_RGB"), raw_cell::TAG_BG_RGB);
+        assert_eq!(value("GhosttyCellWide", "WIDE"), raw_cell::WIDE_WIDE);
+        assert_eq!(value("GhosttyCellWide", "SPACER_TAIL"), raw_cell::WIDE_SPACER_TAIL);
+        assert_eq!(value("GhosttyCellWide", "SPACER_HEAD"), raw_cell::WIDE_SPACER_HEAD);
     }
 
     /// 回滚历史到了上限、最早的一页整页丢掉时，选区整个落在丢掉的行里：选的字已经没了，选区清掉（不高亮、复制什么都不给）。

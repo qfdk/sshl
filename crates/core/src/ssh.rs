@@ -77,6 +77,18 @@ impl ShellReceiver {
     pub(crate) fn blocking_recv(&mut self) -> Option<Outbound> {
         self.0.blocking_recv()
     }
+
+    /// 测试用：终端线程到现在为止一共确认了多少字节（别的消息顺带丢掉）。
+    #[cfg(feature = "test-support")]
+    pub fn acked_for_tests(&mut self) -> u64 {
+        let mut acked = 0;
+        while let Ok(message) = self.0.try_recv() {
+            if let Outbound::Ack(bytes) = message {
+                acked += u64::from(bytes);
+            }
+        }
+        acked
+    }
 }
 
 pub fn shell_channel() -> (ShellHandle, ShellReceiver) {
