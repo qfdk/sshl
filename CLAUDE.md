@@ -14,7 +14,7 @@ Cargo.toml            workspace（版本号在 [workspace.package]）
 rust-toolchain.toml   Rust 1.100.0（只在本仓库固定）
 crates/core/          sshl-core：SSH / SFTP / 存储后端，不依赖界面框架
 crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件管理、对话框）
-  src/terminal/       终端：engine.rs（终端线程）、frame.rs（帧快照）、view.rs（绘制 + 输入法）、keys.rs
+  src/terminal/       终端：engine.rs（终端线程）、frame.rs（帧快照）、view.rs（绘制 + 输入法）、glyphs.rs（字形缓存）、keys.rs
   src/files/          文件管理（本地 / 远程两栏、传输、跟随终端用户）：view.rs 只放状态和整体布局，做法按功能分在 view/ 下
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
@@ -75,7 +75,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 - **终端线程模型**：libghostty-vt 的类型都是 `!Send`，每个会话一个终端线程独占它（`terminal/engine.rs`）。
   SSH 输出、键鼠、改尺寸都以 `Input` 消息进来；界面只拿 `Frame` 快照来画，行是 `Arc<Row>`，没变的行沿用。
   程序原样重写的行（Ink 每次重画整块、vim / htop 刷新整屏，libghostty 照样标脏）按内容比，一样就沿用原来那个 `Arc`；
-  整帧一样就不出新帧（`Painter::build`）。
+  整帧一样就不出新帧（`Painter::build`）。界面按 `Arc` 认出没变的行，不重画（见「终端的字按块缓存」）。
   拼一行时整行的原始格子一次拿到（`cells_raw`），字、宽度、样式号、底色直接从格子的位上读（`raw_cell`），样式在一行里第一次见到
   那个样式号才去问（`StyleCache`）；原来逐格问 libghostty，每格九次左右的 C 调用，整屏重画时占终端线程一半。格子各段的位置由
   `raw_cell_layout_matches_libghostty` 拿 libghostty 自带的类型清单（`ghostty_type_json`）逐段核对：升级 libghostty 后它失败就是格子布局变了。
@@ -172,9 +172,22 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   照搬 Ghostty `box.zig` 的 `linesChar`，它的块会互相叠（它画在遮罩上不要紧），这里先合成设备像素的遮罩再切成互不重叠的矩形（`disjoint`，有测试逐像素查），
   按（臂, 格宽, 格高, 线宽）缓存。圆角是一条直线 + 四分之一圆 + 直线的描边，两头对准隔壁格子直线的中心。
   线宽同 Ghostty：细线 = 0.05 em（字体建议的下划线粗细）向上取整到设备像素，粗线两倍，双线是两条细线、中间隔一条细线宽。斜线（╱ ╲ ╳）还是字体画的。
-  字按格子摆：同样式的相邻格子一起排版，再把每个字放回自己那一格的左边上、整段宽改成格数 × 格宽（`view.rs` 的 `snap_to_cells`）。
+  字按格子摆：每个字（按粗体 / 斜体）只排一次版、记下字形，之后每帧直接画在自己那一格的左边上（`terminal/glyphs.rs` 的 `GlyphCache`，
+  `Window::paint_glyph`）：终端一格一个字、连字关着，一个字单独排和放在一段里排出来的字形一样，字体回退也是 CoreText 按这个字选的。
+  一格里好几个码点的（组合字符、emoji 修饰）整格排一次，也缓存。要看上下文才排得对的字（组合附加符号、阿拉伯文、天城文…，`glyphs::needs_context`）
+  照旧同样式的一段一起排，再把每个字放回自己那一格、整段宽改成格数 × 格宽（`view.rs` 的 `snap_to_cells`）。下划线、删除线按格子画成整段
+  （`strokes`，中文这类宽字底下是连着的两格，同 Ghostty；原来只画在前一格下面，字之间断开）。
   别换回 GPUI 的 force_width：它只把偏出格子 1px 以上的字拉回去，格宽按设备像素取整后和字宽差一点（2 倍屏 16px：9.5 对 9.6），
   一段里前十来个字跟着段首偏零点几 px；选区、搜索高亮改了颜色就在别处分段，拖着选字时字左右跳（用户 2026-12-05 报过，有测试盯着）。
+- **终端的字按块缓存**（`view.rs` 的 `TextBand`）：屏幕上的字每 4 行（`BAND_ROWS`）一块，每块是一个 GPUI 缓存视图（`Entity::cached`）。
+  帧换了 `sync_bands` 把行分给各块：块里的行（`Arc` 先比指针）和落在这块里的搜索高亮都没变就不通知它，GPUI 照抄它上一帧画的东西，
+  不重新排字、画字形。Claude Code 转圈、打字回显只重画变了的那一块（实测每帧只变一行的转圈 600 帧、侧栏收起：主线程 2.1s → 0.85s，连同字形缓存）。
+  字体、字号、格子尺寸变了（块的 `metrics` / `family`）、窗口整个刷新（改设置时 `refresh_windows`、窗口激活）时整块重画。
+  画的顺序：底色（终端元素自己画，不缓存）→ 各块的字 → ⌘ 悬停链接的下划线、光标、输入法组字（后画的盖在上面）。
+  格子尺寸也不是每帧量（`TerminalView::family`），字体、字号、缩放变了才重量。
+  缓存视图里不要放带无障碍角色（`role`）的元素：GPUI（gpui-pre 0.3.12，0.3.14 也一样）照抄缓存视图时不重放它里面的无障碍节点，
+  而无障碍树每帧整棵重建，照抄的那一帧这些节点就从树上没了（`shortcuts.py`、听写工具、VoiceOver 都读这棵树）。字块里没有带角色的元素。
+  所以侧栏、顶栏不能照这样缓存——它们每帧跟着终端重建，侧栏展开时每帧约 1ms 主线程，是现在终端动画时剩下的大头。
 - **终端配色**（设置 →「终端」页的「配色」，`settings.terminal_theme` 存主题 id，默认 `carbonfox`）：内置主题在 `theme.rs` 的 `term::THEMES`
   （`term::Theme`：底色、前景、光标、选区底 / 字、16 色；`term::find` 查不到退回默认，存的 id 不改写）。默认的 Carbonfox 就是原来写死的那套
   （用户 Ghostty 配置），颜色一个都不能变（有测试盯着）。其他主题的颜色取自官方配置，出处写在每套上面；只有两处为了看得清偏离官方：

@@ -10,11 +10,11 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use gpui::{
-    AccessibleAction, App, BorderStyle, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, DispatchPhase, Element, ElementId, ElementInputHandler,
-    DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    AccessibleAction, AnyElement, App, AppContext, AvailableSpace, BorderStyle, BorrowAppContext, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, DispatchPhase, Element, ElementId, ElementInputHandler,
+    DragMoveEvent, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, LineLayout, ModifiersChangedEvent, MouseButton, PathBuilder,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, ScrollEvent, ShapedLine, ShapedRun, SharedString,
-    Role, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WindowTextSystem, actions, div,
+    Role, StatefulInteractiveElement, StrikethroughStyle, Style, StyleRefinement, Styled, Subscription, Task, TextAlign, TextRun, TextStyleRefinement, UTF16Selection, UnderlineStyle, Window, WindowTextSystem, actions, div,
     fill, font, point, prelude::FluentBuilder, px, quad, relative, size,
 };
 use gpui_base::input::{Input as TextInput, InputEvent, InputState};
@@ -27,7 +27,8 @@ use sshl_core::ssh::{self, ConnectionDetails, ShellHandle, TerminalSink};
 use super::blocks::{self, Block};
 use super::box_drawing::{self, BoxChar};
 use super::engine::{self, GridSize, Input, MouseAction, MouseInput, TerminalHandle};
-use super::frame::{Frame, Link, LinkClick, MatchSpan, Rgb, SearchInfo, flags, link_at, link_click, openable};
+use super::frame::{Cell, Frame, Link, LinkClick, MatchSpan, Rgb, Row, SearchInfo, flags, link_at, link_click, openable};
+use super::glyphs::{self, Fonts, GlyphCache, Shaped};
 use super::keys;
 use super::local_path;
 use crate::assets::Icon;
@@ -265,6 +266,8 @@ pub struct TerminalView {
     /// 网格左上角在窗口里的位置（上一帧），鼠标坐标据此换算。
     grid_origin: Point<Pixels>,
     metrics: Option<Metrics>,
+    /// `metrics` 量的是哪个字体（设置里的字体名）。字体、字号、缩放都没变就不重量：每帧量要查字体、量字宽。
+    family: SharedString,
     blink_on: bool,
     blink_reset: Instant,
     /// 上次渲染时终端有没有焦点（窗口在前台）。没焦点时光标画成不闪的细线，闪烁定时器不用再触发重绘。
@@ -291,6 +294,8 @@ pub struct TerminalView {
     drag_button: Option<MouseButton>,
     /// 终端线程现在用的配色。
     theme: &'static Theme,
+    /// 屏幕上的字，`BAND_ROWS` 行一块（`TextBand`）；帧换了由 `sync_bands` 分下去。
+    bands: Vec<Entity<TextBand>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -342,6 +347,7 @@ impl TerminalView {
                             view.show_cursor();
                         }
                         view.frame = frame;
+                        view.sync_bands(cx);
                         // 内容滚动了，链接可能不在原处
                         if view.hover_link.is_some() {
                             view.update_hover_link(cx);
@@ -461,6 +467,7 @@ impl TerminalView {
             grid,
             grid_origin: Point::default(),
             metrics: None,
+            family: SharedString::default(),
             blink_on: true,
             blink_reset: Instant::now(),
             focused: false,
@@ -477,9 +484,32 @@ impl TerminalView {
             link_press: None,
             drag_button: None,
             theme,
+            bands: Vec::new(),
             _tasks: vec![events_task, blink_task],
         };
         (view, shell_rx)
+    }
+
+    /// 帧换了：每块字（`TextBand`，`BAND_ROWS` 行）换上自己那几行和搜索高亮，真变了的才通知它重画。
+    fn sync_bands(&mut self, cx: &mut Context<Self>) {
+        let frame = self.frame.clone();
+        let spans: &[MatchSpan] = frame.search.as_ref().map_or(&[], |search| &search.spans);
+        self.bands.truncate(frame.rows.len().div_ceil(BAND_ROWS));
+        for (index, rows) in frame.rows.chunks(BAND_ROWS).enumerate() {
+            let spans = band_spans(spans, index * BAND_ROWS, rows.len());
+            match self.bands.get(index) {
+                Some(band) => band.update(cx, |band, cx| {
+                    if band.set(rows, spans) {
+                        cx.notify();
+                    }
+                }),
+                None => {
+                    let mut band = TextBand::default();
+                    band.set(rows, spans);
+                    self.bands.push(cx.new(|_| band));
+                }
+            }
+        }
     }
 
     /// 发起连接（首次 / 重连），结果更新状态并通知工作区。
@@ -1054,10 +1084,15 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let metrics = Metrics::measure(window, cx);
-        if self.metrics.as_ref() != Some(&metrics) {
-            self.metrics = Some(metrics.clone());
+        let settings = crate::settings::get(cx);
+        let scale = window.scale_factor();
+        let measured = self.metrics.as_ref().is_some_and(|m| m.scale == scale && m.font_size == px(settings.font_size))
+            && *self.family == *settings.font_family;
+        if !measured {
+            self.metrics = Some(Metrics::measure(window, cx));
+            self.family = settings.font_family.clone().into();
         }
+        let metrics = self.metrics.clone().expect("刚量过");
         let focused = self.focus.is_focused(window) && window.is_window_active();
         self.focused = focused;
         let connected = matches!(self.status, Status::Connected { .. });
@@ -1143,10 +1178,12 @@ impl Render for TerminalView {
                 frame: self.frame.clone(),
                 background: self.theme.background,
                 metrics,
+                family: self.family.clone(),
                 focused,
                 cursor_on: self.blink_on || !focused,
                 marked: self.marked.clone(),
                 link: self.hover_link.clone(),
+                bands: self.bands.clone(),
             })
             .when(self.drop_hover, |d| d.child(drop_hint()));
         div().relative().size_full().child(terminal).when(self.search_open, |d| d.child(self.search_bar(cx)))
@@ -1290,11 +1327,13 @@ struct TerminalElement {
     /// 配色的底色：终端线程还没出第一帧时铺它。
     background: Rgb,
     metrics: Metrics,
+    family: SharedString,
     focused: bool,
     cursor_on: bool,
     marked: Option<String>,
     /// 按住 ⌘ 时鼠标下的网址：每段格子底下画下划线。
     link: Option<Link>,
+    bands: Vec<Entity<TextBand>>,
 }
 
 impl IntoElement for TerminalElement {
@@ -1307,8 +1346,8 @@ impl IntoElement for TerminalElement {
 
 impl Element for TerminalElement {
     type RequestLayoutState = ();
-    /// 卡片（铺满整块区域）、网格左上角，和看鼠标在不在终端上用的 hitbox（拖出终端时用）。
-    type PrepaintState = (Bounds<Pixels>, Point<Pixels>, Hitbox);
+    /// 卡片（铺满整块区域）、网格左上角、看鼠标在不在终端上用的 hitbox（拖出终端时用），和排好的几块字（`TextBand`）。
+    type PrepaintState = (Bounds<Pixels>, Point<Pixels>, Hitbox, Vec<AnyElement>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1325,7 +1364,7 @@ impl Element for TerminalElement {
         (window.request_layout(style, [], cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> (Bounds<Pixels>, Point<Pixels>, Hitbox) {
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Self::PrepaintState {
         let grid = self.metrics.grid(bounds.size);
         let m = &self.metrics;
         // 卡片铺满（同 Ghostty），四边 4px 内边距。排不下一整行的余量全放在上面：最后一行（nvim 状态栏）下面正好只有 4px。
@@ -1337,11 +1376,33 @@ impl Element for TerminalElement {
                 px(grid_offset(f32::from(bounds.size.height), grid.rows, f32::from(m.line_height), m.scale, 1.)),
             );
         self.view.update(cx, |view, _| view.resize(grid, origin));
-        (bounds, origin, window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        // 字：每块的边界正好框住它那几行，位置、格子大小变了边界跟着变，GPUI 的缓存自然作废；
+        // 字体、字号放进缓存键里的文字样式（改字体格子大小不一定变）
+        let family = self.family.clone();
+        let key = TextStyleRefinement { font_family: Some(family.clone()), font_size: Some(m.font_size.into()), ..Default::default() };
+        let width = m.cell_width * f32::from(self.frame.cols);
+        let mut bands = Vec::with_capacity(self.bands.len());
+        for (index, rows) in self.frame.rows.chunks(BAND_ROWS).enumerate() {
+            let Some(band) = self.bands.get(index) else { break };
+            band.update(cx, |band, _| {
+                if band.metrics.as_ref() != Some(m) || band.family != family {
+                    band.metrics = Some(m.clone());
+                    band.family = family.clone();
+                }
+            });
+            let at = point(origin.x, origin.y + m.line_height * (index * BAND_ROWS) as f32);
+            let space = size(AvailableSpace::Definite(width), AvailableSpace::Definite(m.line_height * rows.len() as f32));
+            let mut element = band.clone().cached(StyleRefinement::default().size_full()).into_any_element();
+            window.with_text_style(Some(key.clone()), |window| element.prepaint_as_root(at, space, window, cx));
+            bands.push(element);
+        }
+        (bounds, origin, hitbox, bands)
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), state: &mut (Bounds<Pixels>, Point<Pixels>, Hitbox), window: &mut Window, cx: &mut App) {
-        let (card, origin, ref hitbox) = *state;
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), state: &mut Self::PrepaintState, window: &mut Window, cx: &mut App) {
+        let (card, origin, ref hitbox, ref mut bands) = *state;
         // 鼠标不在终端上（拖出去了，或者在盖着它的搜索条上）时终端自己的移动、松开收不到，在这里接住。
         // 捕获阶段：鼠标下面的按钮在冒泡阶段吞掉事件也不影响
         window.on_mouse_event({
@@ -1367,236 +1428,247 @@ impl Element for TerminalElement {
         let radius = Corners::all(px(0.));
         let padding_color = if frame.rows.is_empty() { self.background } else { frame.padding };
 
-        window.paint_quad(quad(card, radius, hsla(padding_color), px(0.), gpui::transparent_black(), BorderStyle::default()));
-
         let grid_size = size(m.cell_width * frame.cols as f32, m.line_height * frame.rows.len() as f32);
         let grid = Bounds::new(origin, grid_size);
         let cell_x = |x: usize| origin.x + m.cell_width * x as f32;
         let cell_y = |y: usize| origin.y + m.line_height * y as f32;
-
-        // 内边距延伸：边缘整行有底色时铺进内边距。上边只铺固定的内边距那么高（再往上是余量，用卡片底色，
-        // 整行往上拉长看着像多了一行）；左右照旧铺到边（cursorline 之类贴边才自然）。下边那 4px 不铺最后一行的颜色，
-        // 留卡片的底色：铺下去的话 nvim 的状态栏比别的行高出一截（用户嫌多出 4px），不留又贴着窗口底边太挤
-        let ext = &frame.extension;
-        if let Some(colors) = ext.top.as_deref().filter(|colors| !colors.is_empty()) {
-            // 同色的相邻格子合成一段；两头的铺到卡片边
-            let top = origin.y - pad;
-            let mut start = 0;
-            for x in 1..=colors.len() {
-                if x < colors.len() && colors[x] == colors[start] {
-                    continue;
-                }
-                let left = if start == 0 { card.origin.x } else { cell_x(start) };
-                let right = if x == colors.len() { card.right() } else { cell_x(x) };
-                window.paint_quad(fill(Bounds::from_corners(point(left, top), point(right, top + pad)), hsla(colors[start])));
-                start = x;
-            }
-        }
-        for y in 0..frame.rows.len() {
-            let row = Bounds::from_corners(point(card.origin.x, cell_y(y)), point(origin.x, cell_y(y + 1)));
-            if let Some(Some(left)) = ext.left.get(y) {
-                window.paint_quad(fill(row, hsla(*left)));
-            }
-            if let Some(Some(right)) = ext.right.get(y) {
-                let b = Bounds::from_corners(point(grid.right(), cell_y(y)), point(card.right(), cell_y(y + 1)));
-                window.paint_quad(fill(b, hsla(*right)));
-            }
-        }
-
-        // 网格底色：卡片取的是边缘色，默认底色的格子要单独铺回终端默认底色
-        if padding_color != frame.background {
-            window.paint_quad(fill(grid, hsla(frame.background)));
-        }
-        for (y, row) in frame.rows.iter().enumerate() {
-            let mut x = 0;
-            while x < row.cells.len() {
-                let Some(bg) = row.cells[x].bg else {
-                    x += 1;
-                    continue;
-                };
-                let start = x;
-                while x < row.cells.len() && row.cells[x].bg == Some(bg) {
-                    x += 1;
-                }
-                let b = Bounds::from_corners(point(cell_x(start), cell_y(y)), point(cell_x(x), cell_y(y + 1)));
-                window.paint_quad(fill(b, hsla(bg)));
-            }
-        }
-
-        // 搜索匹配：盖在格子底色上面，字改成黑的
         let spans: &[MatchSpan] = frame.search.as_ref().map_or(&[], |search| &search.spans);
-        for span in spans {
-            let y = usize::from(span.y);
-            let b = Bounds::from_corners(point(cell_x(span.start.into()), cell_y(y)), point(cell_x(span.end.into()), cell_y(y + 1)));
-            let color = if span.selected { theme::term::SEARCH_SELECTED_BG } else { theme::term::SEARCH_BG };
-            window.paint_quad(fill(b, hsla(color)));
-        }
 
-        // 文字：同样式的相邻格子合成一段，按格宽强制排版，回退字体也对齐网格
-        let fonts = Fonts::new(&crate::settings::get(cx).font_family);
-        let mut span_at = 0;
-        for (y, row) in frame.rows.iter().enumerate() {
-            // 这一行的匹配（spans 按行、列排好）
-            let from = span_at;
-            while span_at < spans.len() && usize::from(spans[span_at].y) <= y {
-                span_at += 1;
-            }
-            let row_spans = &spans[from..span_at];
-            let cells = &row.cells;
-            let mut x = 0;
-            while x < cells.len() {
-                let cell = &cells[x];
-                let decorated = cell.flags & (flags::UNDERLINE | flags::STRIKE) != 0;
-                if cell.has(flags::SPACER) || cell.has(flags::INVISIBLE) || (cell.ch == ' ' && cell.extra.is_none() && !decorated) {
-                    x += 1;
-                    continue;
+        // 底色（卡片、内边距延伸、格子底色、搜索高亮）都放在一个绘制层里，字放在它上面的另一层：层里的图元共用层的先后，
+        // 不用每块底色、每段字都去和已经画了的图元比重叠（GPUI 的 BoundsTree；整屏重画时几千段，原来占了主线程两成多）。
+        // 同一层里同类图元按画的先后叠（后画的在上面），和原来一块块画的结果一样
+        window.paint_layer(card, |window| {
+            window.paint_quad(quad(card, radius, hsla(padding_color), px(0.), gpui::transparent_black(), BorderStyle::default()));
+
+            // 内边距延伸：边缘整行有底色时铺进内边距。上边只铺固定的内边距那么高（再往上是余量，用卡片底色，
+            // 整行往上拉长看着像多了一行）；左右照旧铺到边（cursorline 之类贴边才自然）。下边那 4px 不铺最后一行的颜色，
+            // 留卡片的底色：铺下去的话 nvim 的状态栏比别的行高出一截（用户嫌多出 4px），不留又贴着窗口底边太挤
+            let ext = &frame.extension;
+            if let Some(colors) = ext.top.as_deref().filter(|colors| !colors.is_empty()) {
+                // 同色的相邻格子合成一段；两头的铺到卡片边
+                let top = origin.y - pad;
+                let mut start = 0;
+                for x in 1..=colors.len() {
+                    if x < colors.len() && colors[x] == colors[start] {
+                        continue;
+                    }
+                    let left = if start == 0 { card.origin.x } else { cell_x(start) };
+                    let right = if x == colors.len() { card.right() } else { cell_x(x) };
+                    window.paint_quad(fill(Bounds::from_corners(point(left, top), point(right, top + pad)), hsla(colors[start])));
+                    start = x;
                 }
-                let start = x;
-                let matched = highlighted(row_spans, start);
-                // 方块字符、框线自己画（字体画的拼起来有缝、叠着的地方暗淡色亮一截）；下划线、删除线照旧交给文字排版画在上面
-                if let Some(drawn) = hand_drawn(cell) {
-                    let width = if cell.has(flags::WIDE) { 2 } else { 1 };
-                    let mut run = text_run(cell, 1, &fonts);
-                    if matched {
-                        run.color = hsla(theme::term::SEARCH_FG);
-                    }
-                    let bounds = Bounds::from_corners(point(cell_x(start), cell_y(y)), point(cell_x(start + width), cell_y(y + 1)));
-                    paint_hand_drawn(window, drawn, bounds, run.color, m);
-                    if decorated {
-                        let line = window.text_system().shape_line(" ".into(), m.font_size, &[run], Some(bounds.size.width));
-                        let _ = line.paint(bounds.origin, m.line_height, TextAlign::Left, None, window, cx);
-                    }
-                    x += 1;
-                    continue;
-                }
-                let line = if cell.has(flags::WIDE) || cell.extra.is_some() {
-                    let mut text = cell.ch.to_string();
-                    if let Some(extra) = &cell.extra {
-                        text.push_str(extra);
-                    }
-                    x += 1;
-                    let mut run = text_run(cell, text.len(), &fonts);
-                    if matched {
-                        run.color = hsla(theme::term::SEARCH_FG);
-                    }
-                    let force_width = if cell.has(flags::WIDE) { m.cell_width * 2. } else { m.cell_width };
-                    window.text_system().shape_line(SharedString::from(text), m.font_size, &[run], Some(force_width))
-                } else {
-                    shape_batch(window.text_system(), cells, &mut x, row_spans, &fonts, m)
-                };
-                let _ = line.paint(point(cell_x(start), cell_y(y)), m.line_height, TextAlign::Left, None, window, cx);
             }
+            for y in 0..frame.rows.len() {
+                let row = Bounds::from_corners(point(card.origin.x, cell_y(y)), point(origin.x, cell_y(y + 1)));
+                if let Some(Some(left)) = ext.left.get(y) {
+                    window.paint_quad(fill(row, hsla(*left)));
+                }
+                if let Some(Some(right)) = ext.right.get(y) {
+                    let b = Bounds::from_corners(point(grid.right(), cell_y(y)), point(card.right(), cell_y(y + 1)));
+                    window.paint_quad(fill(b, hsla(*right)));
+                }
+            }
+
+            // 网格底色：卡片取的是边缘色，默认底色的格子要单独铺回终端默认底色
+            if padding_color != frame.background {
+                window.paint_quad(fill(grid, hsla(frame.background)));
+            }
+            for (y, row) in frame.rows.iter().enumerate() {
+                let mut x = 0;
+                while x < row.cells.len() {
+                    let Some(bg) = row.cells[x].bg else {
+                        x += 1;
+                        continue;
+                    };
+                    let start = x;
+                    while x < row.cells.len() && row.cells[x].bg == Some(bg) {
+                        x += 1;
+                    }
+                    let b = Bounds::from_corners(point(cell_x(start), cell_y(y)), point(cell_x(x), cell_y(y + 1)));
+                    window.paint_quad(fill(b, hsla(bg)));
+                }
+            }
+
+            // 搜索匹配：盖在格子底色上面，字改成黑的
+            for span in spans {
+                let y = usize::from(span.y);
+                let b = Bounds::from_corners(point(cell_x(span.start.into()), cell_y(y)), point(cell_x(span.end.into()), cell_y(y + 1)));
+                let color = if span.selected { theme::term::SEARCH_SELECTED_BG } else { theme::term::SEARCH_BG };
+                window.paint_quad(fill(b, hsla(color)));
+            }
+        });
+
+        // 字（每块自己画，没变的块照抄上一帧的），在底色上面、光标下面
+        for band in bands {
+            band.paint(window, cx);
         }
 
-        // ⌘ 悬停的链接：每段格子底边画 1px 的线，颜色同那段第一格的字
-        for span in self.link.iter().flat_map(|link| &link.spans) {
-            let y = usize::from(span.y);
-            let Some(cell) = frame.rows.get(y).and_then(|row| row.cells.get(usize::from(span.start))) else { continue };
-            let bottom = cell_y(y + 1);
-            let b = Bounds::from_corners(point(cell_x(span.start.into()), bottom - px(1.)), point(cell_x(span.end.into()), bottom));
-            window.paint_quad(fill(b, hsla(cell.fg)));
-        }
+        let family = self.family.clone();
+        cx.update_default_global::<GlyphCache, _>(|cache, cx| {
+            cache.prepare(&family, m.font_size, m.cell_width);
 
-        // 光标：程序藏起来的不画，但输入法组字照样画在它的位置上
-        if let Some(cursor) = frame.cursor {
-            let (cx0, cy0) = (cell_x(usize::from(cursor.x)), cell_y(usize::from(cursor.y)));
-            let wide = frame
-                .rows
-                .get(usize::from(cursor.y))
-                .and_then(|row| row.cells.get(usize::from(cursor.x)))
-                .is_some_and(|cell| cell.has(flags::WIDE));
-            let width = if wide { m.cell_width * 2. } else { m.cell_width };
-            let cell_bounds = Bounds::new(point(cx0, cy0), size(width, m.line_height));
-            let color = hsla(cursor.color);
-            if !cursor.visible {
-                // 藏起来了：不画
-            } else if !self.focused {
-                window.paint_quad(fill(Bounds::new(point(cx0, cy0), size(px(1.), m.line_height)), color));
-            } else if self.cursor_on || !cursor.blinking {
-                use super::frame::CursorShape;
-                match cursor.shape {
-                    CursorShape::Bar => window.paint_quad(fill(Bounds::new(point(cx0, cy0), size(px(1.), m.line_height)), color)),
-                    CursorShape::Underline => window.paint_quad(fill(
-                        Bounds::new(point(cx0, cy0 + m.line_height - px(2.)), size(width, px(2.))),
-                        color,
-                    )),
-                    CursorShape::BlockHollow => window.paint_quad(quad(cell_bounds, px(0.), gpui::transparent_black(), px(1.), color, BorderStyle::default())),
-                    CursorShape::Block => {
-                        window.paint_quad(fill(cell_bounds, color));
-                        if let Some(cell) = frame.rows.get(usize::from(cursor.y)).and_then(|row| row.cells.get(usize::from(cursor.x)))
-                            && (cell.ch != ' ' || cell.extra.is_some()) {
+            // ⌘ 悬停的链接：每段格子底边画 1px 的线，颜色同那段第一格的字
+            for span in self.link.iter().flat_map(|link| &link.spans) {
+                let y = usize::from(span.y);
+                let Some(cell) = frame.rows.get(y).and_then(|row| row.cells.get(usize::from(span.start))) else { continue };
+                let bottom = cell_y(y + 1);
+                let b = Bounds::from_corners(point(cell_x(span.start.into()), bottom - px(1.)), point(cell_x(span.end.into()), bottom));
+                window.paint_quad(fill(b, hsla(cell.fg)));
+            }
+
+            // 光标：程序藏起来的不画，但输入法组字照样画在它的位置上。画在字那一层外面：盖在字上（方块光标里的字再盖在光标上）
+            if let Some(cursor) = frame.cursor {
+                let (cx0, cy0) = (cell_x(usize::from(cursor.x)), cell_y(usize::from(cursor.y)));
+                let cell = frame.rows.get(usize::from(cursor.y)).and_then(|row| row.cells.get(usize::from(cursor.x)));
+                let wide = cell.is_some_and(|cell| cell.has(flags::WIDE));
+                let width = if wide { m.cell_width * 2. } else { m.cell_width };
+                let cell_bounds = Bounds::new(point(cx0, cy0), size(width, m.line_height));
+                let color = hsla(cursor.color);
+                if !cursor.visible {
+                    // 藏起来了：不画
+                } else if !self.focused {
+                    window.paint_quad(fill(Bounds::new(point(cx0, cy0), size(px(1.), m.line_height)), color));
+                } else if self.cursor_on || !cursor.blinking {
+                    use super::frame::CursorShape;
+                    match cursor.shape {
+                        CursorShape::Bar => window.paint_quad(fill(Bounds::new(point(cx0, cy0), size(px(1.), m.line_height)), color)),
+                        CursorShape::Underline => window.paint_quad(fill(
+                            Bounds::new(point(cx0, cy0 + m.line_height - px(2.)), size(width, px(2.))),
+                            color,
+                        )),
+                        CursorShape::BlockHollow => window.paint_quad(quad(cell_bounds, px(0.), gpui::transparent_black(), px(1.), color, BorderStyle::default())),
+                        CursorShape::Block => {
+                            window.paint_quad(fill(cell_bounds, color));
+                            if let Some(cell) = cell.filter(|cell| cell.ch != ' ' || cell.extra.is_some()) {
+                                let text_color = hsla(cursor.text_color);
                                 if let Some(drawn) = hand_drawn(cell) {
-                                    paint_hand_drawn(window, drawn, cell_bounds, hsla(cursor.text_color), m);
+                                    paint_hand_drawn(window, drawn, cell_bounds, text_color, m);
+                                } else if let Some(shaped) = cache.cell(window.text_system(), cell) {
+                                    paint_shaped(window, shaped, point(cx0, cy0), text_color, m);
                                 } else {
-                                    let mut text = cell.ch.to_string();
-                                    if let Some(extra) = &cell.extra {
-                                        text.push_str(extra);
-                                    }
-                                    let mut run = text_run(cell, text.len(), &fonts);
-                                    run.color = hsla(cursor.text_color);
-                                    let line = window.text_system().shape_line(text.into(), m.font_size, &[run], Some(width));
+                                    let mut x = 0;
+                                    let line = shape_context_run(window.text_system(), std::slice::from_ref(cell), &mut x, &[], cache.fonts(), m, text_color);
                                     let _ = line.paint(point(cx0, cy0), m.line_height, TextAlign::Left, None, window, cx);
                                 }
+                                // 下划线、删除线再画一遍在光标上面（颜色同原来：格子自己的字色）
+                                paint_strokes(window, cache, std::slice::from_ref(cell), cy0, m, &|x| cx0 + m.cell_width * x as f32);
                             }
+                        }
                     }
                 }
-            }
 
-            // 输入法组字：画在光标处，带下划线；用终端的默认前景 / 底色（跟着配色，程序用 OSC 10 / 11 改过就是改后的）
-            if let Some(marked) = self.marked.as_ref().filter(|text| visible_composition(text)) {
-                let run = TextRun {
-                    len: marked.len(),
-                    font: fonts.regular.clone(),
-                    color: hsla(frame.foreground),
-                    background_color: Some(hsla(frame.background)),
-                    underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(marked.clone().into(), m.font_size, &[run], None);
-                let _ = line.paint(point(cx0, cy0), m.line_height, TextAlign::Left, None, window, cx);
+                // 输入法组字：画在光标处，带下划线；用终端的默认前景 / 底色（跟着配色，程序用 OSC 10 / 11 改过就是改后的）
+                if let Some(marked) = self.marked.as_ref().filter(|text| visible_composition(text)) {
+                    let run = TextRun {
+                        len: marked.len(),
+                        font: cache.fonts().regular.clone(),
+                        color: hsla(frame.foreground),
+                        background_color: Some(hsla(frame.background)),
+                        underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(marked.clone().into(), m.font_size, &[run], None);
+                    let _ = line.paint(point(cx0, cy0), m.line_height, TextAlign::Left, None, window, cx);
+                }
             }
-        }
+        });
 
         let focus = self.view.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
     }
 }
 
-struct Fonts {
-    regular: Font,
-    bold: Font,
-    italic: Font,
-    bold_italic: Font,
+/// 每块字（`TextBand`）几行。块小，一帧只变一行时重画的就少；块多，每块的固定开销（GPUI 一个视图的排版、复用）就多。
+const BAND_ROWS: usize = 4;
+
+/// 屏幕上连着的几行字（`BAND_ROWS` 行一块），单独一个视图：GPUI 把它上一帧画出来的东西原样留着（`Entity::cached`），
+/// 这几行的内容和搜索高亮没变就不重画，只把上一帧的图元照抄一遍。整屏是字、一帧只变几行时（Claude Code 转圈、敲字回显、
+/// 光标闪烁）别的行不用再一个字一个字地画：每个字的 `paint_glyph` 要查两次缓存、上两次锁。
+/// 底色、光标、链接下划线、输入法组字不在这里，`TerminalElement` 每帧照画（底色在字下面，其余在字上面）。
+/// 缓存什么时候作废：行、搜索高亮变了由 `TerminalView::sync_bands` 通知；位置、格子大小变了（改尺寸、缩放）这一块的边界跟着变；
+/// 字体、字号在缓存键的文字样式里（`TerminalElement::prepaint`）；换了缩放比例的屏幕 GPUI 自己整个重画。
+#[derive(Default)]
+struct TextBand {
+    rows: Vec<Arc<Row>>,
+    /// 落在这几行里的搜索匹配，`y` 从这一块的第一行算起。
+    spans: Vec<MatchSpan>,
+    /// 格子大小和字体：`TerminalElement::prepaint` 在这一块排版之前填上这一帧的。
+    metrics: Option<Metrics>,
+    family: SharedString,
 }
 
-impl Fonts {
-    fn new(family: &str) -> Self {
-        // 连字关掉：`===`、`->` 一格一个字（同 Ghostty 的 `font-feature = -calt` / `-liga`）
-        let features = FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]));
-        // 字体里没有的字依次在这几个里找，再往后才是系统按语言给的回退列表。那份列表前面是苹方、冬青黑体：
-        // 中文字体里的符号是全角的（▱ 一个 em 宽），按格子放就叠到下一格上（Claude Code 进度条 ▰▰▱▱ 里的 ▱，用户报过）。
-        // 所以先找 Menlo：每台 Mac 都有的等宽字体，一格 0.602 em（JetBrains Mono 0.6），同 Ghostty 主字体没有的字先找等宽字体。
-        // 它没有中文和全角标点，中文照旧走苹方。
-        let fallbacks = [crate::settings::DEFAULT_FONT_FAMILY, "Apple Color Emoji", "Menlo"];
-        let regular = Font {
-            features,
-            fallbacks: Some(FontFallbacks::from_fonts(fallbacks.map(String::from).to_vec())),
-            ..font(family.to_string())
-        };
-        let bold = Font { weight: FontWeight::BOLD, ..regular.clone() };
-        let italic = Font { style: FontStyle::Italic, ..regular.clone() };
-        let bold_italic = Font { style: FontStyle::Italic, ..bold.clone() };
-        Self { regular, bold, italic, bold_italic }
+impl TextBand {
+    /// 换上新的几行和搜索匹配，返回要不要重画：行是同一个 Arc 或者内容一样、匹配也一样就不用。
+    fn set(&mut self, rows: &[Arc<Row>], spans: Vec<MatchSpan>) -> bool {
+        if self.rows[..] == *rows && self.spans == spans {
+            return false;
+        }
+        self.rows = rows.to_vec();
+        self.spans = spans;
+        true
+    }
+}
+
+impl Render for TextBand {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        BandElement { rows: self.rows.clone(), spans: self.spans.clone(), metrics: self.metrics.clone(), family: self.family.clone() }
+    }
+}
+
+/// 一块字画出来的样子：铺满这一块的边界（正好是它那几行），一层画完。
+struct BandElement {
+    rows: Vec<Arc<Row>>,
+    spans: Vec<MatchSpan>,
+    metrics: Option<Metrics>,
+    family: SharedString,
+}
+
+impl IntoElement for BandElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BandElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
     }
 
-    fn pick(&self, cell_flags: u16) -> Font {
-        match (cell_flags & flags::BOLD != 0, cell_flags & flags::ITALIC != 0) {
-            (false, false) => self.regular.clone(),
-            (true, false) => self.bold.clone(),
-            (false, true) => self.italic.clone(),
-            (true, true) => self.bold_italic.clone(),
-        }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
     }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        let Some(m) = self.metrics.as_ref() else { return };
+        let (rows, spans, family) = (&self.rows, &self.spans, &self.family);
+        cx.update_default_global::<GlyphCache, _>(|cache, cx| {
+            cache.prepare(family, m.font_size, m.cell_width);
+            window.paint_layer(bounds, |window| paint_text(window, cx, cache, rows, spans, m, bounds.origin));
+        });
+    }
+}
+
+/// 落在第 `first` 行起 `len` 行里的搜索匹配，`y` 改成从 `first` 算起。
+fn band_spans(spans: &[MatchSpan], first: usize, len: usize) -> Vec<MatchSpan> {
+    spans
+        .iter()
+        .filter(|span| (first..first + len).contains(&usize::from(span.y)))
+        .map(|span| MatchSpan { y: span.y - first as u16, ..*span })
+        .collect()
 }
 
 const STYLE_FLAGS: u16 = flags::BOLD
@@ -1608,19 +1680,161 @@ const STYLE_FLAGS: u16 = flags::BOLD
     | flags::STRIKE
     | flags::OVERLINE;
 
-fn same_style(a: &super::frame::Cell, b: &super::frame::Cell) -> bool {
+fn same_style(a: &Cell, b: &Cell) -> bool {
     a.fg == b.fg && (a.flags & STYLE_FLAGS) == (b.flags & STYLE_FLAGS)
 }
 
-/// 从 `x` 起同样式的一段格子（一格一个字；`x` 停在段后）排好版，每个字摆回自己的格子（`snap_to_cells`）。
-fn shape_batch(text_system: &WindowTextSystem, cells: &[super::frame::Cell], x: &mut usize, spans: &[MatchSpan], fonts: &Fonts, m: &Metrics) -> ShapedLine {
+/// 格子自己的字色：暗淡（SGR 2）画成半透明。下划线、删除线一直用它（搜索高亮里也是，同原来）。
+fn cell_color(cell: &Cell) -> Hsla {
+    let mut color = hsla(cell.fg);
+    if cell.has(flags::FAINT) {
+        color.a = 0.5;
+    }
+    color
+}
+
+/// 一块字（`rows` 是连着的几行，左上角在 `origin`，`spans` 的 `y` 从第一行算起），一层画完，在底色那一层上面：
+/// 每格的字按缓存好的字形直接画到自己那一格的左边上（`GlyphCache`，一个字只排一次版）；
+/// 方块、框线按格子自己画；要看上下文的字（阿拉伯文、天城文…，`glyphs::needs_context`）照旧整段排版；
+/// 下划线、删除线最后按样式相同的连续格子一条条画（`paint_strokes`）。
+fn paint_text(window: &mut Window, cx: &mut App, cache: &mut GlyphCache, rows: &[Arc<Row>], spans: &[MatchSpan], m: &Metrics, origin: Point<Pixels>) {
+    let cell_x = |x: usize| origin.x + m.cell_width * x as f32;
+    let search_fg = hsla(theme::term::SEARCH_FG);
+    // 相邻的格子多半同色：记住上一格的，不每格都换算一次
+    let mut last: Option<(Rgb, bool, Hsla)> = None;
+    let mut span_at = 0;
+    for (y, row) in rows.iter().enumerate() {
+        // 这一行的匹配（spans 按行、列排好）
+        let from = span_at;
+        while span_at < spans.len() && usize::from(spans[span_at].y) <= y {
+            span_at += 1;
+        }
+        let row_spans = &spans[from..span_at];
+        let top = origin.y + m.line_height * y as f32;
+        let cells = &row.cells;
+        let mut x = 0;
+        while x < cells.len() {
+            let cell = &cells[x];
+            if cell.flags & (flags::SPACER | flags::INVISIBLE) != 0 || (cell.ch == ' ' && cell.extra.is_none()) {
+                x += 1;
+                continue;
+            }
+            let color = if !row_spans.is_empty() && highlighted(row_spans, x) {
+                search_fg
+            } else {
+                let faint = cell.has(flags::FAINT);
+                match last {
+                    Some((fg, was_faint, color)) if fg == cell.fg && was_faint == faint => color,
+                    _ => {
+                        let color = cell_color(cell);
+                        last = Some((cell.fg, faint, color));
+                        color
+                    }
+                }
+            };
+            if let Some(drawn) = hand_drawn(cell) {
+                let width = if cell.has(flags::WIDE) { 2 } else { 1 };
+                let bounds = Bounds::from_corners(point(cell_x(x), top), point(cell_x(x + width), top + m.line_height));
+                paint_hand_drawn(window, drawn, bounds, color, m);
+                x += 1;
+                continue;
+            }
+            if let Some(shaped) = cache.cell(window.text_system(), cell) {
+                paint_shaped(window, shaped, point(cell_x(x), top), color, m);
+                x += 1;
+                continue;
+            }
+            let start = x;
+            let line = shape_context_run(window.text_system(), cells, &mut x, row_spans, cache.fonts(), m, color);
+            let _ = line.paint(point(cell_x(start), top), m.line_height, TextAlign::Left, None, window, cx);
+        }
+        paint_strokes(window, cache, cells, top, m, &cell_x);
+    }
+}
+
+/// 把缓存里一格的字形画到这一格（`cell` 是格子的左上角）。位置同 GPUI 画一行字：基线 = 行顶 + 上下留白 + 上伸。
+fn paint_shaped(window: &mut Window, shaped: &Shaped, cell: Point<Pixels>, color: Hsla, m: &Metrics) {
+    let baseline = cell.y + shaped.baseline(m.line_height);
+    for glyph in &shaped.glyphs {
+        let at = point(cell.x + glyph.x, baseline + glyph.y);
+        let _ = if glyph.emoji {
+            window.paint_emoji(at, glyph.font_id, glyph.id, m.font_size)
+        } else {
+            window.paint_glyph(at, glyph.font_id, glyph.id, m.font_size, color)
+        };
+    }
+}
+
+/// 一行里攒着的一条下划线或删除线：从第几格画到第几格、颜色、波浪线、画在多高。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stroke {
+    start: usize,
+    end: usize,
+    color: Hsla,
+    curly: bool,
+    y: Pixels,
+}
+
+/// 一行的下划线、删除线：样式一样、首尾相接的格子连成一条（宽字符占两格），先下划线后删除线。粗细、位置同 GPUI 画一行字时的
+/// （下划线 1px、在 `underline_y_offset`，删除线 1px、在上伸一半和基线的中间）。隐藏的格子不画，同字一样。
+/// `metrics`：这种字重 / 斜体的上伸、下伸。
+fn strokes(cells: &[Cell], top: Pixels, line_height: Pixels, mut metrics: impl FnMut(u16) -> (Pixels, Pixels)) -> Vec<(Stroke, bool)> {
+    let mut done = Vec::new();
+    let mut under: Option<Stroke> = None;
+    let mut strike: Option<Stroke> = None;
+    let extend = |current: &mut Option<Stroke>, next: Stroke, strikethrough: bool, done: &mut Vec<(Stroke, bool)>| match current {
+        Some(stroke) if stroke.end == next.start && stroke.color == next.color && stroke.curly == next.curly && stroke.y == next.y => {
+            stroke.end = next.end;
+        }
+        _ => {
+            if let Some(stroke) = current.replace(next) {
+                done.push((stroke, strikethrough));
+            }
+        }
+    };
+    for (x, cell) in cells.iter().enumerate() {
+        if cell.flags & (flags::UNDERLINE | flags::STRIKE) == 0 || cell.flags & (flags::SPACER | flags::INVISIBLE) != 0 {
+            continue;
+        }
+        let end = x + if cell.has(flags::WIDE) { 2 } else { 1 };
+        let color = cell_color(cell);
+        let (ascent, descent) = metrics(cell.flags);
+        if cell.has(flags::UNDERLINE) {
+            let y = top + gpui::underline_y_offset(line_height, ascent, descent);
+            extend(&mut under, Stroke { start: x, end, color, curly: cell.has(flags::UNDERLINE_CURLY), y }, false, &mut done);
+        }
+        if cell.has(flags::STRIKE) {
+            let baseline = (line_height - ascent - descent) / 2. + ascent;
+            extend(&mut strike, Stroke { start: x, end, color, curly: false, y: top + ((ascent * 0.5) + baseline) * 0.5 }, true, &mut done);
+        }
+    }
+    done.extend(under.map(|stroke| (stroke, false)));
+    done.extend(strike.map(|stroke| (stroke, true)));
+    done
+}
+
+fn paint_strokes(window: &mut Window, cache: &mut GlyphCache, cells: &[Cell], top: Pixels, m: &Metrics, cell_x: &dyn Fn(usize) -> Pixels) {
+    for (stroke, strikethrough) in strokes(cells, top, m.line_height, |cell_flags| cache.metrics(window.text_system(), cell_flags)) {
+        let origin = point(cell_x(stroke.start), stroke.y);
+        let width = cell_x(stroke.end) - origin.x;
+        if strikethrough {
+            window.paint_strikethrough(origin, width, &StrikethroughStyle { thickness: px(1.), color: Some(stroke.color) });
+        } else {
+            window.paint_underline(origin, width, &UnderlineStyle { thickness: px(1.), color: Some(stroke.color), wavy: stroke.curly });
+        }
+    }
+}
+
+/// 从 `x` 起一段要看上下文才排得对的字（`glyphs::needs_context`：同样式、一格一个；`x` 停在段后）整段排版，
+/// 每个字摆回自己的格子（`snap_to_cells`）。下划线、删除线不在这里画（`paint_strokes`）。
+fn shape_context_run(text_system: &WindowTextSystem, cells: &[Cell], x: &mut usize, spans: &[MatchSpan], fonts: &Fonts, m: &Metrics, color: Hsla) -> ShapedLine {
     let cell = &cells[*x];
     let matched = highlighted(spans, *x);
     let mut text = String::new();
     while let Some(next) = cells.get(*x) {
         if next.flags & (flags::WIDE | flags::SPACER | flags::INVISIBLE) != 0
             || next.extra.is_some()
-            || hand_drawn(next).is_some()
+            || !glyphs::needs_context(next.ch)
             || !same_style(cell, next)
             || highlighted(spans, *x) != matched
         {
@@ -1629,10 +1843,7 @@ fn shape_batch(text_system: &WindowTextSystem, cells: &[super::frame::Cell], x: 
         text.push(next.ch);
         *x += 1;
     }
-    let mut run = text_run(cell, text.len(), fonts);
-    if matched {
-        run.color = hsla(theme::term::SEARCH_FG);
-    }
+    let run = TextRun { len: text.len(), font: fonts.pick(cell.flags).clone(), color, background_color: None, underline: None, strikethrough: None };
     let mut line = text_system.shape_line(SharedString::from(text), m.font_size, &[run], None);
     snap_to_cells(&mut line, m.cell_width);
     line
@@ -1696,7 +1907,7 @@ enum HandDrawn {
     Box(BoxChar),
 }
 
-fn hand_drawn(cell: &super::frame::Cell) -> Option<HandDrawn> {
+fn hand_drawn(cell: &Cell) -> Option<HandDrawn> {
     if cell.extra.is_some() {
         return None;
     }
@@ -1743,25 +1954,6 @@ fn paint_block(window: &mut Window, block: Block, cell: Bounds<Pixels>, mut colo
     }
 }
 
-fn text_run(cell: &super::frame::Cell, len: usize, fonts: &Fonts) -> TextRun {
-    let mut color = hsla(cell.fg);
-    if cell.has(flags::FAINT) {
-        color.a = 0.5;
-    }
-    TextRun {
-        len,
-        font: fonts.pick(cell.flags),
-        color,
-        background_color: None,
-        underline: cell.has(flags::UNDERLINE).then(|| UnderlineStyle {
-            thickness: px(1.),
-            color: Some(color),
-            wavy: cell.has(flags::UNDERLINE_CURLY),
-        }),
-        strikethrough: cell.has(flags::STRIKE).then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
-    }
-}
-
 /// 粘贴前要不要先问（同 Ghostty 的 clipboard-paste-protection）：程序没开括号粘贴时，换行、回车就是按了回车，
 /// 后面的字会被一行行当成命令执行。开了括号粘贴的程序整段收下、换行不执行，不用问。
 fn paste_needs_confirmation(text: &str, bracketed: bool) -> bool {
@@ -1787,6 +1979,38 @@ mod tests {
     use super::*;
 
     gpui::actions!(terminal_test, [FocusNext]);
+
+    fn text_row(text: &str) -> Arc<Row> {
+        Arc::new(Row { cells: text.chars().map(|ch| Cell { ch, ..Cell::BLANK }).collect(), wrapped: false })
+    }
+
+    /// 一块字（`TextBand`）换上新的几行时，只有内容或搜索高亮真变了才重画：同一个 Arc、内容一样的另一个 Arc 都不算变。
+    #[test]
+    fn a_band_redraws_only_when_its_rows_or_matches_change() {
+        let rows = [text_row("ab"), text_row("cd")];
+        let mut band = TextBand::default();
+        assert!(band.set(&rows, Vec::new()), "第一次总要画");
+        assert!(!band.set(&rows, Vec::new()), "还是那几行");
+        assert!(!band.set(&[text_row("ab"), text_row("cd")], Vec::new()), "内容一样的另一份");
+        assert!(band.set(&[text_row("ab"), text_row("ce")], Vec::new()), "有一行变了");
+        let span = MatchSpan { y: 1, start: 0, end: 1, selected: false };
+        assert!(band.set(&[text_row("ab"), text_row("ce")], vec![span]), "多了一个搜索匹配");
+        assert!(!band.set(&[text_row("ab"), text_row("ce")], vec![span]));
+        assert!(band.set(&[text_row("ab"), text_row("ce")], vec![MatchSpan { selected: true, ..span }]), "选中的匹配换了");
+        assert!(band.set(&[text_row("ab")], vec![]), "行数变了");
+    }
+
+    /// 搜索匹配分给它那一行所在的块，行号改成从块的第一行算起。
+    #[test]
+    fn search_matches_go_to_the_band_of_their_row() {
+        let span = |y: u16| MatchSpan { y, start: y, end: y + 2, selected: y == 4 };
+        let spans = [span(0), span(3), span(4), span(9)];
+        let ys = |first, len| band_spans(&spans, first, len).iter().map(|s| (s.y, s.start, s.selected)).collect::<Vec<_>>();
+        assert_eq!(ys(0, 4), [(0, 0, false), (3, 3, false)]);
+        assert_eq!(ys(4, 4), [(0, 4, true)]);
+        assert_eq!(ys(8, 2), [(1, 9, false)]);
+        assert_eq!(ys(10, 4), []);
+    }
 
     fn resolve(keymap: &Keymap, key: &'static str) -> usize {
         let stack: Vec<KeyContext> = ["Root", "Workspace", CONTEXT].iter().map(|c| KeyContext::parse(c).unwrap()).collect();
@@ -1817,7 +2041,7 @@ mod tests {
             ])
             .unwrap();
         let fonts = Fonts::new(settings::DEFAULT_FONT_FAMILY);
-        let width = |font: &Font, text: &str| {
+        let width = |font: &gpui::Font, text: &str| {
             let font_id = text_system.font_id(font).unwrap();
             f32::from(text_system.layout_line(text, px(16.), &[gpui::FontRun { len: text.len(), font_id }]).width)
         };
@@ -1831,13 +2055,9 @@ mod tests {
         }
     }
 
-    /// 拖着选字时字不能动（用户 2026-12-05：「选中文字的时候会跳动」）：每个字都正好在自己那一格，选区、搜索高亮怎么分段都一样。
-    /// 同 `paint`：跳过段首的空格、一段一段排，比较每个字画在哪（空格不算）。用真实的 CoreText 排字；
-    /// 格宽是 2 倍屏上 16px 的（字宽 9.6 按设备像素取整成 9.5）。
-    #[test]
-    fn selecting_text_does_not_move_glyphs() {
+    /// 真实的 CoreText 排字（同 `fallback_symbols_fit_one_cell`），包成界面线程用的那种。
+    fn real_text_system() -> gpui::WindowTextSystem {
         use gpui::PlatformTextSystem;
-        use super::super::frame::Cell;
         let platform = Arc::new(gpui_apple::AppleTextSystem::new());
         platform
             .add_fonts(vec![
@@ -1845,54 +2065,144 @@ mod tests {
                 std::borrow::Cow::Borrowed(include_bytes!("../../../../assets/fonts/JetBrainsMonoNerdFont-Bold.ttf").as_slice()),
             ])
             .unwrap();
-        let text_system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)));
+        gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)))
+    }
+
+    /// 格宽是 2 倍屏上 16px 的（字宽 9.6 按设备像素取整成 9.5）。
+    const METRICS: Metrics = Metrics { font_size: px(16.), cell_width: px(9.5), line_height: px(20.), scale: 2. };
+
+    /// 一个字形：（字体，字形，x，y，是不是表情）。
+    type Placed = (gpui::FontId, gpui::GlyphId, Pixels, Pixels, bool);
+
+    fn cached(cache: &mut GlyphCache, text_system: &gpui::WindowTextSystem, cell: &Cell, col: usize) -> (Vec<Placed>, Pixels, Pixels) {
+        let shaped = cache.cell(text_system, cell).unwrap_or_else(|| panic!("{:?} 没走缓存", cell.ch));
+        let glyphs = shaped.glyphs.iter().map(|g| (g.font_id, g.id, METRICS.cell_width * col as f32 + g.x, g.y, g.emoji)).collect();
+        (glyphs, shaped.ascent, shaped.descent)
+    }
+
+    /// 一个字单独排出来、缓存起来的字形，和原来整段排版、再把每个字摆回自己那一格（`snap_to_cells`）的一模一样：
+    /// 同一个字体（含回退到的）、同一个字形、同一个位置，基线也一样。四种字重 / 斜体，代码、拉丁 / 希腊 / 西里尔字母、
+    /// 标点、回退到 Menlo 的符号（Claude Code 的进度条）、盲文（转圈的点）、Nerd Font 图标都看。用真实的 CoreText 排字。
+    /// 每个字的第一个字形正好在自己那一格的左边上，和别的格子怎么分段（选区、搜索高亮）无关（用户 2026-12-05：「选中文字的时候会跳动」）。
+    #[test]
+    fn cached_glyphs_match_shaping_the_whole_line() {
+        let text_system = real_text_system();
+        let m = METRICS;
+        let mut cache = GlyphCache::default();
+        cache.prepare(settings::DEFAULT_FONT_FAMILY, m.font_size, m.cell_width);
         let fonts = Fonts::new(settings::DEFAULT_FONT_FAMILY);
-        let m = Metrics { font_size: px(16.), cell_width: px(9.5), line_height: px(20.), scale: 2. };
-        let theme = theme::term::find(theme::term::DEFAULT_ID);
-        let glyph_x = |cells: &[Cell], spans: &[MatchSpan]| {
-            let mut xs = vec![None; cells.len()];
-            let mut x = 0;
-            while x < cells.len() {
-                if cells[x].ch == ' ' {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                let line = shape_batch(&text_system, cells, &mut x, spans, &fonts, &m);
-                for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
-                    let col = start + line.text[..glyph.index].chars().count();
-                    if cells[col].ch != ' ' {
-                        xs[col] = Some(f32::from(m.cell_width * start as f32 + glyph.position.x));
+        let lines = [
+            "fn main() { let x = a->b != c && d === e; } // ~!@#$%^&*_+|\\`'\"<>?,./ 0123456789",
+            "Ελληνικά Кириллица déjà vu naïve façade ÆØÅ ß ﬁ ŁĘĆ İı",
+            "▰▰▱▱ ★☆♪◐▣ ⠋⠙⠹⠸ ✓✗ → ← ↑ ↓ ⏎ … • · ⚡ ⎿ ⏺",
+            "\u{e0b0}\u{e0b2}\u{f015}\u{f07b}\u{e718}\u{f113}",
+        ];
+        for style in [0, flags::BOLD, flags::ITALIC, flags::BOLD | flags::ITALIC] {
+            for text in lines {
+                let run = TextRun { len: text.len(), font: fonts.pick(style).clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+                let mut line = text_system.shape_line(SharedString::from(text), m.font_size, &[run], None);
+                snap_to_cells(&mut line, m.cell_width);
+                let mut whole: Vec<Placed> = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter().map(move |g| (run.font_id, g.clone())))
+                    .filter(|(_, g)| !text[g.index..].starts_with(' '))
+                    .map(|(font_id, g)| (font_id, g.id, g.position.x, g.position.y, g.is_emoji))
+                    .collect();
+                let mut cells = Vec::new();
+                for (col, ch) in text.chars().enumerate() {
+                    if ch == ' ' {
+                        continue;
                     }
+                    assert!(!glyphs::needs_context(ch), "{ch:?}");
+                    let cell = Cell { ch, flags: style, ..Cell::BLANK };
+                    let (placed, ascent, descent) = cached(&mut cache, &text_system, &cell, col);
+                    assert_eq!((ascent, descent), (line.ascent, line.descent), "{ch:?} 的基线");
+                    assert_eq!(placed[0].2, m.cell_width * col as f32, "{ch:?} 在第 {col} 格的左边上");
+                    cells.extend(placed);
                 }
-            }
-            xs
-        };
-        let row: Vec<Cell> = "selecting words in the terminal moves nothing".chars().map(|ch| Cell { ch, fg: theme.foreground, ..Cell::BLANK }).collect();
-        let plain = glyph_x(&row, &[]);
-        let on_grid: Vec<_> = row.iter().enumerate().map(|(col, cell)| (cell.ch != ' ').then_some(9.5 * col as f32)).collect();
-        assert_eq!(plain, on_grid, "每个字在自己那一格的左边上");
-        let moved = |xs: Vec<Option<f32>>| -> Vec<(usize, f32, f32)> {
-            xs.iter()
-                .zip(&plain)
-                .enumerate()
-                .filter(|(_, (a, b))| a != b)
-                .map(|(col, (a, b))| (col, b.unwrap_or(f32::NAN), a.unwrap_or(f32::NAN)))
-                .collect()
-        };
-        for from in 0..row.len() {
-            for to in from + 1..=row.len() {
-                let mut selected = row.clone();
-                for cell in &mut selected[from..to] {
-                    cell.fg = theme.selection_fg.unwrap();
-                    cell.bg = Some(theme.selection_bg);
-                    cell.flags |= flags::SELECTED;
-                }
-                assert_eq!(moved(glyph_x(&selected, &[])), [], "选中 {from}..{to} 时挪了的字（列, 原来, 现在）");
+                let order = |a: &Placed, b: &Placed| a.2.partial_cmp(&b.2).unwrap().then(a.1.0.cmp(&b.1.0));
+                whole.sort_by(order);
+                cells.sort_by(order);
+                assert_eq!(cells, whole, "{text:?}（样式 {style}）");
             }
         }
-        let spans = [MatchSpan { y: 0, start: 10, end: 15, selected: true }];
-        assert_eq!(moved(glyph_x(&row, &spans)), [], "搜索高亮");
+    }
+
+    /// 宽字符（中文、朝鲜文音节、表情）和一格里好几个码点的（组合附加符号、带肤色的表情）：同原来一格一格按一格或两格宽排（force_width）。
+    #[test]
+    fn wide_and_cluster_cells_match_shaping_one_cell() {
+        let text_system = real_text_system();
+        let m = METRICS;
+        let mut cache = GlyphCache::default();
+        cache.prepare(settings::DEFAULT_FONT_FAMILY, m.font_size, m.cell_width);
+        let fonts = Fonts::new(settings::DEFAULT_FONT_FAMILY);
+        let cells = [('中', None, true), ('。', None, true), ('한', None, true), ('😀', None, true), ('e', Some("\u{301}"), false), ('👍', Some("\u{1F3FD}"), true), ('क', Some("\u{94D}\u{937}"), true)];
+        for style in [0, flags::BOLD] {
+            for (ch, extra, wide) in cells {
+                let cell = Cell { ch, extra: extra.map(Into::into), flags: style | if wide { flags::WIDE } else { 0 }, ..Cell::BLANK };
+                let text = format!("{ch}{}", extra.unwrap_or(""));
+                let width = if wide { m.cell_width * 2. } else { m.cell_width };
+                let run = TextRun { len: text.len(), font: fonts.pick(style).clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+                let line = text_system.shape_line(SharedString::from(text.clone()), m.font_size, &[run], Some(width));
+                let whole: Vec<Placed> = line.runs.iter().flat_map(|run| run.glyphs.iter().map(move |g| (run.font_id, g.id, m.cell_width * 3. + g.position.x, g.position.y, g.is_emoji))).collect();
+                let (placed, ascent, descent) = cached(&mut cache, &text_system, &cell, 3);
+                assert_eq!(placed, whole, "{text:?}");
+                assert_eq!((ascent, descent), (line.ascent, line.descent), "{text:?} 的基线");
+            }
+        }
+        assert!(cache.cell(&text_system, &Cell { ch: '😀', flags: flags::WIDE, ..Cell::BLANK }).unwrap().glyphs[0].emoji, "表情用彩色的画");
+    }
+
+    /// 要看上下文才排得对的字照旧整段排（缓存只收一个字单独排和放在一段里一样的）。
+    #[test]
+    fn context_dependent_scripts_are_shaped_as_runs() {
+        for ch in ['a', 'é', 'Ω', 'Ж', '中', '。', '한', '▱', '⠋', '😀', '\u{e0b0}', '\u{f015}', '─', '█', 'ﬁ'] {
+            assert!(!glyphs::needs_context(ch), "{ch:?} {:04X}", u32::from(ch));
+        }
+        for ch in ['\u{301}', 'ب', 'ש', 'क', '\u{94D}', 'ก', 'ཀ', 'က', '\u{1100}', 'ក', '\u{200D}', '\u{FE0F}', '\u{20E3}', 'ﻻ'] {
+            assert!(glyphs::needs_context(ch), "{ch:?} {:04X}", u32::from(ch));
+        }
+    }
+
+    /// 下划线、删除线：样式一样、首尾相接的格子连成一条（宽字符占两格，后面的占位格不断开），颜色、波浪线、
+    /// 粗细不同的分开；隐藏的格子不画、把线断开。暗淡的字线也是半透明的。
+    #[test]
+    fn strokes_join_cells_with_the_same_style() {
+        let (red, blue) = (Rgb::hex(0xff0000), Rgb::hex(0x0000ff));
+        let cell = |ch: char, fg: Rgb, cell_flags: u16| Cell { ch, fg, flags: cell_flags, ..Cell::BLANK };
+        let under = flags::UNDERLINE;
+        let row = [
+            cell('a', red, under),
+            cell('b', red, under | flags::STRIKE),
+            cell('中', red, under | flags::WIDE),
+            cell(' ', red, under | flags::SPACER),
+            cell(' ', red, under),
+            cell('c', blue, under),
+            cell('d', blue, under | flags::UNDERLINE_CURLY),
+            cell('e', blue, under | flags::INVISIBLE),
+            cell('f', blue, under | flags::FAINT | flags::STRIKE),
+            cell('g', blue, 0),
+        ];
+        let metrics = |_| (px(15.), px(4.));
+        let top = px(100.);
+        let found: Vec<_> = strokes(&row, top, px(20.), metrics).into_iter().map(|(s, strike)| (s.start, s.end, s.color, s.curly, strike)).collect();
+        let faint = Hsla { a: 0.5, ..hsla(blue) };
+        assert_eq!(
+            found,
+            [
+                (0, 5, hsla(red), false, false),
+                (5, 6, hsla(blue), false, false),
+                (6, 7, hsla(blue), true, false),
+                (1, 2, hsla(red), false, true),
+                (8, 9, faint, false, false),
+                (8, 9, faint, false, true),
+            ]
+        );
+        let lines = strokes(&row[..1], top, px(20.), metrics);
+        assert_eq!(lines[0].0.y, top + gpui::underline_y_offset(px(20.), px(15.), px(4.)), "下划线的位置同 GPUI");
+        let strike = strokes(&row[1..2], top, px(20.), metrics);
+        assert_eq!(strike[1].0.y, top + (px(15.) * 0.5 + px(15.5)) * 0.5, "删除线在上伸一半和基线的中间");
     }
 
     /// 终端旁边一个能拿焦点的地方（真实界面里是 ⌘F 的搜索条、侧栏、别的标签）。
@@ -2005,6 +2315,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(copied.starts_with("first line\nsecond line\nthird line"), "{copied:?}");
+    }
+
+    /// 格子尺寸不是每帧都量（要查字体、量字宽），字体设置变了才重量：改了字号、换了字体，下一帧就是新的尺寸和字体。
+    #[gpui::test]
+    fn metrics_follow_font_settings(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Settings::default());
+        });
+        let grid = GridSize { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let terminal = cx.new(|cx| {
+                let mut view = TerminalView::new(grid, window, cx).0;
+                // 出帧不通知界面的终端线程（见上面的测试）
+                view.handle = engine::spawn(grid, view.shell.clone(), view.theme, |_| {});
+                view
+            });
+            Host { terminal, other: cx.focus_handle() }
+        });
+        let terminal = cx.update(|_, cx| host.read(cx).terminal.clone());
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|_, cx| {
+                let view = terminal.read(cx);
+                (view.metrics.clone().expect("画过一帧"), view.family.to_string())
+            })
+        };
+        let (before, family) = drawn(cx);
+        assert_eq!(family, Settings::default().font_family);
+        assert_eq!(drawn(cx).0, before, "设置没变：还是那个尺寸");
+
+        cx.update(|_, cx| crate::settings::preview(cx, |s| s.font_size += 6.));
+        let (bigger, _) = drawn(cx);
+        assert_eq!(bigger.font_size, before.font_size + px(6.), "改了字号");
+        assert!(bigger.cell_width > before.cell_width && bigger.line_height > before.line_height, "格子跟着变大：{before:?} → {bigger:?}");
+
+        cx.update(|_, cx| crate::settings::preview(cx, |s| s.font_family = "Menlo".into()));
+        let (menlo, family) = drawn(cx);
+        assert_eq!(family, "Menlo", "换了字体");
+        assert_eq!(menlo.font_size, bigger.font_size);
     }
 
     /// 断线时程序正写着一个超链接（OSC 8 没关）：终端里的「连接已断开」提示不能挂在那个链接上，⌘ 点它会不经询问开那个网址。
