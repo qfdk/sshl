@@ -9,7 +9,7 @@ version = "0.7.17"
 authors = ["qfdk"]
 license = "GPL-3.0-only"
 
-# russh 0.45.0 + 手动接收窗口补丁（终端输出流控）；gpui-pre 0.3.12 + 缓存视图重放无障碍信息的补丁。见 vendor/README.md
+# russh 0.45.0 + 手动接收窗口补丁（终端输出流控）；gpui-pre 0.3.12 + 两个补丁：缓存视图重放无障碍信息、一帧里画过的字形不再查第二遍。见 vendor/README.md
 [patch.crates-io]
 russh = { path = "vendor/russh" }
 gpui-pre = { path = "vendor/gpui-pre" }
