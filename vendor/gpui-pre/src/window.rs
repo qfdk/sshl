@@ -1230,6 +1230,15 @@ pub struct Window {
     is_resizable: bool,
     is_minimizable: bool,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    /// Glyphs already painted this frame: their raster bounds and atlas tile (None when the glyph has no pixels), so
+    /// painting one again skips the text system's and the atlas's locked lookups. Cleared at the start of every draw,
+    /// so it never outlives a tile the atlas could drop between frames. (SSHL patch)
+    glyph_tiles: FxHashMap<RenderGlyphParams, Option<(Bounds<DevicePixels>, AtlasTile)>>,
+    /// The color the last glyph was painted in and its dilation: consecutive glyphs mostly share a color. (SSHL patch)
+    glyph_dilation: Option<(Hsla, u8)>,
+    /// How many glyphs the last frame looked up in the text system and the sprite atlas (SSHL patch, for tests).
+    #[cfg(any(test, feature = "test-support"))]
+    glyph_lookups: usize,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2361,6 +2370,10 @@ impl Window {
             is_resizable,
             is_minimizable,
             sprite_atlas,
+            glyph_tiles: FxHashMap::default(),
+            glyph_dilation: None,
+            #[cfg(any(test, feature = "test-support"))]
+            glyph_lookups: 0,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -3122,6 +3135,18 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// Returns the monochrome sprites (glyphs) in the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_monochrome_sprites(&self) -> Vec<MonochromeSprite> {
+        self.rendered_frame.scene.monochrome_sprites.clone()
+    }
+
+    /// How many glyphs the most recently drawn frame looked up in the text system and the sprite atlas (SSHL patch).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn glyph_lookups_for_tests(&self) -> usize {
+        self.glyph_lookups
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -3697,6 +3722,11 @@ impl Window {
             } else {
                 self.rendered_frame.input_handlers.push(Some(input_handler));
             }
+        }
+        self.glyph_tiles.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.glyph_lookups = 0;
         }
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
@@ -5105,7 +5135,14 @@ impl Window {
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let dilation = match self.glyph_dilation {
+            Some((last, dilation)) if last == color => dilation,
+            _ => {
+                let dilation = self.text_system().glyph_dilation_for_color(color);
+                self.glyph_dilation = Some((color, dilation));
+                dilation
+            }
+        };
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5117,15 +5154,7 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+        if let Some((raster_bounds, tile)) = self.glyph_tile(&params)? {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -5155,6 +5184,33 @@ impl Window {
             }
         }
         Ok(())
+    }
+
+    /// A glyph's raster bounds and atlas tile (None when it has no pixels), rasterizing it into the atlas the first
+    /// time. Within a frame the answer comes from `glyph_tiles` after the first lookup. (SSHL patch)
+    fn glyph_tile(&mut self, params: &RenderGlyphParams) -> Result<Option<(Bounds<DevicePixels>, AtlasTile)>> {
+        if let Some(&tile) = self.glyph_tiles.get(params) {
+            return Ok(tile);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.glyph_lookups += 1;
+        }
+        let raster_bounds = self.text_system().raster_bounds(params)?;
+        let tile = if raster_bounds.is_zero() {
+            None
+        } else {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(params.clone().into(), &mut || {
+                    let (size, bytes) = self.text_system().rasterize_glyph(params)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })?
+                .expect("Callback above only errors or returns Some");
+            Some((raster_bounds, tile))
+        };
+        self.glyph_tiles.insert(params.clone(), tile);
+        Ok(tile)
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {

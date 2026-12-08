@@ -14,6 +14,8 @@ mod devhook;
 mod favorites;
 mod files;
 mod fullscreen;
+#[cfg(test)]
+mod glyph_tile_tests;
 mod groups;
 mod i18n_en;
 mod import_dialog;

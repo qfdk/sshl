@@ -19,7 +19,7 @@ crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件�
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
 vendor/russh/         russh 0.45 + 手动接收窗口补丁（见 vendor/README.md）
-vendor/gpui-pre/      gpui-pre 0.3.12 + 缓存视图照抄时重放无障碍信息的补丁（见 vendor/README.md）
+vendor/gpui-pre/      gpui-pre 0.3.12 + 两个补丁：缓存视图照抄时重放无障碍信息、一帧里画过的字形不再查第二遍（见 vendor/README.md）
 scripts/              bundle.sh（构建 SSHL.app）、deploy.sh（本地安装）、release.sh（签名 + 公证的发布包）、sign.sh（三处共用的签名）、finder-button-icon.swift（访达按钮的图标）
 tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 sshd 容器
 ```
@@ -41,8 +41,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 ## Key invariants
 
 - **版本钉死**：`gpui-pre` / `gpui-pre-platform` = 0.3.12、`gpui-base` = 0.9.1 必须配套（每周发版、常有破坏性改动），
-  `libghostty-vt` 钉在 git rev。升级要一起升并重测启动和终端。gpui-pre 是 vendor 进来打了补丁的（缓存视图照抄时重放无障碍信息，
-  见 vendor/README.md），升级时补丁要移植过去、跑 `a11y_cache_tests`。
+  `libghostty-vt` 钉在 git rev。升级要一起升并重测启动和终端。gpui-pre 是 vendor 进来打了补丁的（缓存视图照抄时重放无障碍信息；
+  一帧里画过的字形不再去文字系统、图集再查一遍。见 vendor/README.md），升级时补丁要移植过去、跑 `cargo test -p sshl -- a11y_cache_tests glyph_tile_tests`。
 - **不用 gpui-component / gpui-kit 的样式层**：它的 init 枚举全部系统字体，冷启动多 ~170ms（实测 320ms → 488ms）。
   只用 `gpui-base`（输入框 / 输入法、焦点、弹层等行为），外观在 `ui.rs` 按纸页设计自己画。
 - **冷启动**：从 `open` 到窗口显示中位 ~300ms（旧 Tauri 版 ~600ms）。启动路径上别加同步 IO、字体枚举、网络；

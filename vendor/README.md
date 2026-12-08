@@ -33,12 +33,15 @@ vendor 之后拿不到 0.45.x 的补丁版本，安全公告需自行关注。
 # vendor/gpui-pre
 
 crates.io 上的 gpui-pre **0.3.12**，只拷了库要用的（`src/`、`build.rs`、`Cargo.toml`、`docs/`、`resources/`、许可证、README；
-示例 4.9MB 和 `tests/` 没拷，`Cargo.toml` 里对应的 `[[example]]` / `[[test]]` 目标删掉），再加 `gpui-pre-a11y-replay.patch`
-（`patch -p1 -d gpui-pre`）。由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入：gpui-pre-platform、gpui-pre-macos、gpui-base
-照旧来自 crates.io，它们依赖的 gpui-pre 都换成这一份。不算 workspace 成员（`exclude`）：它自己的单元测试要读 Zed 仓库里的字体文件，
+示例 4.9MB 和 `tests/` 没拷，`Cargo.toml` 里对应的 `[[example]]` / `[[test]]` 目标删掉），再依次打两个补丁
+`gpui-pre-a11y-replay.patch`、`gpui-pre-glyph-tiles.patch`（`patch -p1 -d gpui-pre`，后一个在前一个的基础上）。
+由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入：gpui-pre-platform、gpui-pre-macos、gpui-base 照旧来自 crates.io，
+它们依赖的 gpui-pre 都换成这一份。不算 workspace 成员（`exclude`）：它自己的单元测试要读 Zed 仓库里的字体文件，
 从 crates.io 拿到的源码本来就编不过。
 
-## 为什么要补丁
+## 补丁一：缓存视图照抄时重放无障碍信息（`gpui-pre-a11y-replay.patch`）
+
+### 为什么要补丁
 
 缓存视图（`Entity::cached` / `AnyView::cached`）没被通知时，GPUI 照抄它上一帧的 prepaint / paint（命中区域、鼠标监听、画面），
 不再调它的 render。无障碍树却是每帧整棵重建的（`A11yNodeBuilder::begin_frame` 清空，元素在 prepaint 时把自己的节点推进去），
@@ -49,7 +52,7 @@ SSHL 的按钮大多是这样）、节点和焦点句柄的对应（`focus_ids`�
 终端的字块（`TextBand`）里没有带角色的元素，不受影响；侧栏、顶栏全是按钮，它们也是缓存视图（`crates/app/src/cached_part.rs`，
 终端出字时照抄上一帧），靠这个补丁才不从树上消失。
 
-## 补丁内容
+### 补丁内容
 
 - `window/a11y.rs`：画一段可能被照抄的子树之前 `A11y::mark`，画完 `A11y::capture` 记下这段加了什么（`A11yReplay`：
   挂在外面那个节点下的最外层节点、这段画完的全部节点（子节点已经挂好）、节点位置、`set_focusable` 的记录、active descendant）。
@@ -68,7 +71,27 @@ SSHL 的按钮大多是这样）、节点和焦点句柄的对应（`focus_ids`�
 GPUI 重画一个缓存视图时整棵子树都不照抄（画它的时候 `refreshing` 开着），所以照抄只发生在整个缓存视图没变的时候；
 嵌套的缓存视图跟着外层的记录一起回来。
 
+## 补丁二：一帧里画过的字形不再查第二遍（`gpui-pre-glyph-tiles.patch`）
+
+### 为什么要补丁
+
+`Window::paint_glyph` 每画一个字形都要：去文字系统查栅格边界（读写锁 + 哈希表）、去图集查字形的位置（互斥锁 + 哈希表，
+还要先拷一份键）、把颜色换成 RGB 算亮度级别（CoreGraphics 按字的颜色加粗笔画，亮度级别是键的一部分）。终端整屏重画时每帧几千个字形，
+release 实测（1900×1040、整屏滚动的动画）这三样占主线程的四分之一，比把字形放进场景本身还费。同一帧里重复的字形很多
+（同一个字、同一档子像素位置、同一种颜色），查一次就够了。
+
+### 补丁内容（只有 `window.rs`）
+
+- `Window::glyph_tiles`：这一帧画过的字形（`RenderGlyphParams` 整个当键）→ 栅格边界和图集位置（没有像素的字形记 None）。
+  `paint_glyph` 先查它，查不到才走原来的路（`Window::glyph_tile`），查到的结果记下。`draw` 开头清空：只在一帧之内用，
+  不依赖「图集永远不丢字形」（macOS 的 Metal 图集现在确实不丢，换了平台或升级之后不一定）。
+- `Window::glyph_dilation`：上一个字形的颜色和它的亮度级别，颜色一样就不再算（亮度级别只看颜色，跨帧也成立）。
+- 测试口（只在 `test-support` 下编进去）：`painted_monochrome_sprites`（上一帧画了哪些字形，同原有的 `painted_quads`）、
+  `glyph_lookups_for_tests`（上一帧走了几次原来的路）。测试在 `crates/app/src/glyph_tile_tests.rs`，用真实的 CoreText：
+  同一帧里交错重复画的字形，图集位置和单独一帧画时一样，相同当且仅当字形、子像素档位、亮度级别都相同（键里少一样就失败）；
+  同一帧画一百遍只查一次、下一帧再查一次（不每帧清空就失败）。
+
 ## 升级 gpui-pre 时
 
-先看新版是不是自己重放了无障碍信息（`reuse_prepaint` / `reuse_paint`、`A11y`）。没有的话按补丁的意图移植，再跑
-`cargo test -p sshl a11y_cache_tests` 和 `tests/ui/shortcuts.py`。gpui-pre 要和 gpui-pre-platform 等一起升（见 CLAUDE.md「版本钉死」）。
+先看新版是不是自己重放了无障碍信息（`reuse_prepaint` / `reuse_paint`、`A11y`）、`paint_glyph` 是不是还每个字形都查一遍。
+没有的话按补丁的意图移植，再跑 `cargo test -p sshl -- a11y_cache_tests glyph_tile_tests` 和 `tests/ui/shortcuts.py`。gpui-pre 要和 gpui-pre-platform 等一起升（见 CLAUDE.md「版本钉死」）。
