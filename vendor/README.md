@@ -46,7 +46,8 @@ crates.io 上的 gpui-pre **0.3.12**，只拷了库要用的（`src/`、`build.r
 SSHL 的按钮大多是这样）、节点和焦点句柄的对应（`focus_ids`，系统「聚焦」用）、焦点、`aria_active_descendant`、
 无障碍动作的监听（paint 时登记、每帧开头清空）。SSHL 的无障碍一直开着（`main.rs` 的 `warm_accessibility`，给听写工具用），
 所以缓存视图里只要有按钮，照抄的那一帧按钮就从树上消失；VoiceOver、听写工具、`tests/ui/shortcuts.py` 都读这棵树。0.3.14 也一样。
-终端的字块（`TextBand`）里没有带角色的元素，不受影响；侧栏、顶栏全是按钮，不补这个就不能缓存，只能每帧跟着终端整棵重建。
+终端的字块（`TextBand`）里没有带角色的元素，不受影响；侧栏、顶栏全是按钮，它们也是缓存视图（`crates/app/src/cached_part.rs`，
+终端出字时照抄上一帧），靠这个补丁才不从树上消失。
 
 ## 补丁内容
 

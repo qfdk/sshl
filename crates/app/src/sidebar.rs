@@ -16,6 +16,9 @@ use crate::theme::{self, ui};
 use crate::ui::{self as kit, MenuEntry, MenuItem, Variant};
 use crate::workspace::{ConnectionMenu, DraggedConnection, DropTarget, Workspace, controls, drag_region};
 
+/// 展开时侧栏的宽度。
+pub(crate) const SIDEBAR_WIDTH: f32 = 240.;
+
 pub(crate) struct DragPreview(pub(crate) SharedString);
 
 impl Render for DragPreview {
@@ -82,7 +85,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 展开状态的侧栏；收起时整个不画（`Workspace::render`）。
+    /// 展开状态的侧栏；收起时整个不画（`Workspace::render`）。单独缓存（`CachedPart`）：只在工作区 notify、整窗刷新时重画，
+    /// 改了这里画到的状态要 notify 工作区。
     pub(crate) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !cx.has_active_drag() {
             self.drop_target = None;
@@ -106,7 +110,7 @@ impl Workspace {
             .child(kit::icon(Icon::Settings))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         div()
-            .w(px(240.))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex()
             .flex_col()

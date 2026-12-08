@@ -1,13 +1,15 @@
 //! 主窗口：左侧连接列表，右侧会话标签 + 终端 / 文件管理，底部状态栏。
 //! 连接、切换、断开、探活、填充密码这些流程都在这里（旧 useConnections.ts + App.tsx）。
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    AnyElement, AnyView, App, AppContext, Bounds, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent, ParentElement, Pixels, PlatformInput, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, canvas, div, point, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Task, Window, actions, canvas, div, point, prelude::FluentBuilder, px,
 };
 use gpui_base::input::{InputEvent, InputState};
 use sshl_core::config_store::{self, AuthKind, SaveConnectionInput, StoredConnection};
@@ -18,6 +20,7 @@ use sshl_core::sftp;
 use sshl_core::ssh::{self, ConnectionDetails};
 
 use crate::backend;
+use crate::cached_part::{self, CachedPart};
 use crate::favorites::{self, FavoritePanel, FavoritePanelEvent};
 use crate::connection_dialog::{ConnectionDialog, ConnectionDialogEvent, ConnectionForm};
 use crate::import_dialog::{ImportDialog, ImportDialogEvent};
@@ -28,6 +31,7 @@ use crate::prompts::{self, Options, PasswordAnswer};
 use crate::quick_connect::{self, QuickConnect, QuickConnectEvent};
 use crate::settings;
 use crate::settings_dialog::{SettingsDialog, SettingsDialogEvent};
+use crate::sidebar::SIDEBAR_WIDTH;
 use crate::snippets::{SnippetDialog, SnippetDialogEvent, SnippetPanel, SnippetPanelEvent};
 use crate::terminal::{Metrics, Status, TerminalEvent, TerminalView};
 use crate::theme::{self, ui};
@@ -79,6 +83,13 @@ pub struct Session {
     /// 本机标签的序号（「本机」「本机 2」…）；远程会话是 0。
     pub local_number: usize,
     _subscription: Subscription,
+    /// 顶栏的标签画了终端断没断开、在不在问密码（`tab_state`），顶栏是缓存的：这两样变了通知工作区。
+    _tab_state: Subscription,
+}
+
+/// 顶栏的标签画到的终端状态：断开了（灰点）、光标行在问密码（填充密码按钮）。
+fn tab_state(view: &TerminalView) -> (bool, bool) {
+    (view.is_disconnected(), view.password_prompt())
 }
 
 /// 命令片段里「本机」的归属、本机的目录收藏：所有本机标签共用（标签 id 每次都不同）。
@@ -194,6 +205,11 @@ pub struct Workspace {
     quit_asking: bool,
     /// 红绿灯现在的位置（`traffic_light_position`）：紧凑标题栏开关、侧栏收起展开时跟着挪，没变不重设。
     traffic_lights: Point<Pixels>,
+    /// 侧栏、顶栏各自单独缓存（`cached_part.rs`）：终端出字时工作区每帧重画，它俩照抄上一帧，工作区 notify 时才重画。
+    sidebar_part: Entity<CachedPart<Workspace>>,
+    top_bar_part: Entity<CachedPart<Workspace>>,
+    /// 顶栏内容量出来的高度：页面排在它下面（`cached_part::Stacked`）。
+    pub(crate) top_bar_height: Rc<Cell<Pixels>>,
     /// 关过窗口（`close_window`）、还没回来：下次窗口被激活就算重新打开 SSHL（`reopened`）。
     closed: bool,
     _latency_task: Task<()>,
@@ -272,6 +288,9 @@ impl Workspace {
                 }
             }),
         ];
+        let workspace = cx.entity();
+        let sidebar_part = cx.new(|cx| CachedPart::new(&workspace, Self::sidebar, cx));
+        let top_bar_part = cx.new(|cx| CachedPart::new(&workspace, Self::top_bar, cx));
         let mut this = Self {
             connections: Vec::new(),
             group_order: Vec::new(),
@@ -313,6 +332,9 @@ impl Workspace {
             latency: None,
             next_local: 1,
             traffic_lights: traffic_light_position(settings::get(cx).compact_bar()),
+            sidebar_part,
+            top_bar_part,
+            top_bar_height: Rc::default(),
             closed: false,
             _latency_task: cx.spawn(async move |this, cx| {
                 loop {
@@ -502,6 +524,7 @@ impl Workspace {
         self.next_local += 1;
         let numbers: Vec<usize> = self.sessions.iter().filter(|s| s.local).map(|s| s.local_number).collect();
         let subscription = cx.subscribe_in(&view, window, Self::terminal_event);
+        let tab_state = cached_part::notify_when_changed(&view, tab_state, cx);
         self.sessions.push(Session {
             connection_id: id.clone(),
             name: SharedString::default(),
@@ -510,6 +533,7 @@ impl Workspace {
             local: true,
             local_number: groups::local_tab_number(&numbers),
             _subscription: subscription,
+            _tab_state: tab_state,
         });
         self.activate(&id, window, cx);
     }
@@ -675,6 +699,7 @@ impl Workspace {
                     self.reload_connections();
                 }
                 let subscription = cx.subscribe_in(&pending.view, window, Self::terminal_event);
+                let tab_state = cached_part::notify_when_changed(&pending.view, tab_state, cx);
                 self.sessions.push(Session {
                     connection_id: pending.connection_id.clone(),
                     name: pending.name,
@@ -683,6 +708,7 @@ impl Workspace {
                     local: false,
                     local_number: 0,
                     _subscription: subscription,
+                    _tab_state: tab_state,
                 });
                 self.activate(&pending.connection_id, window, cx);
                 self.detect_os(&pending.connection_id, cx);
@@ -1721,6 +1747,63 @@ impl Render for Workspace {
         // 没会话时的空页面看着像个空终端：底色跟着配色，提示字在浅底上换成深灰
         let palette = settings::get(cx).terminal_theme();
         let empty_hint: u32 = if palette.is_light() { 0x5b6270 } else { 0xcbd5e1 };
+        let page = div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .when(!sidebar_collapsed && terminal.is_some() && self.main_tab != MainTab::Terminal, |area| {
+                area.ml_1().mr(px(CONTENT_EDGE)).mb(px(CONTENT_EDGE))
+            })
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        entity.update(cx, |this, _| this.terminal_area = Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .map(|area| match (terminal, self.main_tab) {
+                (Some(view), MainTab::Terminal) => area
+                    .child(div().absolute().size_full().child(view))
+                    .when_some(self.transfer_shown.clone(), |area, (progress, info, running)| {
+                        area.child(transfer_toast(progress, info, running, cx))
+                    }),
+                (Some(_), MainTab::Files) => area.child(div().absolute().size_full().child(self.file_manager.clone())),
+                (Some(_), MainTab::System) => area.child(div().absolute().size_full().child(self.system_panel.clone())),
+                (None, _) => area.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .bg(theme::term::hsla(palette.background))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_col()
+                        .gap_4()
+                        .child(div().text_sm().text_color(theme::color(empty_hint)).child(empty_page_hint(sidebar_collapsed, crate::keymap::shortcut(cx, "quick-connect"))))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    kit::labeled_button("empty-new-connection", kit::Variant::Primary, Some(crate::assets::Icon::Plus), tr!("新建连接"))
+                                        .h(px(32.))
+                                        .text_size(px(13.))
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_connection_dialog(None, window, cx))),
+                                )
+                                .child(
+                                    kit::labeled_button("empty-local-terminal", kit::Variant::Outline, Some(crate::assets::Icon::SquareTerminal), crate::keymap::with_shortcut(cx, tr!("本机终端"), "new-local-terminal"))
+                                        .h(px(32.))
+                                        .text_size(px(13.))
+                                        .on_click(cx.listener(|this, _, window, cx| this.new_local_terminal(window, cx))),
+                                ),
+                        ),
+                ),
+            });
+        // 侧栏是缓存视图，大小写在样式里（同 `sidebar` 画的那一层）
+        let sidebar = AnyView::from(self.sidebar_part.clone()).cached(StyleRefinement::default().w(px(SIDEBAR_WIDTH)).h_full().flex_shrink_0());
         div()
             .size_full()
             .relative()
@@ -1779,75 +1862,15 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex()
                     // 收起 = 整个侧栏不画，展开按钮挪到顶栏红绿灯右边（`top_bar`）
-                    .when(!sidebar_collapsed, |row| row.child(self.sidebar(window, cx)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            // 紧凑标题栏和下面的页面连成一片（在终端上时底色同终端），不隔开
-                            .when(!compact, |column| column.gap(px(10.)))
-                            // 上边距算在顶栏里（顶栏是拖动区，窗口最上面那条也要能拖），见 `top_bar`
-                            .child(self.top_bar(window, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .relative()
-                                    .when(!sidebar_collapsed && terminal.is_some() && self.main_tab != MainTab::Terminal, |area| {
-                                        area.ml_1().mr(px(CONTENT_EDGE)).mb(px(CONTENT_EDGE))
-                                    })
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, cx| {
-                                                entity.update(cx, |this, _| this.terminal_area = Some(bounds));
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .map(|area| match (terminal, self.main_tab) {
-                                        (Some(view), MainTab::Terminal) => area
-                                            .child(div().absolute().size_full().child(view))
-                                            .when_some(self.transfer_shown.clone(), |area, (progress, info, running)| {
-                                                area.child(transfer_toast(progress, info, running, cx))
-                                            }),
-                                        (Some(_), MainTab::Files) => area.child(div().absolute().size_full().child(self.file_manager.clone())),
-                                        (Some(_), MainTab::System) => area.child(div().absolute().size_full().child(self.system_panel.clone())),
-                                        (None, _) => area.child(
-                                            div()
-                                                .absolute()
-                                                .size_full()
-                                                .bg(theme::term::hsla(palette.background))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .flex_col()
-                                                .gap_4()
-                                                .child(div().text_sm().text_color(theme::color(empty_hint)).child(empty_page_hint(sidebar_collapsed, crate::keymap::shortcut(cx, "quick-connect"))))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .gap_3()
-                                                        .child(
-                                                            kit::labeled_button("empty-new-connection", kit::Variant::Primary, Some(crate::assets::Icon::Plus), tr!("新建连接"))
-                                                                .h(px(32.))
-                                                                .text_size(px(13.))
-                                                                .on_click(cx.listener(|this, _, window, cx| this.open_connection_dialog(None, window, cx))),
-                                                        )
-                                                        .child(
-                                                            kit::labeled_button("empty-local-terminal", kit::Variant::Outline, Some(crate::assets::Icon::SquareTerminal), crate::keymap::with_shortcut(cx, tr!("本机终端"), "new-local-terminal"))
-                                                                .h(px(32.))
-                                                                .text_size(px(13.))
-                                                                .on_click(cx.listener(|this, _, window, cx| this.new_local_terminal(window, cx))),
-                                                        ),
-                                                ),
-                                        ),
-                                    }),
-                            ),
-                    ),
+                    .when(!sidebar_collapsed, |row| row.child(sidebar))
+                    .child(cached_part::stacked(
+                        // 上边距算在顶栏里（顶栏是拖动区，窗口最上面那条也要能拖），见 `top_bar`
+                        AnyView::from(self.top_bar_part.clone()).cached(StyleRefinement::default().size_full()).into_any_element(),
+                        self.top_bar_height.clone(),
+                        // 紧凑标题栏和下面的页面连成一片（在终端上时底色同终端），不隔开
+                        px(if compact { 0. } else { 10. }),
+                        div().size_full().flex().flex_col().child(page).into_any_element(),
+                    )),
             )
             .when_some(overlay, |root, overlay| root.child(overlay))
             .when_some(menu, |root, menu| root.child(menu))

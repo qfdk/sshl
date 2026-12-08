@@ -190,6 +190,17 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   原版 GPUI（gpui-pre 0.3.12，0.3.14 也一样）照抄缓存视图时不重放它里面的无障碍节点、焦点、无障碍动作，而无障碍树每帧整棵重建，
   照抄的那一帧缓存视图里的按钮就从树上没了（`shortcuts.py`、听写工具、VoiceOver 都读这棵树）。vendor 里的 GPUI 补上了
   （vendor/README.md，测试 `a11y_cache_tests`），所以缓存视图里可以放按钮。
+- **侧栏、顶栏各自缓存**（`cached_part.rs`）：终端是工作区的子视图，它每出一帧工作区就跟着重画；侧栏（展开时两百来个元素）和顶栏
+  原来跟着每帧整个重建、重新排版，比画终端里的字还费。现在各是一个缓存视图（`CachedPart<Workspace>`，画法照旧是 `Workspace::sidebar` /
+  `top_bar`），终端出字的那些帧照抄上一帧。什么时候重画：工作区 notify 时（`CachedPart` 观察着工作区）；GPUI 整窗刷新时（设置变了的
+  `refresh_windows`、焦点、拖动、窗口激活、改大小）；它里面的东西通知它时（悬停样式、滚动、气泡提示、搜索框 / 改名框这些输入框）。
+  **改侧栏、顶栏画到的工作区状态，改完要 notify 工作区**：以前不 notify 也会被终端的下一帧顺带画上，现在会一直是旧的。
+  工作区在 render / prepaint 里 notify 不算（GPUI 画的时候不叫观察者）。画到别的视图的状态用 `cached_part::notify_when_changed` 盯着：
+  顶栏的标签画了终端断没断开、在不在问密码（`workspace.rs` 的 `tab_state`），终端每帧 notify 时比一下这两样，变了才 notify 工作区。
+  顶栏的高度跟着内容走（标签换行、紧凑标题栏、侧栏收起时的上边距），GPUI 缓存视图的大小却只能写在样式里：顶栏内容自己量出高度
+  （`cached_part::measured`），`cached_part::Stacked` 先排顶栏、再按量到的高度把页面排在它下面，高度变了当帧就对（不会先按旧高度给终端改一次尺寸）。
+  效果（release，1900×1040、每秒 60 帧画 600 帧的 CPU 秒数，侧栏展开）：每帧只变一行的转圈主线程 1.17 → 0.65、总共 1.39 → 0.91；
+  整屏滚动重画总共 2.29 → 1.77。
 - **终端配色**（设置 →「终端」页的「配色」，`settings.terminal_theme` 存主题 id，默认 `carbonfox`）：内置主题在 `theme.rs` 的 `term::THEMES`
   （`term::Theme`：底色、前景、光标、选区底 / 字、16 色；`term::find` 查不到退回默认，存的 id 不改写）。默认的 Carbonfox 就是原来写死的那套
   （用户 Ghostty 配置），颜色一个都不能变（有测试盯着）。其他主题的颜色取自官方配置，出处写在每套上面；只有两处为了看得清偏离官方：

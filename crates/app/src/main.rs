@@ -6,6 +6,7 @@ mod a11y_cache_tests;
 mod app_icons;
 mod assets;
 mod brands;
+mod cached_part;
 mod backend;
 mod connection_dialog;
 #[cfg(any(debug_assertions, feature = "devhook"))]

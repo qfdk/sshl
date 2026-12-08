@@ -8,6 +8,7 @@ use gpui::{
 use gpui_base::input::{Input, InputEvent, InputState};
 
 use crate::assets::Icon;
+use crate::cached_part::measured;
 use crate::groups::{self, Side};
 use crate::keymap;
 use crate::settings;
@@ -253,7 +254,8 @@ impl Workspace {
         if !show_fill {
             self.fill_menu_hovered = false;
         }
-        drag_region("topbar")
+        // 顶栏单独缓存（`CachedPart`）、高度跟着内容走：量出来交给 `Stacked`，页面排在它下面
+        let bar_element = drag_region("topbar")
             .map(|el| match bar {
                 // 紧凑：和红绿灯同一行的细条（同 Ghostty 的标题栏），标签、按钮 24pt 高、上下各留 4pt；
                 // 标签多了换行时每行之间留 4pt，细条跟着长高（字不截断）
@@ -312,8 +314,8 @@ impl Workspace {
                     .when(connected, |r| r.child(self.main_tabs(local, bar, cx)))
                     .when(show_fill, |r| r.child(self.fill_button(compact, cx)))
                     .when_some(self.fill_menu_panel(compact, window, cx), |r, panel| r.child(panel)),
-            )
-            .into_any_element()
+            );
+        measured(self.top_bar_height.clone(), bar_element).into_any_element()
     }
 
     /// 终端 / 文件管理 / 系统（本机标签没有文件管理）。
