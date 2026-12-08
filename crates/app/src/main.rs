@@ -1,6 +1,8 @@
 #[macro_use]
 extern crate sshl_core;
 
+#[cfg(test)]
+mod a11y_cache_tests;
 mod app_icons;
 mod assets;
 mod brands;

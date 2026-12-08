@@ -96,6 +96,17 @@
 //!
 //! These are cleared at the start of a frame, and re-populated during painting.
 //!
+//! ### Reused subtrees
+//!
+//! GPUI can reuse a subtree's prepaint and paint from the previous frame
+//! instead of drawing it again: a cached view that wasn't notified, and the
+//! deferred draws inside one. Its elements don't run, so they don't push their
+//! nodes. While the subtree is drawn, [`A11y::mark`] and [`A11y::capture`]
+//! record what it added (its nodes, bounds, focusable nodes, active descendant)
+//! into an [`A11yReplay`], and on frames that reuse it [`A11y::replay`] adds
+//! the same again and [`A11y::reuse_action_listeners`] carries its listeners
+//! over from the previous frame.
+//!
 //! [`NodeId`]: accesskit::NodeId
 
 use crate::*;
@@ -149,6 +160,13 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// The previous frame's action listeners, kept for one more frame: a
+    /// reused subtree doesn't paint, so its listeners are moved over from here
+    /// ([`Self::reuse_action_listeners`]).
+    previous_action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// Every [`Self::set_focusable`] call this frame, in order, so that a
+    /// capture can tell which ones happened inside it.
+    focus_log: Vec<(NodeId, FocusId)>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -177,6 +195,8 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            previous_action_listeners: FxHashMap::default(),
+            focus_log: Vec::new(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -223,6 +243,7 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.focus_log.push((node_id, focus_id));
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -274,9 +295,99 @@ impl A11y {
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();
+        self.focus_log.clear();
         self.node_bounds.clear();
-        self.action_listeners.clear();
+        self.previous_action_listeners = std::mem::take(&mut self.action_listeners);
         self.nodes.begin_frame(self.window_title.as_ref());
+    }
+
+    /// Starts recording what drawing a subtree adds, for [`Self::capture`].
+    /// `None` when accessibility isn't active this frame.
+    pub(crate) fn mark(&self) -> Option<A11yMark> {
+        self.is_active().then(|| A11yMark {
+            nodes: self.nodes.all_nodes.len(),
+            children: self.nodes.current_children().len(),
+            focusable: self.focus_log.len(),
+            active_descendant: self.nodes.active_descendant,
+        })
+    }
+
+    /// What the subtree drawn since `mark` added. The subtree is well nested:
+    /// every node it pushed has been popped, and the node that was on top of
+    /// the stack at `mark` is on top again.
+    pub(crate) fn capture(&self, mark: Option<A11yMark>) -> A11yReplay {
+        let Some(mark) = mark else {
+            return A11yReplay::default();
+        };
+        let nodes = self.nodes.all_nodes[mark.nodes..].to_vec();
+        A11yReplay {
+            active: true,
+            top_level: self.nodes.current_children()[mark.children..]
+                .iter()
+                .copied()
+                .collect(),
+            node_bounds: nodes
+                .iter()
+                .filter_map(|(id, _)| Some((*id, *self.node_bounds.get(id)?)))
+                .collect(),
+            nodes,
+            focusable: self.focus_log[mark.focusable..].to_vec(),
+            active_descendant: self
+                .nodes
+                .active_descendant
+                .filter(|_| self.nodes.active_descendant != mark.active_descendant),
+        }
+    }
+
+    /// Adds a reused subtree to this frame's tree, under the current node,
+    /// as drawing it would have. `focused` is the window's focus.
+    pub(crate) fn replay(&mut self, replay: &A11yReplay, focused: Option<FocusId>) {
+        if !self.is_active() {
+            return;
+        }
+        self.nodes.replay(&replay.top_level, &replay.nodes);
+        self.node_bounds.extend(replay.node_bounds.iter().copied());
+        for &(node_id, focus_id) in &replay.focusable {
+            self.set_focusable(node_id, focus_id);
+            if focused == Some(focus_id) {
+                self.set_focus(node_id);
+            }
+        }
+        // Focus moving refreshes the window, so it is where it was when this
+        // was captured, and the claim still holds.
+        if let Some(node_id) = replay.active_descendant {
+            self.nodes.set_active_descendant(node_id);
+        }
+    }
+
+    /// Moves a reused subtree's action listeners over from the previous frame:
+    /// elements register them while painting, and a reused subtree doesn't
+    /// paint.
+    pub(crate) fn reuse_action_listeners(&mut self, replay: &A11yReplay) {
+        if !self.is_active() {
+            return;
+        }
+        for (node_id, _) in &replay.nodes {
+            if let Some(listeners) = self.previous_action_listeners.remove(node_id) {
+                self.action_listeners
+                    .entry(*node_id)
+                    .or_default()
+                    .extend(listeners);
+            }
+        }
+    }
+
+    /// Turns accessibility on, as when assistive technology connects. The
+    /// window must be refreshed for the next frame to build a tree.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn activate_for_tests(&mut self) {
+        self.active_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// The tree sent for the last frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update()
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
@@ -297,6 +408,33 @@ impl A11y {
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+}
+
+/// Where the accessibility state stood when GPUI started drawing a subtree it
+/// may reuse on later frames. See [`A11y::capture`].
+pub(crate) struct A11yMark {
+    nodes: usize,
+    children: usize,
+    focusable: usize,
+    active_descendant: Option<NodeId>,
+}
+
+/// What drawing a subtree added to the accessibility state, replayed on frames
+/// that reuse the subtree instead of drawing it (see "Reused subtrees" in the
+/// module docs).
+#[derive(Default)]
+pub(crate) struct A11yReplay {
+    /// Whether accessibility was active when this was captured. A capture made
+    /// while it was off is empty, and can't stand in for the subtree in a
+    /// frame where it is on.
+    pub(crate) active: bool,
+    /// The subtree's outermost nodes: children of whichever node encloses it.
+    top_level: SmallVec<[NodeId; 4]>,
+    /// Every node the subtree finished, children already in place.
+    nodes: Vec<(NodeId, accesskit::Node)>,
+    node_bounds: Vec<(NodeId, Bounds<Pixels>)>,
+    focusable: Vec<(NodeId, FocusId)>,
+    active_descendant: Option<NodeId>,
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -458,6 +596,29 @@ impl A11yNodeBuilder {
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
         self.nodes_stack.last_mut()
+    }
+
+    /// The children the top-of-stack node has so far.
+    fn current_children(&self) -> &[NodeId] {
+        self.nodes_stack.last().map_or(&[], |node| node.children())
+    }
+
+    /// Adds finished nodes captured on an earlier frame ([`A11yReplay`]).
+    /// `top_level` become children of the top-of-stack node.
+    fn replay(&mut self, top_level: &[NodeId], nodes: &[(NodeId, accesskit::Node)]) {
+        let mut discarded = SmallVec::<[NodeId; 2]>::new();
+        for (id, node) in nodes {
+            if self.can_push(*id) {
+                self.all_nodes.push((*id, node.clone()));
+            } else {
+                discarded.push(*id);
+            }
+        }
+        if let Some(parent) = self.nodes_stack.last_mut() {
+            for id in top_level.iter().filter(|id| !discarded.contains(id)) {
+                parent.push_child(*id);
+            }
+        }
     }
 
     /// Pop the current node off the stack and finalize it into the all_nodes

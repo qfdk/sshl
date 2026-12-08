@@ -72,7 +72,7 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 
-use self::a11y::A11y;
+use self::a11y::{A11y, A11yReplay};
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
@@ -1036,6 +1036,9 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    /// What the deferred element added to the accessibility tree when it was
+    /// last prepainted, replayed when its prepaint is reused.
+    a11y: Rc<A11yReplay>,
 }
 
 pub(crate) struct Frame {
@@ -4149,6 +4152,7 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
+                    let a11y_mark = self.a11y.mark();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4158,9 +4162,11 @@ impl Window {
                             });
                         });
                     });
-                    self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
-                        accessed_entities;
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
+                    let a11y = Rc::new(self.a11y.capture(a11y_mark));
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.accessed_entities = accessed_entities;
+                    deferred_draw.element = Some(element);
+                    deferred_draw.a11y = a11y;
                 } else {
                     cx.entities.extend_accessed(
                         self.next_frame.deferred_draws[deferred_draw_ix]
@@ -4169,6 +4175,8 @@ impl Window {
                             .copied(),
                     );
                     self.reuse_prepaint(prepaint_range);
+                    let a11y = self.next_frame.deferred_draws[deferred_draw_ix].a11y.clone();
+                    self.a11y.replay(&a11y, self.focus);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4215,6 +4223,7 @@ impl Window {
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
+                self.a11y.reuse_action_listeners(&deferred_draw.a11y);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4289,6 +4298,7 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    a11y: deferred_draw.a11y.clone(),
                 }),
         );
     }
@@ -4772,6 +4782,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            a11y: Rc::default(),
         });
     }
 
@@ -7302,6 +7313,27 @@ impl Window {
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Turns accessibility on, as when assistive technology connects (the test
+    /// platform never does), and refreshes the window so the next frame builds
+    /// a tree.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn activate_a11y_for_tests(&mut self) {
+        self.a11y.activate_for_tests();
+        self.refresh();
+    }
+
+    /// The accessibility tree sent for the last frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn a11y_tree_for_tests(&self) -> Option<accesskit::TreeUpdate> {
+        self.a11y.last_tree_update().cloned()
+    }
+
+    /// Delivers an accessibility action, as assistive technology would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn a11y_action_for_tests(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        self.handle_a11y_action(request, cx);
     }
 
     /// Register a listener for an accessibility action on a specific node.

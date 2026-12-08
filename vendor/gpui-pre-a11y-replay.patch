@@ -1,0 +1,407 @@
+diff -ruN a/src/view.rs b/src/view.rs
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -4,7 +4,7 @@
+     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
+     StyleRefinement, TextStyle, WeakEntity,
+ };
+-use crate::{Empty, Window};
++use crate::{Empty, Window, window::a11y::A11yReplay};
+ use anyhow::Result;
+ use collections::FxHashSet;
+ use refineable::Refineable;
+@@ -327,6 +327,9 @@
+     /// The entities the view accessed while it was last drawn, in any phase,
+     /// restored when its prepaint is reused so the window stays subscribed.
+     accessed_entities: FxHashSet<EntityId>,
++    /// What the view added to the accessibility tree when it was last drawn,
++    /// replayed while its prepaint and paint are reused.
++    a11y: A11yReplay,
+ }
+ 
+ struct ViewElementCacheKey {
+@@ -556,9 +559,12 @@
+                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                     && !window.dirty_views.contains(&entity_id)
+                     && !window.refreshing
++                    && (element_state.a11y.active || !window.a11y.is_active())
+                 {
+                     let prepaint_start = window.prepaint_index();
+                     window.reuse_prepaint(element_state.prepaint_range.clone());
++                    let focused = window.focus;
++                    window.a11y.replay(&element_state.a11y, focused);
+                     cx.entities
+                         .extend_accessed(element_state.accessed_entities.iter().copied());
+                     let prepaint_end = window.prepaint_index();
+@@ -569,12 +575,14 @@
+ 
+                 let refreshing = mem::replace(&mut window.refreshing, true);
+                 let prepaint_start = window.prepaint_index();
++                let a11y_mark = window.a11y.mark();
+                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
+                     let mut element = render(window, cx);
+                     element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
+                     element.prepaint_at(bounds.origin, window, cx);
+                     element
+                 });
++                let a11y = window.a11y.capture(a11y_mark);
+ 
+                 let prepaint_end = window.prepaint_index();
+                 window.refreshing = refreshing;
+@@ -591,6 +599,7 @@
+                             text_style,
+                             opacity,
+                         },
++                        a11y,
+                     },
+                 )
+             },
+@@ -645,6 +654,7 @@
+                         element_state.cache_key.opacity = opacity;
+                     } else {
+                         window.reuse_paint(element_state.paint_range.clone());
++                        window.a11y.reuse_action_listeners(&element_state.a11y);
+                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                             window.request_animation_frame();
+                         }
+diff -ruN a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
+--- a/src/window/a11y/debug.rs
++++ b/src/window/a11y/debug.rs
+@@ -96,6 +96,12 @@
+         self.last_node_info = node_info.clone();
+     }
+ 
++    /// The tree sent for the last frame.
++    #[cfg(any(test, feature = "test-support"))]
++    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
++        self.last_tree_update.as_ref()
++    }
++
+     /// Serialize the last tree update to a readable JSON string. Node ids are
+     /// replaced with short ephemeral ids (`a`, `b`, ..., `z`, `aa`, ...).
+     pub(crate) fn to_json(&self) -> Option<String> {
+diff -ruN a/src/window/a11y.rs b/src/window/a11y.rs
+--- a/src/window/a11y.rs
++++ b/src/window/a11y.rs
+@@ -96,6 +96,17 @@
+ //!
+ //! These are cleared at the start of a frame, and re-populated during painting.
+ //!
++//! ### Reused subtrees
++//!
++//! GPUI can reuse a subtree's prepaint and paint from the previous frame
++//! instead of drawing it again: a cached view that wasn't notified, and the
++//! deferred draws inside one. Its elements don't run, so they don't push their
++//! nodes. While the subtree is drawn, [`A11y::mark`] and [`A11y::capture`]
++//! record what it added (its nodes, bounds, focusable nodes, active descendant)
++//! into an [`A11yReplay`], and on frames that reuse it [`A11y::replay`] adds
++//! the same again and [`A11y::reuse_action_listeners`] carries its listeners
++//! over from the previous frame.
++//!
+ //! [`NodeId`]: accesskit::NodeId
+ 
+ use crate::*;
+@@ -149,6 +160,13 @@
+     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
++    /// The previous frame's action listeners, kept for one more frame: a
++    /// reused subtree doesn't paint, so its listeners are moved over from here
++    /// ([`Self::reuse_action_listeners`]).
++    previous_action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
++    /// Every [`Self::set_focusable`] call this frame, in order, so that a
++    /// capture can tell which ones happened inside it.
++    focus_log: Vec<(NodeId, FocusId)>,
+     /// The window's title, used to label the root node so assistive
+     /// technology can tell windows apart.
+     window_title: Option<SharedString>,
+@@ -177,6 +195,8 @@
+             focus_ids: FxHashMap::default(),
+             node_bounds: FxHashMap::default(),
+             action_listeners: FxHashMap::default(),
++            previous_action_listeners: FxHashMap::default(),
++            focus_log: Vec::new(),
+             window_title,
+             last_focus_without_node: None,
+             debug: debug::A11yDebug::default(),
+@@ -223,6 +243,7 @@
+ 
+     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+         self.focus_ids.insert(node_id, focus_id);
++        self.focus_log.push((node_id, focus_id));
+     }
+ 
+     /// Report `node_id` as the currently-focused node, if it is present in the
+@@ -274,11 +295,101 @@
+     /// Clear per-frame state and push the root node to start a new frame.
+     pub(crate) fn begin_frame(&mut self) {
+         self.focus_ids.clear();
++        self.focus_log.clear();
+         self.node_bounds.clear();
+-        self.action_listeners.clear();
++        self.previous_action_listeners = std::mem::take(&mut self.action_listeners);
+         self.nodes.begin_frame(self.window_title.as_ref());
+     }
+ 
++    /// Starts recording what drawing a subtree adds, for [`Self::capture`].
++    /// `None` when accessibility isn't active this frame.
++    pub(crate) fn mark(&self) -> Option<A11yMark> {
++        self.is_active().then(|| A11yMark {
++            nodes: self.nodes.all_nodes.len(),
++            children: self.nodes.current_children().len(),
++            focusable: self.focus_log.len(),
++            active_descendant: self.nodes.active_descendant,
++        })
++    }
++
++    /// What the subtree drawn since `mark` added. The subtree is well nested:
++    /// every node it pushed has been popped, and the node that was on top of
++    /// the stack at `mark` is on top again.
++    pub(crate) fn capture(&self, mark: Option<A11yMark>) -> A11yReplay {
++        let Some(mark) = mark else {
++            return A11yReplay::default();
++        };
++        let nodes = self.nodes.all_nodes[mark.nodes..].to_vec();
++        A11yReplay {
++            active: true,
++            top_level: self.nodes.current_children()[mark.children..]
++                .iter()
++                .copied()
++                .collect(),
++            node_bounds: nodes
++                .iter()
++                .filter_map(|(id, _)| Some((*id, *self.node_bounds.get(id)?)))
++                .collect(),
++            nodes,
++            focusable: self.focus_log[mark.focusable..].to_vec(),
++            active_descendant: self
++                .nodes
++                .active_descendant
++                .filter(|_| self.nodes.active_descendant != mark.active_descendant),
++        }
++    }
++
++    /// Adds a reused subtree to this frame's tree, under the current node,
++    /// as drawing it would have. `focused` is the window's focus.
++    pub(crate) fn replay(&mut self, replay: &A11yReplay, focused: Option<FocusId>) {
++        if !self.is_active() {
++            return;
++        }
++        self.nodes.replay(&replay.top_level, &replay.nodes);
++        self.node_bounds.extend(replay.node_bounds.iter().copied());
++        for &(node_id, focus_id) in &replay.focusable {
++            self.set_focusable(node_id, focus_id);
++            if focused == Some(focus_id) {
++                self.set_focus(node_id);
++            }
++        }
++        // Focus moving refreshes the window, so it is where it was when this
++        // was captured, and the claim still holds.
++        if let Some(node_id) = replay.active_descendant {
++            self.nodes.set_active_descendant(node_id);
++        }
++    }
++
++    /// Moves a reused subtree's action listeners over from the previous frame:
++    /// elements register them while painting, and a reused subtree doesn't
++    /// paint.
++    pub(crate) fn reuse_action_listeners(&mut self, replay: &A11yReplay) {
++        if !self.is_active() {
++            return;
++        }
++        for (node_id, _) in &replay.nodes {
++            if let Some(listeners) = self.previous_action_listeners.remove(node_id) {
++                self.action_listeners
++                    .entry(*node_id)
++                    .or_default()
++                    .extend(listeners);
++            }
++        }
++    }
++
++    /// Turns accessibility on, as when assistive technology connects. The
++    /// window must be refreshed for the next frame to build a tree.
++    #[cfg(any(test, feature = "test-support"))]
++    pub(crate) fn activate_for_tests(&mut self) {
++        self.active_flag.store(true, Ordering::SeqCst);
++    }
++
++    /// The tree sent for the last frame.
++    #[cfg(any(test, feature = "test-support"))]
++    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
++        self.debug.last_tree_update()
++    }
++
+     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
+     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+         let update = self.nodes.finalize();
+@@ -299,6 +410,33 @@
+     }
+ }
+ 
++/// Where the accessibility state stood when GPUI started drawing a subtree it
++/// may reuse on later frames. See [`A11y::capture`].
++pub(crate) struct A11yMark {
++    nodes: usize,
++    children: usize,
++    focusable: usize,
++    active_descendant: Option<NodeId>,
++}
++
++/// What drawing a subtree added to the accessibility state, replayed on frames
++/// that reuse the subtree instead of drawing it (see "Reused subtrees" in the
++/// module docs).
++#[derive(Default)]
++pub(crate) struct A11yReplay {
++    /// Whether accessibility was active when this was captured. A capture made
++    /// while it was off is empty, and can't stand in for the subtree in a
++    /// frame where it is on.
++    pub(crate) active: bool,
++    /// The subtree's outermost nodes: children of whichever node encloses it.
++    top_level: SmallVec<[NodeId; 4]>,
++    /// Every node the subtree finished, children already in place.
++    nodes: Vec<(NodeId, accesskit::Node)>,
++    node_bounds: Vec<(NodeId, Bounds<Pixels>)>,
++    focusable: Vec<(NodeId, FocusId)>,
++    active_descendant: Option<NodeId>,
++}
++
+ /// Builder API for synthetic children. See the docs for
+ /// [`Element::a11y_synthetic_children`].
+ pub struct A11ySubtreeBuilder<'a> {
+@@ -458,6 +596,29 @@
+ 
+     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
+         self.nodes_stack.last_mut()
++    }
++
++    /// The children the top-of-stack node has so far.
++    fn current_children(&self) -> &[NodeId] {
++        self.nodes_stack.last().map_or(&[], |node| node.children())
++    }
++
++    /// Adds finished nodes captured on an earlier frame ([`A11yReplay`]).
++    /// `top_level` become children of the top-of-stack node.
++    fn replay(&mut self, top_level: &[NodeId], nodes: &[(NodeId, accesskit::Node)]) {
++        let mut discarded = SmallVec::<[NodeId; 2]>::new();
++        for (id, node) in nodes {
++            if self.can_push(*id) {
++                self.all_nodes.push((*id, node.clone()));
++            } else {
++                discarded.push(*id);
++            }
++        }
++        if let Some(parent) = self.nodes_stack.last_mut() {
++            for id in top_level.iter().filter(|id| !discarded.contains(id)) {
++                parent.push_child(*id);
++            }
++        }
+     }
+ 
+     /// Pop the current node off the stack and finalize it into the all_nodes
+diff -ruN a/src/window.rs b/src/window.rs
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -72,7 +72,7 @@
+ 
+ pub use a11y::A11ySubtreeBuilder;
+ 
+-use self::a11y::A11y;
++use self::a11y::{A11y, A11yReplay};
+ #[cfg(not(target_family = "wasm"))]
+ use self::a11y::ROOT_NODE_ID;
+ use crate::util::{
+@@ -1036,6 +1036,9 @@
+     /// The entities the deferred element accessed while it was last drawn, in
+     /// any phase, restored when its prepaint is reused.
+     accessed_entities: FxHashSet<EntityId>,
++    /// What the deferred element added to the accessibility tree when it was
++    /// last prepainted, replayed when its prepaint is reused.
++    a11y: Rc<A11yReplay>,
+ }
+ 
+ pub(crate) struct Frame {
+@@ -4149,6 +4152,7 @@
+ 
+                 let prepaint_start = self.prepaint_index();
+                 if let Some(mut element) = element {
++                    let a11y_mark = self.a11y.mark();
+                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                         self.with_rendered_view(current_view, |window| {
+                             window.with_rem_size(Some(rem_size), |window| {
+@@ -4158,9 +4162,11 @@
+                             });
+                         });
+                     });
+-                    self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
+-                        accessed_entities;
+-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
++                    let a11y = Rc::new(self.a11y.capture(a11y_mark));
++                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
++                    deferred_draw.accessed_entities = accessed_entities;
++                    deferred_draw.element = Some(element);
++                    deferred_draw.a11y = a11y;
+                 } else {
+                     cx.entities.extend_accessed(
+                         self.next_frame.deferred_draws[deferred_draw_ix]
+@@ -4169,6 +4175,8 @@
+                             .copied(),
+                     );
+                     self.reuse_prepaint(prepaint_range);
++                    let a11y = self.next_frame.deferred_draws[deferred_draw_ix].a11y.clone();
++                    self.a11y.replay(&a11y, self.focus);
+                 }
+                 let prepaint_end = self.prepaint_index();
+                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
+@@ -4215,6 +4223,7 @@
+                 deferred_draw.accessed_entities.extend(accessed_entities);
+             } else {
+                 self.reuse_paint(deferred_draw.paint_range.clone());
++                self.a11y.reuse_action_listeners(&deferred_draw.a11y);
+             }
+             let paint_end = self.paint_index();
+             deferred_draw.paint_range = paint_start..paint_end;
+@@ -4289,6 +4298,7 @@
+                     prepaint_range: deferred_draw.prepaint_range.clone(),
+                     paint_range: deferred_draw.paint_range.clone(),
+                     accessed_entities: deferred_draw.accessed_entities.clone(),
++                    a11y: deferred_draw.a11y.clone(),
+                 }),
+         );
+     }
+@@ -4772,6 +4782,7 @@
+             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
+             paint_range: PaintIndex::default()..PaintIndex::default(),
+             accessed_entities: FxHashSet::default(),
++            a11y: Rc::default(),
+         });
+     }
+ 
+@@ -7302,6 +7313,27 @@
+     /// Debug representation of the last frame's accessibility information.
+     pub fn debug_a11y_tree_json(&self) -> Option<String> {
+         self.a11y.debug_tree_json()
++    }
++
++    /// Turns accessibility on, as when assistive technology connects (the test
++    /// platform never does), and refreshes the window so the next frame builds
++    /// a tree.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn activate_a11y_for_tests(&mut self) {
++        self.a11y.activate_for_tests();
++        self.refresh();
++    }
++
++    /// The accessibility tree sent for the last frame.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn a11y_tree_for_tests(&self) -> Option<accesskit::TreeUpdate> {
++        self.a11y.last_tree_update().cloned()
++    }
++
++    /// Delivers an accessibility action, as assistive technology would.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn a11y_action_for_tests(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
++        self.handle_a11y_action(request, cx);
+     }
+ 
+     /// Register a listener for an accessibility action on a specific node.

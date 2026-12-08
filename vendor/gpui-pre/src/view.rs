@@ -4,7 +4,7 @@ use crate::{
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
-use crate::{Empty, Window};
+use crate::{Empty, Window, window::a11y::A11yReplay};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
@@ -327,6 +327,9 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// What the view added to the accessibility tree when it was last drawn,
+    /// replayed while its prepaint and paint are reused.
+    a11y: A11yReplay,
 }
 
 struct ViewElementCacheKey {
@@ -556,9 +559,12 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && (element_state.a11y.active || !window.a11y.is_active())
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
+                    let focused = window.focus;
+                    window.a11y.replay(&element_state.a11y, focused);
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
@@ -569,12 +575,14 @@ fn prepaint_view(
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
+                let a11y_mark = window.a11y.mark();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
                     element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
                     element.prepaint_at(bounds.origin, window, cx);
                     element
                 });
+                let a11y = window.a11y.capture(a11y_mark);
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
@@ -591,6 +599,7 @@ fn prepaint_view(
                             text_style,
                             opacity,
                         },
+                        a11y,
                     },
                 )
             },
@@ -645,6 +654,7 @@ fn paint_view(
                         element_state.cache_key.opacity = opacity;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
+                        window.a11y.reuse_action_listeners(&element_state.a11y);
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
