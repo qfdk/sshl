@@ -757,6 +757,50 @@ pub async fn file_upload_sudo(
     Ok(())
 }
 
+/// 编辑器存回一个登录用户没有写权限的文件（用户确认用 sudo 之后）：先验 sudo、建 0700 暂存区，以登录用户把内容传进去，
+/// 再以 root 写进原来那个文件（[`sudo_write_command`]）。不像 [`file_upload_sudo`] 那样解包成目录属主的新文件：
+/// 改的是 /etc/nginx/nginx.conf 这类文件，属主、权限都要原样。sudo 密码同 [`file_upload_sudo`]。
+pub async fn file_save_sudo(
+    events: &Events,
+    state: &AppState,
+    session_id: String,
+    local_path: String,
+    remote_path: String,
+    sudo_password: Option<String>,
+    credential: Option<String>,
+) -> AppResult<()> {
+    let session = state.get(&session_id).await
+        .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
+    let sftp = sftp_for(&session).await?;
+    let password = pick_sudo_password(session.connection_id.as_deref(), credential.as_deref(), sudo_password, load_secret)?;
+    let input = password.as_ref().map(|p| format!("{p}\n"));
+    let stdin = input.as_deref().map(str::as_bytes);
+
+    let (status, out, err) = exec_capture(open_exec_channel(&session).await?, &sudo_prepare_command(password.is_some()), stdin).await?;
+    let staging = staging_from_prepare(status, &out, &err)?;
+
+    let written = async {
+        let staged = join_remote(&staging, "content");
+        upload_file_to(events, &sftp, &session_id, &local_path, &staged, &remote_path).await?;
+        let cmd = sudo_write_command(password.is_some(), &staging, &staged, &remote_path);
+        exec_capture(open_exec_channel(&session).await?, &cmd, stdin).await
+    }.await;
+    let (status, _, err) = match written {
+        Ok(done) => done,
+        Err(e) => {
+            // 没走到「写回 + 删暂存区」那条命令（传暂存失败 / 通道出错）：单独删暂存区
+            if let Ok(channel) = open_exec_channel(&session).await {
+                let _ = exec_capture(channel, &format!("rm -rf -- {}", shell_quote(&staging)), None).await;
+            }
+            return Err(e);
+        }
+    };
+    if status != 0 {
+        return Err(AppError::Other(format!("{}: {}", sudo_failure(&err), err.trim())));
+    }
+    Ok(())
+}
+
 /// 上传一个本地文件到 `remote_path`（新建或截断）。`on_progress` 接收累计已传字节数，调用方负责节流。
 /// 读本地文件、写远端或收尾任一步出错，远端句柄照样关掉（见 close_in_background）。
 /// 上传一个文件。先写同目录的隐藏临时文件 `.<名字>.<随机>.sshl-part`，传完再换成目标名：中途断线、出错、
@@ -1836,6 +1880,25 @@ pub async fn file_change_owner(
 /// 管道的退出码只看解包端，打包端失败（条目读不了等）时解包端拿到空 / 不完整的归档照样返回 0。
 /// 远端 sh 可能是 dash / busybox ash，不靠 pipefail：打包端失败时经 fd 3 把退出码带出来，
 /// 解包端失败优先报解包端的退出码，其次报打包端的。
+/// 编辑器 sudo 存回的那条命令：以 root 把暂存的内容（`staged`）写进 `target` 原来那个文件（`cat > 目标`，同 sudoedit 存回）：
+/// 属主、属组、权限、ACL 都不变，inode 也不变。只写已有的普通文件，跟随链接（同打开时读的那个）；不在了不建出新文件。
+/// 无论成败都删暂存区（`staging`）。
+fn sudo_write_command(with_password: bool, staging: &str, staged: &str, target: &str) -> String {
+    let auth = if with_password { "-S -p \"\"" } else { "-n" };
+    // 以 root 跑：$1 暂存的内容、$2 目标
+    let write = "[ -f \"$2\" ] || { echo \"not a regular file: $2\" >&2; exit 1; }; cat -- \"$1\" > \"$2\"";
+    // 以登录用户跑，$3 是上面的脚本，$4 暂存区
+    let outer = format!(
+        "LC_ALL=C sudo {auth} sh -c \"$3\" sshl-sudo \"$1\" \"$2\"; st=$?; rm -rf -- \"$4\" 2>/dev/null; exit $st"
+    );
+    format!(
+        "sh -c '{outer}' sshl-save {} {} '{write}' {}",
+        shell_quote(staged),
+        shell_quote(target),
+        shell_quote(staging),
+    )
+}
+
 fn sudo_extract_command(with_password: bool, staging: &str, dest_dir: &str, name: &str) -> String {
     let auth = if with_password { "-S -p \"\"" } else { "-n" };
     // 以 root 跑：$1 暂存区、$2 目标目录、$3 条目名
@@ -1990,7 +2053,7 @@ mod tests {
         DIR_FILE_CONCURRENCY, DIR_OP_CONCURRENCY, DOWNLOAD_IN_FLIGHT_BYTES, DOWNLOAD_SEGMENTS, SEGMENTED_DOWNLOAD_MIN, SFTP_REQUEST_TIMEOUT_SECS,
         SFTP_STALL, TRANSFER_CHUNK, UPLOAD_IN_FLIGHT_BYTES,
     };
-    use super::{staging_from_prepare, su_needs_password, sudo_prepare_command, Via};
+    use super::{staging_from_prepare, su_needs_password, sudo_prepare_command, sudo_write_command, Via};
 
     /// 覆盖上传：临时文件的属主、属组和原文件一样才能直接换过去；属组不一样先改组，属主不一样只能直接写进目标。
     #[test]
@@ -2170,14 +2233,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 编辑器用 sudo 存回：内容写进原来那个文件（同 sudoedit），权限、inode 都不变（不像 sudo 上传那样解包成新文件、权限按 umask），
+    /// 写完删暂存区。
+    #[test]
+    fn sudo_save_writes_into_the_file_and_keeps_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("sshl-save-{}", uuid::Uuid::new_v4()));
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let target = root.join("it's app.conf");
+        std::fs::write(&target, b"old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let inode = std::fs::metadata(&target).unwrap().ino();
+        let staged = staging.join("content");
+        std::fs::write(&staged, "new 内容 $HOME `id`\n").unwrap();
+        let cmd = sudo_write_command(true, &staging.to_string_lossy(), &staged.to_string_lossy(), &target.to_string_lossy());
+        let out = run_with_fake_sudo(&cmd, b"secret\n");
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new 内容 $HOME `id`\n");
+        let meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640, "权限不变");
+        assert_eq!(meta.ino(), inode, "写进原来那个文件，不是换成新文件");
+        assert!(!staging.exists(), "写完删暂存区");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 存回的是链接（/etc/nginx/sites-enabled/acme → ../sites-available/acme）：写进它指向的文件，链接还是链接（同打开时读的那个）。
+    #[test]
+    fn sudo_save_writes_through_a_symlink() {
+        let root = std::env::temp_dir().join(format!("sshl-save-{}", uuid::Uuid::new_v4()));
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(root.join("real.conf"), b"old").unwrap();
+        std::os::unix::fs::symlink("real.conf", root.join("link.conf")).unwrap();
+        let staged = staging.join("content");
+        std::fs::write(&staged, b"new").unwrap();
+        let cmd = sudo_write_command(false, &staging.to_string_lossy(), &staged.to_string_lossy(), &root.join("link.conf").to_string_lossy());
+        let out = run_with_fake_sudo(&cmd, b"");
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(root.join("real.conf")).unwrap(), b"new");
+        assert!(std::fs::symlink_metadata(root.join("link.conf")).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// sudo 没过、文件已经不在了（或不是普通文件）：什么都不写、不建出新文件，暂存区照样删，报错认得出是哪种。
+    #[test]
+    fn sudo_save_leaves_the_target_alone_when_it_fails() {
+        let root = std::env::temp_dir().join(format!("sshl-save-{}", uuid::Uuid::new_v4()));
+        let (staging, target) = (root.join("staging"), root.join("app.conf"));
+        let run = |target: &std::path::Path, stdin: &[u8]| {
+            std::fs::create_dir_all(&staging).unwrap();
+            let staged = staging.join("content");
+            std::fs::write(&staged, b"new").unwrap();
+            let cmd = sudo_write_command(true, &staging.to_string_lossy(), &staged.to_string_lossy(), &target.to_string_lossy());
+            let out = run_with_fake_sudo(&cmd, stdin);
+            (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let (code, err) = run(&target, b"wrong\n");
+        assert_ne!(code, Some(0));
+        assert_eq!(sudo_failure(&err), "SUDO_PASSWORD_INCORRECT", "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!staging.exists(), "sudo 失败也删暂存区");
+        let missing = root.join("gone.conf");
+        let (code, err) = run(&missing, b"secret\n");
+        assert_ne!(code, Some(0));
+        assert!(err.contains("gone.conf"), "{err}");
+        assert!(!missing.exists(), "不在了就不建出来");
+        assert!(!staging.exists());
+        let (code, _) = run(&root, b"secret\n");
+        assert_ne!(code, Some(0), "目录不是普通文件");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn sudo_extract_uses_non_interactive_sudo_without_password() {
-        for cmd in [sudo_extract_command(false, "/tmp/s", "/home/bob", "f"), sudo_prepare_command(false)] {
+        for cmd in [sudo_extract_command(false, "/tmp/s", "/home/bob", "f"), sudo_prepare_command(false), sudo_write_command(false, "/tmp/s", "/tmp/s/c", "/etc/f")] {
             assert!(cmd.contains("sudo -n "), "{cmd}");
             assert!(!cmd.contains("-S"), "{cmd}");
         }
         // 密码经 stdin 只给一次 sudo -S（root 里那层 sudo -u 不要密码）
-        for cmd in [sudo_extract_command(true, "/tmp/s", "/home/bob", "f"), sudo_prepare_command(true)] {
+        for cmd in [sudo_extract_command(true, "/tmp/s", "/home/bob", "f"), sudo_prepare_command(true), sudo_write_command(true, "/tmp/s", "/tmp/s/c", "/etc/f")] {
             assert_eq!(cmd.matches("sudo -S -p \"\" ").count(), 1, "{cmd}");
         }
     }

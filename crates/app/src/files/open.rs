@@ -31,6 +31,12 @@ pub fn open_with_local(name: &str, head: &[u8]) -> Option<OpenWith> {
     (!head.contains(&0)).then_some(OpenWith::TextEditor)
 }
 
+/// 服务器上的这个文件双击时进 SSHL 的编辑器吗：图片、PDF、音视频照旧交给本机程序看，超过 `editor::MAX_BYTES` 的也是
+/// （编辑器整个读进内存）。别的读下来看：是 UTF-8 文本才进编辑器（`editor::text::decode`），不是的照旧交给本机程序。
+pub fn edits_in_sshl(name: &str, size: u64) -> bool {
+    !viewable(name) && size <= crate::editor::MAX_BYTES
+}
+
 fn viewable(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| VIEWABLE.contains(&extension.to_ascii_lowercase().as_str()))
 }
@@ -74,6 +80,19 @@ mod tests {
         }
         assert_eq!(open_with("empty.log", b""), Some(OpenWith::TextEditor), "空文件");
         assert_eq!(open_with("报告.txt", "中文内容".as_bytes()), Some(OpenWith::TextEditor));
+    }
+
+    /// 双击服务器上的文件：配置、脚本、没扩展名的进 SSHL 的编辑器；图片、PDF、音视频交给本机程序看；超过 10 MB 的也交给本机程序。
+    #[test]
+    fn remote_text_files_open_in_the_built_in_editor() {
+        for name in ["nginx.conf", "Dockerfile", ".env", "deploy.sh", "app.py", "config.yaml", "README", "logo.svg"] {
+            assert!(edits_in_sshl(name, 2048), "{name}");
+        }
+        for name in ["shot.png", "SHOT.JPG", "manual.pdf", "clip.mp4", "song.mp3"] {
+            assert!(!edits_in_sshl(name, 2048), "{name}");
+        }
+        assert!(edits_in_sshl("access.log", crate::editor::MAX_BYTES));
+        assert!(!edits_in_sshl("access.log", crate::editor::MAX_BYTES + 1), "太大：照旧交给本机程序");
     }
 
     #[test]

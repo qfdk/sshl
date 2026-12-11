@@ -234,6 +234,8 @@ fn run(line: &str, window: &mut gpui::Window, cx: &mut App) -> Result<(), String
             window.dispatch_action(Box::new(crate::About), cx);
             Ok(())
         }
+        // edit /etc/hostname：同在文件管理里双击当前标签那台服务器上的这个文件（进编辑器）
+        "edit" => crate::workspace::edit_remote(rest.trim(), window, cx),
         "selection" => {
             window.dispatch_action(Box::new(crate::terminal::view::LogSelection), cx);
             Ok(())

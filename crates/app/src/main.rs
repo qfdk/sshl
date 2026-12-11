@@ -11,6 +11,7 @@ mod backend;
 mod connection_dialog;
 #[cfg(any(debug_assertions, feature = "devhook"))]
 mod devhook;
+mod editor;
 mod favorites;
 mod files;
 mod fullscreen;

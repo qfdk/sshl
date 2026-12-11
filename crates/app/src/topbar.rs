@@ -13,7 +13,6 @@ use crate::groups::{self, Side};
 use crate::keymap;
 use crate::settings;
 use crate::sidebar::{DragPreview, sidebar_toggle_button};
-use crate::terminal::frame::Rgb;
 use crate::theme::{self, term, ui};
 use crate::ui::{self as kit, Variant};
 use crate::workspace::{
@@ -71,30 +70,12 @@ impl TabRename {
 /// 紧凑标题栏里标签、按钮的高度（细条 `COMPACT_BAR_HEIGHT` 上下各留 4pt）。
 const COMPACT_CONTROL: f32 = 24.;
 
-/// 紧凑标题栏铺在终端上时字和图标的颜色：同 Ghostty 的标题栏，深底用白、浅底用黑（不用终端前景色：
-/// 前景是黄的、绿的配色上，标签会成一排彩色的字），再按不透明度分出层次。
-fn ink(t: &term::Theme) -> Rgb {
-    if t.is_light() { Rgb::hex(0x000000) } else { Rgb::hex(0xffffff) }
-}
-
 /// 当前标签的字。
 const COMPACT_INK_ALPHA: f32 = 0.9;
 
 /// 没选中的标签、图标：从 45% 不透明往上找，到叠在底色上对底色 ≥ 4.5:1 为止。
-fn muted_alpha(t: &term::Theme) -> f32 {
-    (9..18).map(|step| step as f32 * 0.05).find(|&a| contrast(blend(ink(t), t.background, a), t.background) >= 4.5).unwrap_or(COMPACT_INK_ALPHA)
-}
-
-/// 前景色按 `a` 的不透明度叠在底色上的样子。
-fn blend(fg: Rgb, bg: Rgb, a: f32) -> Rgb {
-    let mix = |f: u8, b: u8| (f32::from(f) * a + f32::from(b) * (1. - a)).round() as u8;
-    Rgb { r: mix(fg.r, bg.r), g: mix(fg.g, bg.g), b: mix(fg.b, bg.b) }
-}
-
-/// WCAG 对比度。
-fn contrast(a: Rgb, b: Rgb) -> f32 {
-    let (a, b) = (term::luminance(a), term::luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+pub(crate) fn muted_alpha(t: &term::Theme) -> f32 {
+    (9..18).map(|step| step as f32 * 0.05).find(|&a| term::contrast(term::blend(t.ink(), t.background, a), t.background) >= 4.5).unwrap_or(COMPACT_INK_ALPHA)
 }
 
 /// 紧凑标题栏（设置 →「外观」，仿 Ghostty；侧栏收起时）的配色。铺在终端（和没会话时的空页面）上面时取终端配色，
@@ -117,7 +98,7 @@ pub(crate) struct CompactBar {
 
 impl CompactBar {
     fn over_terminal(t: &term::Theme) -> Self {
-        let ink = term::hsla(ink(t));
+        let ink = term::hsla(t.ink());
         let fg = ink.opacity(COMPACT_INK_ALPHA);
         Self {
             bg: Some(term::hsla(t.background)),
@@ -241,7 +222,8 @@ impl Workspace {
         let sidebar_collapsed = settings.sidebar_collapsed;
         // 紧凑标题栏：底下是终端（或没会话时同样是终端底色的空页面）就取终端配色，文件管理 / 系统页上取界面的
         let bar = settings.compact_bar().then(|| {
-            if self.active_session().is_none() || self.main_tab == MainTab::Terminal {
+            // 编辑区也是终端配色（用户选的「编辑区跟终端配色」），同终端页
+            if self.active_session().is_none() || matches!(self.main_tab, MainTab::Terminal | MainTab::Editor) {
                 CompactBar::over_terminal(settings.terminal_theme())
             } else {
                 CompactBar::over_ui()
@@ -318,11 +300,11 @@ impl Workspace {
         measured(self.top_bar_height.clone(), bar_element).into_any_element()
     }
 
-    /// 终端 / 文件管理 / 系统（本机标签没有文件管理）。
+    /// 终端 / 文件管理 / 编辑器 / 系统（本机标签没有文件管理，没开着文件的没有编辑器）。
     fn main_tabs(&self, local: bool, bar: Option<CompactBar>, cx: &mut Context<Self>) -> AnyElement {
         let hints = self.hint_visible;
         let this = cx.entity().downgrade();
-        let tabs = main_tabs_for(local);
+        let tabs = main_tabs_for(local, self.active.as_deref().is_some_and(|id| self.editing(id, cx)));
         let control = match bar {
             None => {
                 let options: Vec<(MainTab, Option<Icon>, SharedString)> = tabs.iter().map(|&tab| (tab, None, main_tab_label(tab).into())).collect();
@@ -871,6 +853,7 @@ fn main_tab_label(tab: MainTab) -> &'static str {
     match tab {
         MainTab::Terminal => tr!("终端"),
         MainTab::Files => tr!("文件管理"),
+        MainTab::Editor => tr!("编辑器"),
         MainTab::System => tr!("系统"),
     }
 }
@@ -880,6 +863,7 @@ fn main_tab_command(tab: MainTab) -> &'static str {
     match tab {
         MainTab::Terminal => "show-terminal",
         MainTab::Files => "show-files",
+        MainTab::Editor => "show-editor",
         MainTab::System => "show-system",
     }
 }
@@ -909,6 +893,7 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+    use crate::terminal::frame::Rgb;
 
     #[test]
     fn enter_and_escape_reach_the_tab_rename_before_the_input_box() {
@@ -986,16 +971,16 @@ mod tests {
         for t in term::THEMES {
             let bg = t.background;
             let alpha = muted_alpha(t);
-            let (current, muted) = (blend(ink(t), bg, COMPACT_INK_ALPHA), blend(ink(t), bg, alpha));
-            assert!(contrast(current, bg) >= 4.5, "{}：当前标签 {:.2}:1", t.name, contrast(current, bg));
-            assert!(contrast(muted, bg) >= 4.5, "{}：没选中的标签 {:.2}:1", t.name, contrast(muted, bg));
+            let (current, muted) = (term::blend(t.ink(), bg, COMPACT_INK_ALPHA), term::blend(t.ink(), bg, alpha));
+            assert!(term::contrast(current, bg) >= 4.5, "{}：当前标签 {:.2}:1", t.name, term::contrast(current, bg));
+            assert!(term::contrast(muted, bg) >= 4.5, "{}：没选中的标签 {:.2}:1", t.name, term::contrast(muted, bg));
             assert!(alpha < COMPACT_INK_ALPHA, "{}：没选中的标签和当前标签一样亮", t.name);
             // 状态色按底色深浅取界面那套的浅色 / 深色值：在终端底上不比在界面自己的底上难认（界面浅色下的绿也只有 2.3:1）
             let bar = CompactBar::over_terminal(t);
             let shell = Rgb::hex(ui::SHELL.resolve(bar.dark));
             for (name, token) in [("绿", ui::SUCCESS), ("黄", ui::WARNING), ("红", ui::DESTRUCTIVE)] {
                 let color = Rgb::hex(token.resolve(bar.dark));
-                let (here, in_ui) = (contrast(color, bg), contrast(color, shell));
+                let (here, in_ui) = (term::contrast(color, bg), term::contrast(color, shell));
                 assert!(here >= in_ui.min(3.) - 0.1, "{}：状态色{name} {here:.2}:1（界面里 {in_ui:.2}:1）", t.name);
             }
         }

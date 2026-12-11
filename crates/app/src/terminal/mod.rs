@@ -8,4 +8,5 @@ mod keys;
 mod local_path;
 pub mod view;
 
+pub use glyphs::without_ligatures;
 pub use view::{Metrics, Status, TerminalEvent, TerminalView};

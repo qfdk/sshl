@@ -2,6 +2,7 @@
 //! 回车 = 确认（默认按钮），Esc = 取消；最后一个关掉后焦点还给弹出前的地方（多半是终端）。
 //! 弹出时选中默认按钮（画焦点框）；Tab / ⇧Tab 在框里的按钮（和密码框、复选框）之间转、出不了框，空格或回车按下选中的那个（同系统对话框）。
 //! 进度框（`progress`，「更新并重启」用）只有「取消」：回车、空格不会误按到它，Esc 取消；说明和进度条由调用方改，做完了由调用方关掉。
+//! 三选一（`choose`，关掉没保存的文件时「保存 / 不保存 / 取消」）：第三个按钮在最左边（同 macOS 的存储提示），⌘D 直接按它。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,8 @@ pub struct Options {
     pub destructive: bool,
     /// 按钮上方的复选框（`confirm_with_check` 用），如「剩下的也这样处理」。
     pub checkbox: Option<SharedString>,
+    /// 三选一（`choose`）里左边那个按钮，如「不保存」。
+    pub alternative: Option<SharedString>,
 }
 
 impl Options {
@@ -47,6 +50,7 @@ impl Options {
             cancel_label: tr!("取消").into(),
             destructive: false,
             checkbox: None,
+            alternative: None,
         }
     }
 
@@ -75,6 +79,22 @@ impl Options {
         self
     }
 
+    pub fn alternative(mut self, label: impl Into<SharedString>) -> Self {
+        self.alternative = Some(label.into());
+        self
+    }
+
+}
+
+/// 三选一（`choose`）的回答。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// 默认按钮（保存）。
+    Confirm,
+    /// 左边那个（不保存）。
+    Alternative,
+    /// 取消、Esc。
+    Cancel,
 }
 
 pub enum PasswordAnswer {
@@ -86,6 +106,7 @@ pub enum PasswordAnswer {
 enum Kind {
     Alert(oneshot::Sender<()>),
     Confirm(oneshot::Sender<bool>),
+    Choose(oneshot::Sender<Answer>),
     /// 带复选框的确认：回（按了确认，勾了复选框）。
     Check { checked: bool, reply: oneshot::Sender<(bool, bool)> },
     Password { choices: Vec<Choice>, choice_focus: Vec<FocusHandle>, input: Entity<InputState>, reply: oneshot::Sender<Option<PasswordAnswer>> },
@@ -98,6 +119,7 @@ enum Kind {
 enum Focused {
     Cancel,
     Ok,
+    Alternative,
     Check,
     Choice(String),
 }
@@ -113,6 +135,7 @@ pub struct PromptHost {
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     ok_focus: FocusHandle,
+    alt_focus: FocusHandle,
     check_focus: FocusHandle,
     /// 第一个提示弹出前的焦点，最后一个关掉后还回去。
     restore: Option<FocusHandle>,
@@ -130,6 +153,7 @@ pub fn init(cx: &mut App) -> Entity<PromptHost> {
         focus: cx.focus_handle(),
         cancel_focus: cx.focus_handle().tab_stop(true),
         ok_focus: cx.focus_handle().tab_stop(true),
+        alt_focus: cx.focus_handle().tab_stop(true),
         check_focus: cx.focus_handle().tab_stop(true),
         restore: None,
         input_focused: false,
@@ -157,6 +181,13 @@ pub fn alert_later(window: &mut Window, cx: &mut App, options: Options) {
 pub fn confirm(window: &mut Window, cx: &mut App, options: Options) -> oneshot::Receiver<bool> {
     let (tx, rx) = oneshot::channel();
     push(window, cx, Request { options, kind: Kind::Confirm(tx) });
+    rx
+}
+
+/// 三选一（`Options::alternative` 是第三个按钮）：回车 = 默认按钮，Esc = 取消，⌘D = 第三个。
+pub fn choose(window: &mut Window, cx: &mut App, options: Options) -> oneshot::Receiver<Answer> {
+    let (tx, rx) = oneshot::channel();
+    push(window, cx, Request { options, kind: Kind::Choose(tx) });
     rx
 }
 
@@ -281,6 +312,9 @@ impl PromptHost {
             Kind::Confirm(tx) => {
                 let _ = tx.send(ok);
             }
+            Kind::Choose(tx) => {
+                let _ = tx.send(if ok { Answer::Confirm } else { Answer::Cancel });
+            }
             Kind::Check { checked, reply } => {
                 let _ = reply.send((ok, checked));
             }
@@ -297,6 +331,17 @@ impl PromptHost {
                     let _ = cancel.send(());
                 }
             }
+        }
+        self.head_removed(window, cx);
+    }
+
+    /// 按了三选一左边那个按钮。
+    fn settle_alternative(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.queue.front().map(|request| &request.kind), Some(Kind::Choose(_))) {
+            return;
+        }
+        if let Some(Request { kind: Kind::Choose(tx), .. }) = self.queue.pop_front() {
+            let _ = tx.send(Answer::Alternative);
         }
         self.head_removed(window, cx);
     }
@@ -328,6 +373,9 @@ impl PromptHost {
         if self.ok_focus.is_focused(window) {
             return Some(Focused::Ok);
         }
+        if self.alt_focus.is_focused(window) {
+            return Some(Focused::Alternative);
+        }
         if self.check_focus.is_focused(window) {
             return Some(Focused::Check);
         }
@@ -353,6 +401,12 @@ impl PromptHost {
             cx.stop_propagation();
             return;
         }
+        let choosing = matches!(self.queue.front().map(|r| &r.kind), Some(Kind::Choose(_)));
+        if choosing && key == "d" && event.keystroke.modifiers.platform {
+            self.settle_alternative(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if key != "enter" && key != "space" {
             return;
         }
@@ -360,6 +414,7 @@ impl PromptHost {
         match self.focused(window) {
             Some(Focused::Cancel) => self.settle(false, None, window, cx),
             Some(Focused::Ok) => self.settle(true, None, window, cx),
+            Some(Focused::Alternative) => self.settle_alternative(window, cx),
             Some(Focused::Check) if key == "space" => self.toggle_check(cx),
             Some(Focused::Choice(value)) => self.settle(true, Some(value), window, cx),
             // 框本身（鼠标点了框里的空白）上的回车、空格和复选框上的回车 = 默认按钮（它画着焦点框，见 `default_ringed`）；
@@ -377,7 +432,7 @@ impl PromptHost {
             Some(Focused::Ok) => true,
             Some(Focused::Check) => !window.last_input_was_keyboard(),
             None => !password,
-            Some(Focused::Cancel | Focused::Choice(_)) => false,
+            Some(Focused::Cancel | Focused::Alternative | Focused::Choice(_)) => false,
         }
     }
 }
@@ -389,7 +444,9 @@ impl Render for PromptHost {
         };
         let ok_ringed = self.default_ringed(matches!(head.kind, Kind::Password { .. }), window);
         let cancel_ringed = self.cancel_focus.is_focused(window);
+        let alt_ringed = self.alt_focus.is_focused(window);
         let options = &head.options;
+        let alternative = matches!(head.kind, Kind::Choose(_)).then(|| options.alternative.clone()).flatten();
         let is_alert = matches!(head.kind, Kind::Alert(_));
         let password = match &head.kind {
             Kind::Password { choices, choice_focus, input, .. } => Some((choices.clone(), choice_focus.clone(), input.clone())),
@@ -483,6 +540,16 @@ impl Render for PromptHost {
             )
             .when(show_cancel || show_ok, |d| d.child(
                 kit::modal_footer()
+                    // 第三个按钮靠左，和「取消」「保存」隔开（同 macOS 的存储提示，误按不到）
+                    .when_some(alternative, |f, label| {
+                        f.child(
+                            kit::ring(kit::button("prompt-alt", Variant::Outline).track_focus(&self.alt_focus), alt_ringed)
+                                .mr_auto()
+                                .aria_label(label.clone())
+                                .child(label)
+                                .on_click(cx.listener(|host, _, window, cx| host.settle_alternative(window, cx))),
+                        )
+                    })
                     .when(show_cancel, |f| {
                         f.child(
                             kit::ring(kit::button("prompt-cancel", Variant::Outline).track_focus(&self.cancel_focus), cancel_ringed)
@@ -632,6 +699,28 @@ mod tests {
         assert!(cancelled.try_recv().is_err(), "调用方关掉的不算取消");
         assert!(!open(cx));
         assert_eq!(answer(cx, "enter"), Some(true), "关掉之后别的提示框照常");
+    }
+
+    /// 关掉没保存的文件时问「保存 / 不保存 / 取消」：三个都要能用键盘按到。「不保存」在最左边，从「保存」Tab 一下就到；
+    /// ⌘D 直接按「不保存」（同 macOS 的存储提示）。
+    #[gpui::test]
+    fn a_save_prompt_reaches_all_three_answers_by_keyboard(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut ask = |keys: &str| {
+            let mut answer = cx.update(|window, cx| choose(window, cx, Options::new("要保存对「nginx.conf」的修改吗？").confirm("保存").alternative("不保存")));
+            cx.run_until_parked();
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            answer.try_recv().ok().flatten()
+        };
+        assert_eq!(ask("enter"), Some(Answer::Confirm), "回车 = 保存");
+        assert_eq!(ask("escape"), Some(Answer::Cancel));
+        assert_eq!(ask("tab enter"), Some(Answer::Alternative));
+        assert_eq!(ask("tab space"), Some(Answer::Alternative));
+        assert_eq!(ask("tab tab enter"), Some(Answer::Cancel));
+        assert_eq!(ask("shift-tab enter"), Some(Answer::Cancel));
+        assert_eq!(ask("cmd-d"), Some(Answer::Alternative));
+        assert_eq!(answer(cx, "enter"), Some(true), "之后别的提示框照常");
     }
 
     #[gpui::test]

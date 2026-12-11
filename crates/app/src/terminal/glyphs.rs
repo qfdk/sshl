@@ -41,6 +41,11 @@ impl Shaped {
     }
 }
 
+/// 连字关掉：`===`、`->` 一格一个字（同 Ghostty 的 `font-feature = -calt` / `-liga`）。编辑器的字同终端，也用这个。
+pub fn without_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]))
+}
+
 /// 终端用的四种字重 / 斜体。
 pub(super) struct Fonts {
     pub regular: Font,
@@ -51,8 +56,7 @@ pub(super) struct Fonts {
 
 impl Fonts {
     pub fn new(family: &str) -> Self {
-        // 连字关掉：`===`、`->` 一格一个字（同 Ghostty 的 `font-feature = -calt` / `-liga`）
-        let features = FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]));
+        let features = without_ligatures();
         // 字体里没有的字依次在这几个里找，再往后才是系统按语言给的回退列表。那份列表前面是苹方、冬青黑体：
         // 中文字体里的符号是全角的（▱ 一个 em 宽），按格子放就叠到下一格上（Claude Code 进度条 ▰▰▱▱ 里的 ▱，用户报过）。
         // 所以先找 Menlo：每台 Mac 都有的等宽字体，一格 0.602 em（JetBrains Mono 0.6），同 Ghostty 主字体没有的字先找等宽字体。

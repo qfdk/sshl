@@ -62,7 +62,8 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 - Upload and download files and directories: transfers queue up one at a time, show speed and time remaining, and can be stopped midway. If a file with the same name exists, SSHL asks whether to overwrite or skip
 - Follows the terminal: wherever you `cd` in the terminal, the file manager goes too. After `sudo -i` in the terminal, the file manager also works as root
 - Drop a file onto the terminal to upload it to the terminal's current directory; star remote directories you use often (⌘D)
-- Double-click a file to open it. A remote text file opens in your local editor (images, PDFs and media in Preview or QuickTime), and every save is uploaded back; if the file changed on the server in the meantime, SSHL asks first. Saves made while the connection is down are uploaded once it reconnects
+- Double-click a remote text file to edit it right in SSHL (⌘E switches to the editor): ⌘S saves it straight back to the server, keeping its permissions; without write permission SSHL offers to save with sudo, keeping the owner too. Line numbers, undo, find and replace (⌘F / ⌥⌘F), syntax highlighting for nginx, shell, YAML, JSON, INI / systemd, TOML, Dockerfile, Python, JavaScript, PHP, SQL, XML, Markdown and Lua, in the terminal's color scheme. If the file changed on the server since you opened it, SSHL asks before overwriting; a save made while the connection is down happens as soon as it reconnects, and unsaved files are never closed without asking
+- Images, PDFs and media open in Preview or QuickTime; right-click › Open with default app opens any file in a local app, and every save there is uploaded back too
 - Rename in place: select an item and press Enter, or right-click › Rename
 - Create remote directories, change permissions (common modes in one click) and ownership
 - SFTP reuses the existing SSH session, so no extra connection is made

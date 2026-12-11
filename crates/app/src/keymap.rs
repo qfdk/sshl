@@ -10,12 +10,13 @@ use std::sync::{LazyLock, Mutex};
 
 use gpui::{App, Global, KeyBinding, Keystroke, OperatingSystem, SharedString};
 
+use crate::editor::{self, Find as EditorFind, FindNext as EditorFindNext, FindPrev as EditorFindPrev, FindReplace, Save};
 use crate::files::{RenameFile, SelectAllFiles, ToggleBookmark, ToggleHiddenFiles};
 use crate::settings;
 use crate::terminal::view::{self as term, Copy, Find, FindNext, FindPrev, Paste, SelectAll, ZoomIn, ZoomOut, ZoomReset};
 use crate::workspace::{
-    CloseTab, Minimize, NewConnection, NewLocalTerminal, NextTab, OpenQuickConnect, OpenSettings, PrevTab, SelectTab, ShowFavorites, ShowFiles,
-    ShowSnippets, ShowSystem, ShowTerminal, ToggleFullScreen, ToggleSidebar,
+    CloseTab, Minimize, NewConnection, NewLocalTerminal, NextTab, OpenQuickConnect, OpenSettings, PrevTab, SelectTab, ShowEditor, ShowFavorites,
+    ShowFiles, ShowSnippets, ShowSystem, ShowTerminal, ToggleFullScreen, ToggleSidebar,
 };
 use crate::{Hide, HideOthers, Quit};
 
@@ -26,11 +27,12 @@ pub enum Group {
     Views,
     Terminal,
     Files,
+    Editor,
     App,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [Group::Tabs, Group::Views, Group::Terminal, Group::Files, Group::App];
+    pub const ALL: [Group; 6] = [Group::Tabs, Group::Views, Group::Terminal, Group::Files, Group::Editor, Group::App];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +40,7 @@ impl Group {
             Group::Views => tr!("视图与面板"),
             Group::Terminal => tr!("终端"),
             Group::Files => tr!("文件管理"),
+            Group::Editor => tr!("编辑器"),
             Group::App => trc!("快捷键分组", "应用"),
         }
     }
@@ -66,6 +69,7 @@ const TERMINAL: Option<&str> = Some(term::CONTEXT);
 const SEARCH: Option<&str> = Some(term::SEARCH_CONTEXT);
 const FILES: Option<&str> = Some("FileManager");
 const FILE_LIST: Option<&str> = Some(crate::files::FILE_LIST_CONTEXT);
+const EDITOR: Option<&str> = Some(editor::CONTEXT);
 
 macro_rules! command {
     ($id:literal, $group:ident, $label:expr, [$($key:literal),+], [$($context:expr),+], $action:expr) => {
@@ -103,6 +107,7 @@ pub static COMMANDS: &[Command] = &[
     command!("show-terminal", Views, || tr!("终端").into(), ["cmd-i"], [WORKSPACE], ShowTerminal),
     command!("show-files", Views, || tr!("文件管理").into(), ["cmd-o"], [WORKSPACE], ShowFiles),
     command!("show-system", Views, || tr!("系统").into(), ["cmd-p"], [WORKSPACE], ShowSystem),
+    command!("show-editor", Views, || tr!("编辑器").into(), ["cmd-e"], [WORKSPACE], ShowEditor),
     command!("show-snippets", Views, || tr!("命令片段").into(), ["cmd-shift-p"], [WORKSPACE], ShowSnippets),
     command!("show-favorites", Views, || tr!("目录收藏").into(), ["cmd-shift-d"], [WORKSPACE], ShowFavorites),
     command!("toggle-sidebar", Views, || tr!("收起 / 展开侧边栏").into(), ["cmd-b"], [WORKSPACE], ToggleSidebar),
@@ -124,6 +129,11 @@ pub static COMMANDS: &[Command] = &[
     command!("files-toggle-bookmark", Files, || tr!("收藏 / 取消收藏当前目录").into(), ["cmd-d"], [FILES], ToggleBookmark),
     // 同 Finder：选中一项按 ↵ 改名。只绑在文件列表上：地址栏、对话框里的回车输入框处理完还会往外传
     command!("files-rename", Files, || tr!("重命名").into(), ["enter"], [FILE_LIST], RenameFile),
+    command!("editor-save", Editor, || tr!("保存").into(), ["cmd-s"], [EDITOR], Save),
+    command!("editor-find", Editor, || tr!("查找").into(), ["cmd-f"], [EDITOR], EditorFind),
+    command!("editor-replace", Editor, || tr!("查找并替换").into(), ["alt-cmd-f"], [EDITOR], FindReplace),
+    command!("editor-find-next", Editor, || tr!("查找下一个").into(), ["cmd-g"], [EDITOR], EditorFindNext),
+    command!("editor-find-prev", Editor, || tr!("查找上一个").into(), ["cmd-shift-g"], [EDITOR], EditorFindPrev),
     command!("quit", App, || tr!("退出 SSHL").into(), ["cmd-q"], [None], Quit),
     command!("hide", App, || tr!("隐藏 SSHL").into(), ["cmd-h"], [None], Hide),
     command!("hide-others", App, || tr!("隐藏其他").into(), ["alt-cmd-h"], [None], HideOthers),
@@ -209,18 +219,20 @@ pub fn assign(overrides: &mut Overrides, id: &str, keys: Vec<String>, layout: La
     }
 }
 
-/// 快捷键在哪儿管用：终端和文件管理是并排的两页，同一个键可以各用各的；别的都会撞上。
+/// 快捷键在哪儿管用：终端、文件管理、编辑器是并排的几页，同一个键可以各用各的（⌘F 在终端里查终端、在编辑器里查文件）；别的都会撞上。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Everywhere,
     Terminal,
     Files,
+    Editor,
 }
 
 fn scope(group: Group) -> Scope {
     match group {
         Group::Terminal => Scope::Terminal,
         Group::Files => Scope::Files,
+        Group::Editor => Scope::Editor,
         Group::Tabs | Group::Views | Group::App => Scope::Everywhere,
     }
 }
@@ -403,6 +415,7 @@ fn fixed_bindings() -> Vec<KeyBinding> {
     bindings.extend(crate::topbar::key_bindings());
     bindings.extend(crate::connection_dialog::key_bindings());
     bindings.extend(crate::files::key_bindings());
+    bindings.extend(editor::key_bindings());
     bindings
 }
 

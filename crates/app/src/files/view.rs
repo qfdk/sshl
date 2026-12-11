@@ -46,6 +46,7 @@ actions!(files, [SelectAllFiles, ClearFileSelection, PathNext, PathPrev, PathCom
 
 mod dialogs;
 mod dragging;
+mod edit;
 mod follow;
 mod load;
 mod menu;
@@ -58,6 +59,8 @@ mod transfer;
 
 use dialogs::{NewFolderDialog, PermissionDialog};
 use dragging::DragState;
+pub use edit::{EditRequest, LoadedFile};
+pub use open::remote_stamp;
 use open::OpenedFile;
 use rename::RenameState;
 use transfer::{Finished, Job, WaitingUpload};
@@ -73,12 +76,14 @@ pub struct FileSession {
 pub enum FileManagerEvent {
     /// 断开后的空状态里点了「重新连接」（连接 id）。
     Reconnect(String),
+    /// 双击了服务器上的文本文件：在编辑器里打开（`edit.rs`）。
+    Edit(EditRequest),
 }
 
 const PANE_MIN_WIDTH: f32 = 220.;
 const DIVIDER_WIDTH: f32 = 10.;
 
-const MONO_FONT: &str = "Menlo";
+pub(crate) const MONO_FONT: &str = "Menlo";
 
 /// 文件列表（不含地址栏、对话框）：↵ 改名只在这里管用。
 pub const FILE_LIST_CONTEXT: &str = "FileList";
@@ -259,6 +264,8 @@ pub struct FileManager {
     opened: Vec<OpenedFile>,
     /// 在每秒看一眼 `opened`。
     watching: bool,
+    /// 编辑器正在存回去的文件（会话 id, 远程路径）：它们的上传进度不进状态栏（编辑器自己显示在保存）。
+    quiet: HashSet<(String, String)>,
     dragging: Option<DragState>,
     hover_pane: Option<PaneKind>,
     hover_row: Option<(PaneKind, String)>,
@@ -335,6 +342,7 @@ impl FileManager {
             rename: None,
             opened: Vec::new(),
             watching: false,
+            quiet: HashSet::new(),
             dragging: None,
             hover_pane: None,
             hover_row: None,

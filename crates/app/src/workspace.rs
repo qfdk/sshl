@@ -23,6 +23,7 @@ use crate::backend;
 use crate::cached_part::{self, CachedPart};
 use crate::favorites::{self, FavoritePanel, FavoritePanelEvent};
 use crate::connection_dialog::{ConnectionDialog, ConnectionDialogEvent, ConnectionForm};
+use crate::editor::{EditorEvent, EditorPage};
 use crate::import_dialog::{ImportDialog, ImportDialogEvent};
 use crate::files::{FileManager, FileManagerEvent, FileSession};
 use crate::system_panel::{SystemPanel, SystemPanelEvent};
@@ -39,7 +40,7 @@ use crate::ui as kit;
 
 actions!(
     workspace,
-    [CloseTab, Minimize, ToggleFullScreen, ShowTerminal, ShowFiles, ShowSystem, ShowSnippets, ShowFavorites, NewConnection, NewLocalTerminal, NextTab, PrevTab, OpenSettings, ToggleSidebar, OpenQuickConnect]
+    [CloseTab, Minimize, ToggleFullScreen, ShowTerminal, ShowFiles, ShowEditor, ShowSystem, ShowSnippets, ShowFavorites, NewConnection, NewLocalTerminal, NextTab, PrevTab, OpenSettings, ToggleSidebar, OpenQuickConnect]
 );
 
 /// ⌘1 … ⌘9：切到第 n 个标签（从 1 数，标签栏从左到右，本机标签也算）。快捷键都在 `keymap.rs`。
@@ -61,13 +62,20 @@ const SCAN_STOP_WAIT: Duration = Duration::from_secs(15);
 pub enum MainTab {
     Terminal,
     Files,
+    /// 文件管理里双击打开的服务器文件（`editor`）。这个连接开着文件时才有。
+    Editor,
     /// 进程、端口、负载。
     System,
 }
 
-/// 顶栏能切的页：本机标签没有文件管理，只有 终端 / 系统（系统页看的是这台 Mac）。
-pub(crate) fn main_tabs_for(local: bool) -> &'static [MainTab] {
-    if local { &[MainTab::Terminal, MainTab::System] } else { &[MainTab::Terminal, MainTab::Files, MainTab::System] }
+/// 顶栏能切的页：本机标签没有文件管理，只有 终端 / 系统（系统页看的是这台 Mac）；远程标签在编辑器里开着文件时多一个「编辑器」，
+/// 排在文件管理后面（文件是从那儿打开的）。
+pub(crate) fn main_tabs_for(local: bool, editing: bool) -> &'static [MainTab] {
+    match (local, editing) {
+        (true, _) => &[MainTab::Terminal, MainTab::System],
+        (false, false) => &[MainTab::Terminal, MainTab::Files, MainTab::System],
+        (false, true) => &[MainTab::Terminal, MainTab::Files, MainTab::Editor, MainTab::System],
+    }
 }
 
 pub struct Session {
@@ -185,6 +193,8 @@ pub struct Workspace {
     settings_dialog: Option<Entity<SettingsDialog>>,
     prompts: Entity<prompts::PromptHost>,
     pub(crate) file_manager: Entity<FileManager>,
+    /// 编辑器页：文件管理里双击打开的服务器文件。
+    pub(crate) editor: Entity<EditorPage>,
     system_panel: Entity<SystemPanel>,
     pub(crate) snippet_panel: Entity<SnippetPanel>,
     pub(crate) favorite_panel: Entity<FavoritePanel>,
@@ -220,6 +230,7 @@ impl Workspace {
     pub fn new(prompts: Entity<prompts::PromptHost>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = kit::input(|| tr!("搜索连接..."), window, cx);
         let file_manager = cx.new(|cx| FileManager::new(window, cx));
+        let editor = cx.new(|cx| EditorPage::new(&file_manager, window, cx));
         let system_panel = cx.new(|cx| SystemPanel::new(window, cx));
         let snippet_panel = cx.new(|cx| SnippetPanel::new(window, cx));
         let favorite_panel = cx.new(|cx| FavoritePanel::new(window, cx));
@@ -262,6 +273,18 @@ impl Workspace {
             }),
             cx.subscribe_in(&file_manager, window, |this, _, event: &FileManagerEvent, window, cx| match event {
                 FileManagerEvent::Reconnect(connection_id) => this.connect_to_saved(connection_id, window, cx),
+                FileManagerEvent::Edit(request) => this.editor.update(cx, |editor, cx| editor.open(request.clone(), window, cx)),
+            }),
+            cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| match event {
+                EditorEvent::Changed => this.editor_changed(window, cx),
+                // 双击打开的文件读好了（或者本来就开着）：还停在那个标签上就切到编辑器页
+                EditorEvent::Show(connection_id) => {
+                    if this.active.as_deref() == Some(connection_id.as_str()) {
+                        this.set_main_tab(MainTab::Editor, window, cx);
+                        this.editor.update(cx, |editor, cx| editor.focus_current(window, cx));
+                    }
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -320,6 +343,7 @@ impl Workspace {
             settings_dialog: None,
             prompts,
             file_manager,
+            editor,
             system_panel,
             snippet_panel,
             favorite_panel,
@@ -755,6 +779,8 @@ impl Workspace {
                     // 断开前从这个连接打开的远程文件接到新会话上：断开期间保存的改动这就传回去（不在看这个标签也一样）
                     if let Some(session) = self.file_session(&connection_id, cx) {
                         self.file_manager.update(cx, |files, _| files.session_connected(&session));
+                        // 编辑器里开着的文件也接上：断开时按过的保存这就存
+                        self.editor.update(cx, |editor, cx| editor.session_connected(&session, window, cx));
                     }
                     if self.active.as_deref() == Some(connection_id.as_str()) {
                         self.activate(&connection_id, window, cx);
@@ -833,8 +859,9 @@ impl Workspace {
         let file_session = self.file_session(connection_id, cx);
         let disconnected = self.session(connection_id).is_some_and(|s| s.view.read(cx).is_disconnected());
         let local = self.session(connection_id).is_some_and(|s| s.local);
-        // 本机标签没有文件管理：停在文件管理页时切回终端（停在系统页的接着看这台 Mac）
-        if !main_tabs_for(local).contains(&self.main_tab) {
+        self.editor.update(cx, |editor, cx| editor.set_connection(Some(connection_id.to_string()), cx));
+        // 本机标签没有文件管理、没在编辑文件的标签没有编辑器：停在那一页时切回终端（停在系统页的接着看这台机器）
+        if !main_tabs_for(local, self.editing(connection_id, cx)).contains(&self.main_tab) {
             self.main_tab = MainTab::Terminal;
             self.file_manager.update(cx, |files, cx| files.set_active(false, window, cx));
             self.system_panel.update(cx, |panel, cx| panel.set_active(false, cx));
@@ -855,10 +882,29 @@ impl Workspace {
             && let Some(session) = self.session(connection_id) {
                 let focus = session.view.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
+            } else if self.main_tab == MainTab::Editor && !self.dialog_holds_focus(cx) {
+                self.editor.update(cx, |editor, cx| editor.focus_current(window, cx));
             } else if files_dialog && !self.file_manager.read(cx).dialog_open() {
                 // 文件管理的框跟着旧会话收掉了（焦点在框里）：交回内容区
                 self.refocus(window, cx);
             }
+        cx.notify();
+    }
+
+    /// 这个连接在编辑器里开着文件（顶栏有「编辑器」）。
+    pub(crate) fn editing(&self, connection_id: &str, cx: &App) -> bool {
+        self.editor.read(cx).has_docs(connection_id)
+    }
+
+    /// 编辑器里开的文件多了、少了：顶栏跟着变；当前标签的最后一个关了，停在编辑器页的回文件管理。
+    fn editor_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.main_tab == MainTab::Editor && !self.active.as_deref().is_some_and(|id| self.editing(id, cx)) {
+            if self.active.is_some() {
+                self.set_main_tab(MainTab::Files, window, cx);
+            } else {
+                self.main_tab = MainTab::Terminal;
+            }
+        }
         cx.notify();
     }
 
@@ -907,6 +953,11 @@ impl Workspace {
     /// 所有断开入口（标签 ×、侧栏、右键菜单、顶栏按钮、⌘W）都走这里，统一先确认。
     pub(crate) fn disconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(connection_id) else { return };
+        // 编辑器里有这个连接改过没保存的文件：先问要不要存（这个框同时确认了关标签）
+        let unsaved = self.editor.read(cx).unsaved(Some(connection_id));
+        if !unsaved.is_empty() {
+            return self.close_with_unsaved(connection_id.to_string(), unsaved, window, cx);
+        }
         // 本机标签一律先问（用户：「只要是关闭标签都要有一个确认框」）：关了就回不来，shell 的目录、环境、历史都没了。
         // 有程序在跑（vim、ssh、dev server）时说清会结束它
         if session.local {
@@ -956,6 +1007,45 @@ impl Workspace {
         .detach();
     }
 
+    /// 关一个编辑器里还有没保存的文件的标签：连着的问「要保存吗」（保存 = 全存上了再关，有一个没存上就不关），
+    /// 断开了的存不了，只能丢掉修改关掉，或者不关。
+    fn close_with_unsaved(&mut self, connection_id: String, unsaved: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(&connection_id) else { return };
+        let tab = self.tab_name(session);
+        let title = unsaved_title(&self.editor.read(cx).names(&unsaved));
+        if !self.editor.read(cx).connected(&unsaved) {
+            let mut options = Options::new(title).message(tr!("连接已断开，现在存不了。关闭「{}」会丢掉这些修改。", tab)).confirm(tr!("关闭"));
+            options.destructive = true;
+            let answer = prompts::confirm(window, cx, options);
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await.unwrap_or(false) {
+                    let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
+                }
+            })
+            .detach();
+            return;
+        }
+        let options = Options::new(title)
+            .message(tr!("关闭「{}」之前要保存吗？不保存的话，这些修改会丢掉。", tab))
+            .confirm(tr!("保存"))
+            .alternative(tr!("不保存"));
+        let answer = prompts::choose(window, cx, options);
+        cx.spawn_in(window, async move |this, cx| {
+            let close = match answer.await.unwrap_or(prompts::Answer::Cancel) {
+                prompts::Answer::Cancel => false,
+                prompts::Answer::Alternative => true,
+                prompts::Answer::Confirm => {
+                    let Ok(saved) = this.update_in(cx, |this, window, cx| this.editor.update(cx, |editor, cx| editor.save_docs(unsaved, window, cx))) else { return };
+                    saved.await
+                }
+            };
+            if close {
+                let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
+            }
+        })
+        .detach();
+    }
+
     fn disconnect_now(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.sessions.iter().position(|s| s.connection_id == connection_id) else { return };
         // 正在重命名的标签被关掉：输入框跟着收掉（不改名）。焦点在它里面的话，最后交给内容区，
@@ -997,6 +1087,12 @@ impl Workspace {
     /// 文件管理显示空状态。
     fn session_gone(&mut self, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let connection_id = connection_id.to_string();
+        self.editor.update(cx, |editor, cx| {
+            editor.forget_connection(&connection_id, cx);
+            if was_active {
+                editor.set_connection(None, cx);
+            }
+        });
         self.file_manager.update(cx, |files, cx| {
             files.forget_connection(&connection_id);
             if was_active {
@@ -1025,6 +1121,7 @@ impl Workspace {
     /// 杀掉了）时完：会话还连着时，要等它完了再断开（`disconnect_after`）。
     fn forget_session(&mut self, session_id: &str, cx: &mut Context<Self>) -> impl Future<Output = ()> + Send + use<> {
         self.file_manager.update(cx, |files, _| files.forget_session(session_id));
+        self.editor.update(cx, |editor, cx| editor.forget_session(session_id, cx));
         self.system_panel.update(cx, |panel, cx| panel.forget_machine(&Machine::Remote(session_id.to_string()), cx))
     }
 
@@ -1206,6 +1303,10 @@ impl Workspace {
         if self.main_tab == MainTab::System && self.active.is_some() {
             let focus = self.system_panel.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
+            return;
+        }
+        if self.main_tab == MainTab::Editor && self.active.is_some() {
+            self.editor.update(cx, |editor, cx| editor.focus_current(window, cx));
             return;
         }
         if self.main_tab == MainTab::Terminal
@@ -1507,6 +1608,11 @@ impl Workspace {
         // 正在改名：先收掉。不然断开的确认框会记着「关掉后把焦点还给改名输入框」，取消时输入框已经没了，
         // 焦点落空，键盘什么都按不动
         self.finish_rename(true, window, cx);
+        // 编辑器页上：关的是正在看的文件（同编辑器里的 ⌘W），不是整个标签
+        if self.main_tab == MainTab::Editor && self.active.as_deref().is_some_and(|id| self.editing(id, cx)) {
+            self.editor.update(cx, |editor, cx| editor.close_current(window, cx));
+            return;
+        }
         match self.active.clone() {
             Some(id) => self.disconnect(&id, window, cx),
             None => self.close_window(window, cx),
@@ -1526,9 +1632,57 @@ impl Workspace {
         }
         self.quit_asking = true;
         self.finish_rename(true, window, cx);
+        let unsaved = self.editor.read(cx).unsaved(None);
+        if !unsaved.is_empty() {
+            return self.quit_with_unsaved(unsaved, message, window, cx);
+        }
         let answer = prompts::confirm(window, cx, Options::new(tr!("退出 SSHL？")).message(message).confirm(tr!("退出")));
         cx.spawn_in(window, async move |this, cx| {
             let quit = answer.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.quit_asking = false;
+                if quit {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 退出时编辑器里还有没保存的文件：问要不要存（保存 = 全存上了再退，有一个没存上就不退）。有的连接断开了存不了：
+    /// 只能丢掉修改退出，或者不退。
+    fn quit_with_unsaved(&mut self, unsaved: Vec<u64>, tabs: String, window: &mut Window, cx: &mut Context<Self>) {
+        let title = unsaved_title(&self.editor.read(cx).names(&unsaved));
+        let connected = self.editor.read(cx).connected(&unsaved);
+        let answer = if connected {
+            let options = Options::new(title)
+                .message(format!("{}\n{}", tr!("退出之前要保存吗？不保存的话，这些修改会丢掉。"), tabs))
+                .confirm(tr!("保存"))
+                .alternative(tr!("不保存"));
+            prompts::choose(window, cx, options)
+        } else {
+            let mut options = Options::new(title)
+                .message(format!("{}\n{}", tr!("有的连接已断开，现在存不了。退出会丢掉这些修改。"), tabs))
+                .confirm(tr!("退出"));
+            options.destructive = true;
+            let confirmed = prompts::confirm(window, cx, options);
+            let (tx, rx) = futures::channel::oneshot::channel();
+            cx.spawn(async move |_, _| {
+                let answer = if confirmed.await.unwrap_or(false) { prompts::Answer::Alternative } else { prompts::Answer::Cancel };
+                let _ = tx.send(answer);
+            })
+            .detach();
+            rx
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let quit = match answer.await.unwrap_or(prompts::Answer::Cancel) {
+                prompts::Answer::Cancel => false,
+                prompts::Answer::Alternative => true,
+                prompts::Answer::Confirm => match this.update_in(cx, |this, window, cx| this.editor.update(cx, |editor, cx| editor.save_docs(unsaved, window, cx))) {
+                    Ok(saved) => saved.await,
+                    Err(_) => false,
+                },
+            };
             let _ = this.update(cx, |this, cx| {
                 this.quit_asking = false;
                 if quit {
@@ -1552,15 +1706,16 @@ impl Workspace {
         if self.active.is_none() || self.main_tab == tab {
             return;
         }
-        // 本机标签没有文件管理（⌘O 不动）
-        if !main_tabs_for(self.active_session().is_some_and(|s| s.local)).contains(&tab) {
+        // 本机标签没有文件管理（⌘O 不动），没开着文件的没有编辑器（⌘E 不动）
+        let editing = self.active.as_deref().is_some_and(|id| self.editing(id, cx));
+        if !main_tabs_for(self.active_session().is_some_and(|s| s.local), editing).contains(&tab) {
             return;
         }
         self.main_tab = tab;
         self.fill_menu = None;
         self.file_manager.update(cx, |files, cx| files.set_active(tab == MainTab::Files, window, cx));
-        // 系统页的远程命令以文件管理当前身份跑：先跟上终端此刻的用户（sudo -i 之后是 root）；本机标签没有文件管理会话，不动
-        if tab == MainTab::System {
+        // 系统页的远程命令、编辑器的保存以文件管理当前身份跑：先跟上终端此刻的用户（sudo -i 之后是 root）；本机标签没有文件管理会话，不动
+        if matches!(tab, MainTab::System | MainTab::Editor) {
             self.file_manager.update(cx, |files, cx| files.sync_identity_quietly(window, cx));
         }
         self.system_panel.update(cx, |panel, cx| panel.set_active(tab == MainTab::System, cx));
@@ -1751,7 +1906,7 @@ impl Render for Workspace {
             .flex_1()
             .min_h_0()
             .relative()
-            .when(!sidebar_collapsed && terminal.is_some() && self.main_tab != MainTab::Terminal, |area| {
+            .when(!sidebar_collapsed && terminal.is_some() && !matches!(self.main_tab, MainTab::Terminal | MainTab::Editor), |area| {
                 area.ml_1().mr(px(CONTENT_EDGE)).mb(px(CONTENT_EDGE))
             })
             .child(
@@ -1771,6 +1926,7 @@ impl Render for Workspace {
                         area.child(transfer_toast(progress, info, running, cx))
                     }),
                 (Some(_), MainTab::Files) => area.child(div().absolute().size_full().child(self.file_manager.clone())),
+                (Some(_), MainTab::Editor) => area.child(div().absolute().size_full().child(self.editor.clone())),
                 (Some(_), MainTab::System) => area.child(div().absolute().size_full().child(self.system_panel.clone())),
                 (None, _) => area.child(
                     div()
@@ -1834,6 +1990,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| this.show_main_tab(MainTab::Terminal, window, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, window, cx| this.show_main_tab(MainTab::Files, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowEditor, window, cx| this.show_main_tab(MainTab::Editor, window, cx)))
             .on_action(cx.listener(|this, _: &ShowSystem, window, cx| this.show_main_tab(MainTab::System, window, cx)))
             .on_action(cx.listener(|this, _: &ShowSnippets, window, cx| this.toggle_top_panel(TopPanel::Snippets, window, cx)))
             .on_action(cx.listener(|this, _: &ShowFavorites, window, cx| this.toggle_top_panel(TopPanel::Favorites, window, cx)))
@@ -1948,11 +2105,41 @@ fn empty_page_hint(sidebar_collapsed: bool, quick_connect: Option<String>) -> St
 
 /// 主窗口里开着几个标签（「更新并重启」的提示框里说会关掉几个）。别在工作区自己更新的时候调（会去读它）。
 pub(crate) fn tab_count(window: &Window, cx: &App) -> usize {
-    window
-        .root::<gpui_base::Root>()
-        .flatten()
-        .and_then(|root| root.read(cx).view().clone().downcast::<Workspace>().ok())
-        .map_or(0, |workspace| workspace.read(cx).sessions.len())
+    workspace_of(window, cx).map_or(0, |workspace| workspace.read(cx).sessions.len())
+}
+
+/// 编辑器里没保存的文件个数：更新会重启 SSHL，先存或关掉它们。
+pub(crate) fn unsaved_files(window: &Window, cx: &App) -> usize {
+    workspace_of(window, cx).map_or(0, |workspace| workspace.read(cx).editor.read(cx).unsaved(None).len())
+}
+
+/// 窗口里的工作区（在不经过工作区的地方用：全局的菜单动作、检查更新、测试口）。
+fn workspace_of(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    window.root::<gpui_base::Root>().flatten().and_then(|root| root.read(cx).view().clone().downcast::<Workspace>().ok())
+}
+
+/// 测试口的 `edit <路径>`：同在文件管理里双击当前标签那台服务器上的这个文件。
+#[cfg(any(debug_assertions, feature = "devhook"))]
+pub(crate) fn edit_remote(path: &str, window: &mut Window, cx: &mut App) -> Result<(), String> {
+    let workspace = workspace_of(window, cx).ok_or("no workspace")?;
+    workspace.update(cx, |workspace, cx| {
+        let id = workspace.active.clone().ok_or("no tab")?;
+        if workspace.session(&id).is_none_or(|session| session.local) {
+            return Err("not a remote tab".into());
+        }
+        let session = workspace.file_session(&id, cx).ok_or("not connected")?;
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        workspace.editor.update(cx, |editor, cx| editor.open(crate::files::EditRequest { session, path: path.to_string(), name }, window, cx));
+        Ok(())
+    })
+}
+
+/// 关标签、退出时问「要保存吗」的标题：一个文件写它的名字，几个写个数。
+fn unsaved_title(names: &[String]) -> String {
+    match names {
+        [name] => tr!("要保存对「{}」的修改吗？", name),
+        names => tr!("有 {} 个文件还没保存", names.len()),
+    }
 }
 
 /// 退出前要不要问：开着标签时问（返回要说的话），没有标签不问。
@@ -1992,6 +2179,12 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_files_are_named_when_there_is_only_one() {
+        assert_eq!(unsaved_title(&["nginx.conf".into()]), "要保存对「nginx.conf」的修改吗？");
+        assert_eq!(unsaved_title(&["a.conf".into(), "b.conf".into()]), "有 2 个文件还没保存");
+    }
+
+    #[test]
     fn quitting_asks_only_when_tabs_are_open() {
         assert_eq!(quit_question(0), None, "没有标签：直接退");
         assert_eq!(quit_question(3).as_deref(), Some("开着的 3 个标签会关闭，连着的会话会断开。"));
@@ -2000,8 +2193,14 @@ mod tests {
 
     #[test]
     fn local_tabs_switch_between_terminal_and_system_only() {
-        assert_eq!(main_tabs_for(true), [MainTab::Terminal, MainTab::System], "本机没有文件管理");
-        assert_eq!(main_tabs_for(false), [MainTab::Terminal, MainTab::Files, MainTab::System]);
+        assert_eq!(main_tabs_for(true, false), [MainTab::Terminal, MainTab::System], "本机没有文件管理");
+        assert_eq!(main_tabs_for(true, true), [MainTab::Terminal, MainTab::System], "本机也没有编辑器");
+        assert_eq!(main_tabs_for(false, false), [MainTab::Terminal, MainTab::Files, MainTab::System]);
+        assert_eq!(
+            main_tabs_for(false, true),
+            [MainTab::Terminal, MainTab::Files, MainTab::Editor, MainTab::System],
+            "开着文件时多一个编辑器，排在文件管理后面"
+        );
     }
 
     #[test]

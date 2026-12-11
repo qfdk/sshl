@@ -86,6 +86,11 @@ impl FileManager {
         let mut entries = Vec::new();
         if !item.is_directory {
             entries.push(MenuEntry::Item(MenuItem::new(tr!("打开"), with_items(vec![item.clone()], open)).icon(Icon::FileText)));
+            // 双击远程的文本文件进 SSHL 的编辑器；想用本机的编辑器（或预览）时走这一项（以前双击的做法）
+            if kind == PaneKind::Remote {
+                let external: fn(&mut FileManager, Vec<FileEntry>, &mut Window, &mut Context<FileManager>) = |fm, items, w, cx| fm.open_externally(items[0].clone(), w, cx);
+                entries.push(MenuEntry::Item(MenuItem::new(tr!("用默认程序打开"), with_items(vec![item.clone()], external)).icon(Icon::ExternalLink)));
+            }
         }
         entries.extend([
             MenuEntry::Item(MenuItem::new(label.0, with_items(vec![item.clone()], transfer)).icon(label.1)),

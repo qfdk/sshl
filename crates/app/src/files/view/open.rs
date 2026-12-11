@@ -1,4 +1,5 @@
-//! 打开文件：双击或右键「打开」。本地的交给默认程序（同 Finder）；远程的先下载到缓存目录（`~/Library/Caches/SSHL/open`），
+//! 打开文件：双击或右键「打开」。本地的交给默认程序（同 Finder）；远程的文本进 SSHL 的编辑器（`edit.rs`、`crate::editor`），
+//! 图片、PDF、音视频、太大的、不是 UTF-8 的，和右键「用默认程序打开」的，先下载到缓存目录（`~/Library/Caches/SSHL/open`），
 //! 再用本机的程序打开，每秒看一眼副本，保存后自动传回原路径（文件管理当前身份，没权限时走 sudo 上传）。
 //! 传回前比一比服务器上的大小和修改时间，打开之后被别人改过就先问。用什么打开、什么时候传在 `files::open`。
 
@@ -8,8 +9,9 @@ use std::time::SystemTime;
 
 use sshl_core::sftp::RemoteStamp;
 
-use super::super::open::{LARGE_FILE, OpenWith, open_with, read_head, ready_to_upload};
-use super::transfer::upload_with_sudo;
+use super::super::open::{LARGE_FILE, OpenWith, edits_in_sshl, open_with, read_head, ready_to_upload};
+use super::edit::EditRequest;
+use super::transfer::{Upload, upload_with_sudo};
 use super::*;
 
 /// 从服务器打开、正在盯着的一个文件。
@@ -67,7 +69,18 @@ impl FileManager {
         }
     }
 
+    /// 双击远程文件：文本交给工作区开进编辑器（它看已经开着没有，没开的回头调 `load_for_editor`），别的交给本机程序。
     fn open_remote(&mut self, entry: FileEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        if edits_in_sshl(&entry.name, entry.size) {
+            cx.emit(FileManagerEvent::Edit(EditRequest { session, path: entry.path.clone(), name: entry.name.clone() }));
+            return;
+        }
+        self.open_externally(entry, window, cx);
+    }
+
+    /// 下载下来用本机的程序打开（右键「用默认程序打开」，和双击时不进编辑器的）。
+    pub(super) fn open_externally(&mut self, entry: FileEntry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
         let existing = self.existing_copy(&session, &entry.path);
         cx.spawn_in(window, async move |this, cx| {
@@ -109,20 +122,27 @@ impl FileManager {
                 alert(cx, tr!("打开失败"), error);
                 return;
             }
-            let Some(with) = open_with(&name, &read_head(&local)) else {
-                let _ = std::fs::remove_dir_all(local.parent().unwrap_or(&local));
-                alert(cx, tr!("不能直接打开「{}」", name), tr!("从服务器打开的只能是文本、图片、PDF 和音视频：别的文件交给默认程序可能会被执行或安装。可以下载下来再处理。"));
-                return;
-            };
-            let synced = modified(&local);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.opened.retain(|file| file.local != local);
-                this.opened.push(OpenedFile::new(session, entry.path.clone(), local.clone(), stamp, synced));
-                this.watch_opened(window, cx);
-            });
-            launch(&local, Some(with));
+            let _ = this.update_in(cx, |this, window, cx| this.launch_downloaded(session, entry.path.clone(), local, stamp, window, cx));
         })
         .detach();
+    }
+
+    /// 下载好的副本交给本机程序：文本进默认文本编辑器，图片、PDF、音视频给它的默认程序，别的不打开（交给默认程序会被执行、安装）。
+    /// 打开了就每秒看一眼副本，保存后传回去。`stamp` 是下载前服务器上的样子。
+    pub(super) fn launch_downloaded(&mut self, session: FileSession, remote: String, local: PathBuf, stamp: Option<RemoteStamp>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = basename(&remote);
+        let Some(with) = open_with(&name, &read_head(&local)) else {
+            let _ = std::fs::remove_dir_all(local.parent().unwrap_or(&local));
+            let options = Options::new(tr!("不能直接打开「{}」", name))
+                .message(tr!("从服务器打开的只能是文本、图片、PDF 和音视频：别的文件交给默认程序可能会被执行或安装。可以下载下来再处理。"));
+            prompts::alert_later(window, cx, options);
+            return;
+        };
+        let synced = modified(&local);
+        self.opened.retain(|file| file.local != local);
+        self.opened.push(OpenedFile::new(session, remote, local.clone(), stamp, synced));
+        self.watch_opened(window, cx);
+        launch(&local, Some(with));
     }
 
     /// 每秒看一眼打开的副本，保存完了就传回去。没有在盯的了就停。
@@ -233,7 +253,7 @@ impl FileManager {
                 }
             }
             let stop = Arc::new(AtomicBool::new(false));
-            let outcome = upload_with_sudo(&this, cx, &session, local.to_string_lossy().into_owned(), remote.clone(), false, stop).await;
+            let outcome = upload_with_sudo(&this, cx, &session, local.to_string_lossy().into_owned(), remote.clone(), Upload::File, stop).await;
             if outcome != Outcome::Ok && !still_on(&this, cx) {
                 return;
             }
@@ -296,7 +316,7 @@ impl FileManager {
 /// 要传回的一个副本：(会话, 远程路径, 副本, 打开 / 上次传回时服务器上的样子, 这一版的修改时间)。
 pub(super) type UploadJob = (FileSession, String, PathBuf, Option<RemoteStamp>, Option<SystemTime>);
 
-async fn remote_stamp(session_id: &str, path: &str) -> Option<RemoteStamp> {
+pub async fn remote_stamp(session_id: &str, path: &str) -> Option<RemoteStamp> {
     let (sid, path) = (session_id.to_string(), path.to_string());
     backend::spawn(async move { sftp::file_remote_stamp(&backend::get().state, sid, path).await }).await.and_then(Result::ok).flatten()
 }
@@ -310,14 +330,14 @@ fn cache_root() -> PathBuf {
 }
 
 /// 每个打开的文件一个目录，文件名照原样（编辑器标题、按扩展名的语法高亮都对）。
-fn new_copy_path(name: &str) -> PathBuf {
+pub(super) fn new_copy_path(name: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     cache_root().join(format!("{stamp:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))).join(name)
 }
 
 /// 建好副本所在的目录（只有自己能进：副本可能是 .env 之类）。这次运行第一次打开时顺手清掉上次留下的副本。
-fn prepare_cache(path: &Path) -> std::io::Result<()> {
+pub(super) fn prepare_cache(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     static CLEANED: AtomicBool = AtomicBool::new(false);
     let root = cache_root();

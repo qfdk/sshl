@@ -14,4 +14,6 @@ mod view;
 pub use delete::shell_quote;
 pub use model::{bookmark_label, bookmark_lines};
 pub use open::{OpenWith, open_with_local, read_head};
-pub use view::{FILE_LIST_CONTEXT, FileManager, FileManagerEvent, FileSession, RenameFile, SelectAllFiles, ToggleBookmark, ToggleHiddenFiles, key_bindings};
+pub use sudo::Outcome;
+pub(crate) use view::MONO_FONT;
+pub use view::{EditRequest, FILE_LIST_CONTEXT, FileManager, FileManagerEvent, FileSession, LoadedFile, RenameFile, SelectAllFiles, ToggleBookmark, ToggleHiddenFiles, key_bindings, remote_stamp};

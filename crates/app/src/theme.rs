@@ -173,6 +173,12 @@ pub mod term {
         pub fn is_light(&self) -> bool {
             luminance(self.background) > 0.18
         }
+
+        /// 铺在终端底色上、按不透明度分层次的字和图标（紧凑标题栏、编辑器的行号）：同 Ghostty 的标题栏，深底用白、浅底用黑。
+        /// 不用终端前景色：前景是黄的、绿的配色上，标签会成一排彩色的字。
+        pub fn ink(&self) -> Rgb {
+            if self.is_light() { Rgb::hex(0x000000) } else { Rgb::hex(0xffffff) }
+        }
     }
 
     pub const DEFAULT_ID: &str = "carbonfox";
@@ -194,6 +200,18 @@ pub mod term {
             if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
         };
         0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    /// WCAG 对比度。
+    pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// 前景色按 `a` 的不透明度叠在底色上的样子。
+    pub fn blend(fg: Rgb, bg: Rgb, a: f32) -> Rgb {
+        let mix = |f: u8, b: u8| (f32::from(f) * a + f32::from(b) * (1. - a)).round() as u8;
+        Rgb { r: mix(fg.r, bg.r), g: mix(fg.g, bg.g), b: mix(fg.b, bg.b) }
     }
 
     const fn palette(hex: [u32; 16]) -> [Rgb; 16] {

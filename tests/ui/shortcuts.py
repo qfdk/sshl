@@ -29,7 +29,10 @@ APP = os.path.join(REPO, "target", "release", "sshl")
 SOCK = "/tmp/sshl-ui-test.sock"
 SSH_HOST = os.environ.get("SSHL_UI_SSH")
 K = dict(w=13, q=12, t=17, n=45, k=40, comma=43, one=18, two=19, rbracket=30, i=34, o=31, p=35, d=2, m=46, f=3,
-         b=11, tab=48, enter=36, esc=53, space=49, z=6, c=8)
+         b=11, tab=48, enter=36, esc=53, space=49, z=6, c=8, s=1)
+# The SSH editor cases write this file on the server (through the terminal) and open it in the editor.
+EDIT_FILE = "/tmp/sshl-ui-edit.txt"
+EDIT_NAME = os.path.basename(EDIT_FILE)
 
 pid = None
 proc = None
@@ -114,6 +117,10 @@ def state():
         "active": next((t["name"] for t in d["tabs"] if t["selected"]), None),
         "prompt": "取消" in b and not settings and "从 ~/.ssh/config 导入" not in b,
         "prompt_ok": [x for x in ("关闭", "退出", "断开") if x in b and not settings],
+        "save_prompt": "不保存" in b,
+        # 编辑器里开着那个文件（标签上的关闭按钮），改过没保存的带「（还没保存）」
+        "editing": f"关闭 {EDIT_NAME}" in b or f"关闭 {EDIT_NAME}（还没保存）" in b,
+        "unsaved": f"关闭 {EDIT_NAME}（还没保存）" in b,
         "conn_dialog": "从 ~/.ssh/config 导入" in b,
         "settings": settings,
         "quick": "快速连接" in d["windows"],
@@ -469,6 +476,82 @@ def r_disconnected_cmd_w():
     return expect(not s["prompt"] and len(s["tabs"]) == 0, f"{s}")
 
 
+def r_edit():
+    """Connect, write a small file on the server and open it in the editor with one unsaved change."""
+    if not r_connect():
+        return False
+    dh(f"type printf 'one\\ntwo\\n' > {EDIT_FILE}", "keys enter")
+    time.sleep(0.8)
+    dh(f"edit {EDIT_FILE}")
+    for _ in range(40):
+        time.sleep(0.25)
+        if state()["editing"]:
+            break
+    else:
+        return False
+    dh("type x")
+    time.sleep(0.4)
+    return state()["unsaved"]
+
+
+def e_cmd_w_unsaved():
+    if not r_edit():
+        return False, "could not open the file"
+    key("w", "cmd", wait=0.6)
+    s1 = state()
+    key("esc")
+    s2 = state()
+    key("w", "cmd", wait=0.6)
+    key("d", "cmd", wait=0.6)
+    s3 = state()
+    return expect(s1["save_prompt"] and s2["unsaved"] and not s2["prompt"] and not s3["editing"] and len(s3["tabs"]) == 1,
+                  f"{s1} / {s2} / {s3}")
+
+
+def e_cmd_s():
+    if not r_edit():
+        return False, "could not open the file"
+    key("s", "cmd", wait=1.5)
+    s = state()
+    return expect(s["editing"] and not s["unsaved"] and not s["prompt"], f"{s}")
+
+
+def e_find_tab():
+    if not r_edit():
+        return False, "could not open the file"
+    key("f", "cmd", wait=0.6)
+    key("tab", wait=0.2)
+    key("z", wait=0.4)
+    s = state()
+    key("esc")
+    after = state()
+    return expect(s["find"] and s["sidebar_ok"] and not after["find"] and after["editing"], f"{s} / {after}")
+
+
+def e_quit_unsaved():
+    if not r_edit():
+        return False, "could not open the file"
+    key("q", "cmd", wait=0.6)
+    s = state()
+    key("esc", wait=0.6)
+    after = state()
+    return expect(s["save_prompt"] and alive() and not after["prompt"] and after["unsaved"], f"{s} / {after}")
+
+
+def e_close_tab_unsaved():
+    if not r_edit():
+        return False, "could not open the file"
+    key("i", "cmd", wait=0.6)
+    key("w", "cmd", wait=0.6)
+    s1 = state()
+    key("esc", wait=0.4)
+    s2 = state()
+    key("w", "cmd", wait=0.6)
+    key("d", "cmd", wait=1.0)
+    s3 = state()
+    return expect(s1["save_prompt"] and len(s2["tabs"]) == 1 and len(s3["tabs"]) == 0, f"{s1} / {s2} / {s3}")
+
+
 CASES = [
     ("本机·空闲 ⌘W → 弹框，Esc 不关", l_idle_cmd_w_esc),
     ("本机·空闲 ⌘W ↵ → 关", l_idle_cmd_w_enter),
@@ -514,6 +597,11 @@ CASES = [
     ("⌘F 搜索条 Tab 打字 → 不漏，Esc 关", f_find_tab),
     ("SSH 已连接 ⌘W → 断开确认，Esc 不关，↵ 关", r_ssh_cmd_w),
     ("SSH 已断开 ⌘W → 直接关（里面没有进程）", r_disconnected_cmd_w),
+    ("SSH 编辑器改过 ⌘W → 问保存，Esc 不关，⌘D 不保存就关", e_cmd_w_unsaved),
+    ("SSH 编辑器 ⌘S → 存上", e_cmd_s),
+    ("SSH 编辑器 ⌘F 查找条 Tab 打字 → 不漏，Esc 关", e_find_tab),
+    ("SSH 编辑器有没保存的 ⌘Q → 问保存，Esc 不退", e_quit_unsaved),
+    ("SSH 编辑器有没保存的，终端页 ⌘W → 问保存，Esc 不关，⌘D 关", e_close_tab_unsaved),
 ]
 
 build_tools()

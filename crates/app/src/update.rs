@@ -383,6 +383,13 @@ fn install(release: Release, window: &mut Window, cx: &mut App) {
         cx.open_url(&release.url);
         return;
     };
+    // 编辑器里还有改过没保存的文件：重启会把它们丢掉，先存或关掉再更新
+    let unsaved = crate::workspace::unsaved_files(window, cx);
+    if unsaved > 0 {
+        let options = Options::new(tr!("有 {} 个文件还没保存", unsaved)).message(tr!("更新会重新打开 SSHL。先保存或关掉编辑器里改过的文件，再更新。"));
+        prompts::alert_later(window, cx, options);
+        return;
+    }
     if std::mem::replace(&mut cx.global_mut::<UpdateState>().installing, true) {
         return;
     }

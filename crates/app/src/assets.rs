@@ -40,6 +40,7 @@ icons! {
     CodeXml => "code-xml",
     Copy => "copy",
     Download => "download",
+    ExternalLink => "external-link",
     FileText => "file-text",
     Folder => "folder",
     FolderOpen => "folder-open",

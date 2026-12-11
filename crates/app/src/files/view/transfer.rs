@@ -43,6 +43,7 @@ impl FileManager {
 
     pub fn core_event(&mut self, event: &CoreEvent, cx: &mut Context<Self>) {
         let (upload, progress) = match event {
+            CoreEvent::UploadProgress(p) if self.quiet.contains(&(p.session_id.clone(), p.remote_path.clone())) => return,
             CoreEvent::UploadProgress(p) => (true, TransferProgress::from(p)),
             CoreEvent::DownloadProgress(p) => (false, TransferProgress::from(p)),
             CoreEvent::ConnectionsUpdated => return,
@@ -449,7 +450,8 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
     }
     let stopped = stop.clone();
     let outcome = match op {
-        Op::UploadFile | Op::UploadDir => upload_with_sudo(this, cx, &session, source, destination, matches!(op, Op::UploadDir), stop).await,
+        Op::UploadFile => upload_with_sudo(this, cx, &session, source, destination, Upload::File, stop).await,
+        Op::UploadDir => upload_with_sudo(this, cx, &session, source, destination, Upload::Directory, stop).await,
         Op::DownloadFile => {
             let sid = session.session_id.clone();
             let b = backend::get();
@@ -498,6 +500,16 @@ pub(super) async fn run_transfer(this: &WeakEntity<FileManager>, cx: &mut AsyncW
     outcome
 }
 
+/// 传上去的是什么：决定走哪条上传、没权限时 sudo 怎么写、问的时候怎么说。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Upload {
+    File,
+    Directory,
+    /// 编辑器保存：sudo 时原地写进这个文件（`sftp::file_save_sudo`），所有者和权限不变；
+    /// sudo 上传是换成新文件，归目录的所有者。
+    Save,
+}
+
 /// 普通上传；目标目录无写权限时问一次是否用 sudo（见 sudo.rs）。
 pub(super) async fn upload_with_sudo(
     this: &WeakEntity<FileManager>,
@@ -505,7 +517,7 @@ pub(super) async fn upload_with_sudo(
     session: &FileSession,
     local: String,
     remote: String,
-    is_dir: bool,
+    kind: Upload,
     stop: Arc<AtomicBool>,
 ) -> Outcome {
     let sudo_stop = stop.clone();
@@ -521,6 +533,7 @@ pub(super) async fn upload_with_sudo(
     };
     let (normal_sid, normal_local, normal_remote) = (sid.clone(), local.clone(), remote.clone());
     let (sudo_sid, sudo_local, sudo_remote) = (sid.clone(), local.clone(), remote.clone());
+    let confirm_remote = remote.clone();
     let own_sid = sid.clone();
     let own_user = user.clone();
     let ask_user = user.clone();
@@ -532,7 +545,7 @@ pub(super) async fn upload_with_sudo(
             let b = backend::get();
             Outcome::from_transfer(
                 backend::spawn(sftp::cancellable(stop, async move {
-                    if is_dir {
+                    if kind == Upload::Directory {
                         sftp::file_upload_directory(&b.events, &b.state, normal_sid, normal_local, normal_remote).await
                     } else {
                         sftp::file_upload(&b.events, &b.state, normal_sid, normal_local, normal_remote).await
@@ -547,16 +560,25 @@ pub(super) async fn upload_with_sudo(
             let (sid, local, remote) = (sudo_sid.clone(), sudo_local.clone(), sudo_remote.clone());
             Outcome::from_transfer(
                 backend::spawn(sftp::cancellable(sudo_stop.clone(), async move {
-                    sftp::file_upload_sudo(&b.events, &b.state, sid, local, remote, is_dir, password, credential).await
+                    match kind {
+                        Upload::Save => sftp::file_save_sudo(&b.events, &b.state, sid, local, remote, password, credential).await,
+                        _ => sftp::file_upload_sudo(&b.events, &b.state, sid, local, remote, kind == Upload::Directory, password, credential).await,
+                    }
                 }))
                 .await,
             )
         },
         async move || {
-            let options = Options::new(tr!("没有写入权限"))
-                .message(tr!("当前登录用户不能写入这个目录。要用 sudo 上传吗？文件会归目录的所有者。"))
-                .detail(parent)
-                .confirm(tr!("用 sudo 上传"));
+            let options = match kind {
+                Upload::Save => Options::new(tr!("没有写入权限"))
+                    .message(tr!("当前登录用户不能写这个文件。要用 sudo 保存吗？文件的所有者和权限不变。"))
+                    .detail(confirm_remote)
+                    .confirm(tr!("用 sudo 保存")),
+                _ => Options::new(tr!("没有写入权限"))
+                    .message(tr!("当前登录用户不能写入这个目录。要用 sudo 上传吗？文件会归目录的所有者。"))
+                    .detail(parent)
+                    .confirm(tr!("用 sudo 上传")),
+            };
             let Ok(answer) = confirm_cx.update(|window, cx| prompts::confirm(window, cx, options)) else { return false };
             answer.await.unwrap_or(false)
         },
@@ -573,7 +595,8 @@ pub(super) async fn upload_with_sudo(
             let choices = saved_password_choices(saved.as_ref(), &user, &exclude, &user);
             let title = if retry { tr!("sudo 密码不正确") } else { tr!("需要 sudo 密码") };
             let message = if user.is_empty() { tr!("sudo 要的是当前登录用户的密码。").to_string() } else { tr!("sudo 要的是当前登录用户 {} 的密码。", user) };
-            ask_password(&mut ask_cx, Options::new(title).message(message).confirm(tr!("上传")), choices).await
+            let confirm = if kind == Upload::Save { tr!("保存") } else { tr!("上传") };
+            ask_password(&mut ask_cx, Options::new(title).message(message).confirm(confirm), choices).await
         },
         elevated,
     )

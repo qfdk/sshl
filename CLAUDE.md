@@ -16,6 +16,8 @@ crates/core/          sshl-core：SSH / SFTP / 存储后端，不依赖界面框
 crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件管理、对话框）
   src/terminal/       终端：engine.rs（终端线程）、frame.rs（帧快照）、view.rs（绘制 + 输入法）、glyphs.rs（字形缓存）、keys.rs
   src/files/          文件管理（本地 / 远程两栏、传输、跟随终端用户）：view.rs 只放状态和整体布局，做法按功能分在 view/ 下
+  src/editor/         内置编辑器（服务器上的文本文件）：page.rs（编辑器页：文件标签、保存、查找替换）、syntax.rs（按行扫的语法高亮）、
+                      highlight.rs（接到 gpui-base 的编辑器）、palette.rs（颜色跟终端配色）、text.rs（编码、行尾、缩进）
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
 vendor/russh/         russh 0.45 + 手动接收窗口补丁（见 vendor/README.md）
@@ -51,7 +53,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   窗口选项 `app_owns_titlebar_drag: true`：AppKit 不再在标题栏高度内自己拖窗口（标签就在那一条里，不设的话拖标签排序时
   整个窗口跟着走，GPUI 层面拦不住；devhook 的合成事件也碰不到 AppKit 这层，测不出来）。所以能拖窗口的地方都要是 drag_region
   （顶栏的上边距算在顶栏里）。拖动区里的标签、按钮外面包 `workspace::controls`（按下不冒泡给拖动区）。
-  没有底部状态栏。终端页（和没会话时的空页面）任何时候都贴满内容区，左贴侧栏 / 窗口、右下贴窗口，直角无阴影（同 Ghostty）；
+  没有底部状态栏。终端页、编辑器页（和没会话时的空页面）任何时候都贴满内容区，左贴侧栏 / 窗口、右下贴窗口，直角无阴影（同 Ghostty）；
   文件管理 / 系统页在侧栏展开时右下留 6px（`CONTENT_EDGE`），收起时也贴满；顶栏两边留 6px。设置按钮在侧栏标题行（+ 和收起按钮之间）。
   侧栏收起（⌘B，`settings.sidebar_collapsed`）= 整个不画，不留图标栏：顶栏和红绿灯同一行，左边让出 `TRAFFIC_LIGHTS_WIDTH`、
   只放展开按钮（新建连接不重复放，标签栏末尾有 +）。收起时焦点在搜索框里就交回内容区——直接问焦点句柄，
@@ -59,7 +61,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   紧凑标题栏（设置 →「外观」→「标题栏」，`settings.compact_title_bar`，默认开——2026-11-23 用户「紧凑作为默认吧」，原先默认关；用户 2026-11-22：⌘B 时最上面那栏「跟 Ghostty 的效果一样」，原来的「感觉有些大」）：
   只在侧栏收起时生效（`Settings::compact_bar`）。顶栏缩成 32pt 高的一行（`COMPACT_BAR_HEIGHT`，同 Ghostty 的标题栏），红绿灯挪到 (9, 9) 在这一行里竖直居中
   （`workspace::traffic_light_position`：开窗时 `main.rs` 按它定，之后 `Workspace::render` 里变了才调 `set_traffic_light_position`），
-  标签、按钮、分段控件 24pt 高，顶栏和下面的页面之间不留缝（原来隔 10px）。配色是 `topbar::CompactBar`：底下是终端（或没会话的空页面）时底色取终端配色，
+  标签、按钮、分段控件 24pt 高，顶栏和下面的页面之间不留缝（原来隔 10px）。配色是 `topbar::CompactBar`：底下是终端、编辑器页（或没会话的空页面）时底色取终端配色，
   字和图标同 Ghostty 用中性的白 / 黑（试过终端前景色：Carbonfox 的前景是黄的，标签成了一排黄字），没选中的按每套配色算到对底色 ≥ 4.5:1（`muted_alpha`，有测试）；
   在文件管理 / 系统页上用界面的颜色。按住 ⌘ 的角标在紧凑时小一号。
   顶栏按钮下面的弹层（命令片段 / 目录收藏面板、填充密码菜单）一律经 `topbar::dropdown` 挂上去，它在 `deferred` 里面把字色换回界面的：弹层是界面配色的卡片，
@@ -375,8 +377,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   新加一个发行版：从 Simple Icons 同一版本拿 SVG 放进 `assets/icons/brands/`、`brands!` 表登记，`brands::distro` 按 os-release 的 ID 加一行；
   官方标志是多色的，另找许可宽松的彩色版（gilbarbara/logos 是 CC0、devicon 是 MIT）放进 `color/`、`color_logos!` 登记，宽高改成 20，LICENSE 记来源。
 - **快捷键可改**（设置 →「快捷键」页，`keymap.rs`，`settings.key_bindings` 只存改过的：命令 id → 快捷键列表，空列表 = 不要快捷键）：
-  能改的登记在 `keymap::COMMANDS`（新建连接、本机终端、⌘K、关标签、切标签、⌘1…9、终端 / 文件管理 / 系统、面板、侧栏、设置、终端的拷贝粘贴查找字号、
-  文件管理的全选 / 隐藏文件 / 收藏、退出 / 隐藏 / 最小化 / 全屏），默认值就是原来写死的那些；面板里的上下 / 回车 / Esc 这类导航键写死在各模块的 `key_bindings`，不开放。
+  能改的登记在 `keymap::COMMANDS`（新建连接、本机终端、⌘K、关标签、切标签、⌘1…9、终端 / 文件管理 / 编辑器 / 系统、面板、侧栏、设置、终端的拷贝粘贴查找字号、
+  文件管理的全选 / 隐藏文件 / 收藏、编辑器的保存 / 查找 / 查找并替换 / 上下一个、退出 / 隐藏 / 最小化 / 全屏），默认值就是原来写死的那些；面板里的上下 / 回车 / Esc 这类导航键写死在各模块的 `key_bindings`，不开放。
   全屏（用户 2026-11-25 要的，同系统）默认 ⌃⌘F 和 🌐F（`fn-f`），也在菜单栏「窗口」里。系统自己往窗口菜单里加的「Enter Full Screen」关掉了
   （`fullscreen::no_system_menu_item`，登记在内存里、不写偏好设置）：GPUI 只在菜单名正好是 Window 时登记系统的窗口菜单，英文界面里本来会有两个全屏项。菜单栏上的快捷键取命令的第一个键，而 gpui 写菜单时不带 fn：
   `fn-` + 普通键排第一的话菜单登记成光秃秃的那个字母，所以 ⌃⌘F 排第一（有测试盯着所有命令）。录快捷键不收 fn + 字母（要 ⌘ / ⌃ / ⌥），🌐F 只是默认值。
@@ -416,7 +418,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   ↵ 改名只绑在文件列表（`FILE_LIST_CONTEXT`）上，改名框里的 ↵ / Esc 也自己绑（`FileRename > Input`）：gpui-base 的单行输入框
   处理完回车还 `cx.propagate()`，绑在整个文件管理上的话，地址栏、对话框、改名框里按回车会顺带把选中的那项再改一次名。
 - **文件管理里打开文件**（`files/view/open.rs`，规则在 `files/open.rs`）：双击文件或右键「打开」。本地的交给默认程序（同 Finder）。
-  远程的先下载到 `~/Library/Caches/SSHL/open/<随机>/<原名>`（目录 0700，这次运行第一次打开时清掉上次留下的），再交给本机打开：
+  远程的文本文件进 SSHL 自己的编辑器（下一条）；图片、PDF、音视频、超过 10MB 的、不是 UTF-8 文本的，和右键「用默认程序打开」走这里的老路：先下载到 `~/Library/Caches/SSHL/open/<随机>/<原名>`（目录 0700，这次运行第一次打开时清掉上次留下的），再交给本机打开：
   文本（开头 8KB 没有零字节，含没扩展名的配置、日志）一律 `open -t` 进默认文本编辑器——`.command` 这类也只当文字打开，不会被执行；
   二进制只放行图片、PDF、音视频（`open` 给预览 / QuickTime），别的（`.jar`、`.pkg`、`.dmg`…交给默认程序会被执行、安装、挂载）拒绝打开。
   超过 50MB 先问。打开后每秒看一眼副本的修改时间，连着两轮一样（编辑器写完了）就传回原路径（`upload_with_sudo`：文件管理当前身份，
@@ -425,6 +427,33 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   再打开这个文件时副本上有没传回去的改动，就打开手上这份，不重新下载冲掉它；副本被清理工具删掉了就重新下载。打开的文件按连接记（不是按会话）：会话没了（掉线、正在重连）时保存的改动先不传、不弹框，
   也不算处理过这一版；原地重连上了（`session_connected`，不在看这个标签也一样）接到新会话上马上传回；关标签才丢掉（`forget_connection`）。
   传回途中会话没了就安静地放弃这一次，不弹假的「被改过了」。测试口开着时只记日志 `open file: …`、不启动别的程序。
+- **内置编辑器**（`editor/`；用户 2026-12-11：「是不是可以加一个编辑器的功能」，在 Claude Design 画布 https://claude.ai/artifact/4knmCQtjAU8vnWEKX1mccv
+  上选的方案 A：单独一页、编辑区跟终端配色）：文件管理里双击服务器上的文本文件（`files::open::edits_in_sshl`：不是图片 / PDF / 音视频、不超过
+  `editor::MAX_BYTES` 10MB）就开进编辑器页：这个连接已经开着就切过去，没开的 `FileManager::load_for_editor` 经 SFTP 读下来（读之前先记服务器上的大小 + 修改时间），
+  `editor::text::decode` 认得出是 UTF-8 文本（带不带 BOM 都行，行尾 LF / CRLF 记着、存的时候照原样写回去）才进编辑器，不是的（GBK、二进制）照旧交给本机程序。
+  顶栏分段控件只在这个连接开着文件时多一个「编辑器」（⌘E，`workspace::main_tabs_for(local, editing)`，顺序 终端 / 文件管理 / 编辑器 / 系统；本机标签没有）。
+  编辑器页（`editor::EditorPage`，一个窗口一个，文件按连接分）同终端页贴满内容区：上面一行是这个连接开着的文件标签（改过没保存的带个点，悬停变 ×）、
+  保存用的身份（徽标，`FileManager::file_user`，跟着终端 su / sudo -i 变）、路径、「保存」按钮；下面是 gpui-base 的 `EditorState`（行号、撤销、输入法组字），
+  底色、正文、选区、光标、行号、语法色从终端配色算（`editor/palette.rs`：Carbonfox 的前景是亮黄，正文退到 16 色里的白；语法色对底色不到 3:1 的往亮 / 暗挪，色相不变，逐套配色有测试），
+  字体字号同终端，也同终端不连字（`terminal::without_ligatures`：JetBrains Mono 会把 `->`、`==`、`=>` 连成箭头、长等号）。折叠那一栏开着只当行号和正文之间的空隙（高亮器不给折叠范围；不开的话 gpui-base 只隔 6px，行号贴着字）。
+  语法高亮是自己写的按行扫描（`editor/syntax.rs`；`highlight.rs` 接到 gpui-base：记着每行开头的状态，改了哪行它后面的作废，画到哪儿扫到哪儿），
+  按文件名、扩展名、所在目录（nginx / openresty 目录下的，含没扩展名的站点配置；/etc/systemd、/etc/ssh 下的算 INI）、第一行的 `#!` 认：
+  nginx、shell、YAML、JSON、INI / systemd、TOML、Dockerfile、Python、JavaScript、PHP、SQL、XML、Markdown、Lua，认不出的不高亮。
+  宁可少着色也别着错色：拿不准的不着色；heredoc、多行字符串、块注释这些跨行的记在行状态里。片段的约定（排好、不重叠、落在字符边界上）有随机行的测试盯着。
+  **保存**（⌘S / 按钮）：先比服务器上的大小 + 修改时间（`remote_stamp`），打开之后被别人改过就问要不要覆盖（文件没了问要不要照样存）；按读进来时的行尾、BOM 编码，
+  `FileManager::save_text` 以文件管理当前身份传回（同上传：临时文件再换上、沿用权限位；符号链接、别人的文件原地写），没写入权限时问「用 sudo 保存」：
+  `sftp::file_save_sudo` 以登录用户传进 0700 暂存区，再以 root `cat` 进原来那个文件，所有者和权限不变（不像 `file_upload_sudo` 换成一个新文件）。保存不进文件管理的状态栏（`quiet`）。
+  **断开**：开着的文件和改动都留着，「保存」变成「重连后保存」；按过的话原地重连上了（`session_connected`，不在看这个标签也一样）自动存，不换正在看的文件、不挪焦点，
+  存不上弹框说是哪个文件。关文件、关标签（⌘W）、⌘Q 遇到没保存的先问：连着时三选一「保存 / 不保存 / 取消」（`prompts::choose`，⌘D = 不保存，同系统），
+  断开了只能丢掉或者不关；「更新并重启」直接拒绝，说先保存。
+  **查找替换**（⌘F / ⌥⌘F / ⌘G / ⌘⇧G，都在 `keymap::COMMANDS`）：自己的查找条浮在右上角（回车、⇧↵、⌘↵、Esc、Tab 绑在 `EditorFind` / `EditorReplace > Input`），
+  找用 gpui-base 的查找会话、找完马上关掉它（开着的话它拿选区色把匹配再画一遍，改字后还从屏幕顶重新算当前那个），匹配用装饰画成终端查找的淡黄 / 橙底
+  （最多 `MAX_HIGHLIGHTS` 个，围着当前那个）。改了字 150ms 后重新找（`RESEARCH_DELAY`）；这之间上下找、替换、关查找条先把它找完（`settle`），
+  自己替换引起的改字不重新定位（`find.searched`，不然替换完当前那个跳回屏幕上第一个）。Esc 关查找条、选中找到的那个、焦点回编辑区；
+  ⌥⌘F 只在选着字（拿来当查找词）或焦点已在查找框里时进「替换为」，不然先进查找框（都同 VS Code）。
+  按在这一页拿不了焦点的地方（标签行空白、路径、按钮）焦点给编辑区：页面根上接 mouse down（不用 `on_focus`：窗口不在前台时 GPUI 不发焦点事件），
+  按在编辑区里的它自己拿焦点、不动光标；查找条 `occlude` 挡着后面，按它的空白处焦点留在查找框里。
+  测试口 `edit <路径>` 在当前 SSH 标签的编辑器里打开服务器上的这个文件。界面测试在 `editor/page.rs`，快捷键矩阵里有编辑器的五条（SSH）。
 - **SFTP 通道复用**：每个 SSH 会话缓存一个 SFTP 会话共用。文件管理身份、它的代数（`identity_generation`）和缓存一起换（`set_identity`）：
   `sftp_for` 打开期间（以 root 起 sftp-server 要等 sudo）身份换过了，打开好的不进缓存、按现在的身份重开（`settle_opened`），不然切回登录用户后还以 root 跑。
 - **数据目录权限**：`~/.sshl` 是 0700（`db::private_dir`，每次开库时保证），`master.key` 建出来就是 0600。
@@ -450,7 +479,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 - **从 `~/.ssh/config` 导入**（新建连接对话框左下角，`import_dialog.rs` + `crates/core/src/ssh_config.rs`）：列出不带通配的 Host，
   逐个 `ssh -G -F ~/.ssh/config 别名` 解析主机 / 用户 / 端口 / 私钥；写了 IdentityFile 的导入为私钥方式，没写的导入为自动；
   同一 用户@主机:端口 已有就不重复导入，几个别名指着同一台主机时只默认勾第一个；Host 行里 `#` 开头的词到行尾是注释；导入到分组「ssh config」。
-- **「系统」页**（⌘P，顶栏顺序 终端（⌘I）/ 文件管理（⌘O）/ 系统，系统不常用放最后，`system_panel.rs` + core 的 `server_info.rs` / `services.rs`）：负载 / 内存 / 磁盘 / 运行时间，
+- **「系统」页**（⌘P，顶栏顺序 终端（⌘I）/ 文件管理（⌘O）/ 编辑器（⌘E，开着文件时才有）/ 系统，系统不常用放最后，`system_panel.rs` + core 的 `server_info.rs` / `services.rs`）：负载 / 内存 / 磁盘 / 运行时间，
   下面四个列表：进程（`ps -eo`；Linux 的 procps 默认把用户名截到 8 个字加「+」（systemd-resolve → systemd+），先拿 `ps -o user:64= -p $$` 试，认得才用宽的——macOS 不认时只警告一句、照样输出缺了用户列的行，所以不能失败了再跑一遍）、监听端口（有 ss 用 ss、否则 Linux netstat -p、macOS 用 netstat -anvl、再否则 lsof）、systemd 服务（list-units + list-unit-files，
   没被载入的已停服务也列出）、磁盘（分区用量和目录占用，见下一条）。可结束进程、启停 / 重启服务、开关开机启动（停止、重启先确认）。容器管理做过又删了：用户用不到。
   看哪台机器是 `server_info::Machine`：远程会话（`Remote`）的命令走 `run_as_file_user`，切过来时先同步文件管理身份，终端 sudo -i 之后就以 root 跑；
