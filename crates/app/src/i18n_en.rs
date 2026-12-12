@@ -653,7 +653,7 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("格式化文档", "Format document"),
     ("剪切", "Cut"),
     ("这种文件不能格式化", "This kind of file can't be formatted"),
-    ("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile 和 nginx 配置。", "Formatting works for JSON, JavaScript / TypeScript, YAML, TOML, CSS, HTML, XML, Markdown, shell scripts, Python, Go, PHP, Lua, SQL, Dockerfiles and nginx configs."),
+    ("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile、nginx 配置，以及 git、systemd、ssh、php.ini 这类 INI 配置。.env 和 .properties 的值连空格都算数，不格式化。", "Formatting works for JSON, JavaScript / TypeScript, YAML, TOML, CSS, HTML, XML, Markdown, shell scripts, Python, Go, PHP, Lua, SQL, Dockerfiles, nginx configs, and INI-style configs such as git, systemd, ssh and php.ini. .env and .properties files are left alone because every space in their values counts."),
     ("格式化失败", "Couldn't format"),
     // editor/format.rs
     ("格式化花的时间太长，停下了。文件可能太大，或者嵌套得太深。", "Formatting took too long and was stopped. The file may be too large or too deeply nested."),

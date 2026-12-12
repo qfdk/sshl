@@ -530,7 +530,7 @@ impl EditorPage {
         }
         let Some(kind) = doc.format else {
             let options = Options::new(tr!("这种文件不能格式化")).message(tr!(
-                "能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile 和 nginx 配置。"
+                "能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile、nginx 配置，以及 git、systemd、ssh、php.ini 这类 INI 配置。.env 和 .properties 的值连空格都算数，不格式化。"
             ));
             prompts::alert_later(window, cx, options);
             return;
@@ -1801,15 +1801,26 @@ mod tests {
         assert!(text(&editor, cx).contains('x'), "格式化完焦点在编辑区");
     }
 
-    /// 不能格式化的文件（sshd_config 这类「键 值」配置）：菜单里那一项是灰的，按快捷键说一声能格式化哪些，字不动。
+    /// 不能格式化的文件（.env：值里的空白算数）：菜单里那一项是灰的，按快捷键说一声能格式化哪些，字不动。
     #[gpui::test]
     fn files_that_cannot_be_formatted(cx: &mut TestAppContext) {
-        let (editor, cx) = editor_at(cx, "/etc/ssh/sshd_config", "Port  22\n");
+        let (editor, cx) = editor_at(cx, "/srv/app/.env", "A=1  \n");
         assert!(menu_items(&editor, cx)[0].2, "灰的");
         cx.simulate_keystrokes("cmd-shift-f");
         cx.run_until_parked();
         assert!(cx.update(|_, cx| prompts::is_open(cx)));
-        assert_eq!(text(&editor, cx), "Port  22\n");
+        assert_eq!(text(&editor, cx), "A=1  \n");
+    }
+
+    /// 配置文件也能格式化（用户拿 .gitconfig 试过「不大行啊」）：git 的配置按 git 写出来的样子排。
+    #[gpui::test]
+    fn config_files_are_formatted(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/root/.gitconfig", "[user]\nname=qfdk\n\n\n[core]\neditor = vim\n");
+        assert!(!menu_items(&editor, cx)[0].2, "能点");
+        cx.simulate_keystrokes("cmd-shift-f");
+        wait_formatted(&editor, cx);
+        assert!(!cx.update(|_, cx| prompts::is_open(cx)));
+        assert_eq!(text(&editor, cx), "[user]\n\tname = qfdk\n\n[core]\n\teditor = vim\n");
     }
 
     /// 文件里有语法错误：说哪儿错了，一个字不改。

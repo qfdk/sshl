@@ -33,10 +33,18 @@ pub enum Kind {
     Go,
     /// shell 脚本（sh、bash、zsh、mksh），sshl-format-go 里格式化（shfmt）。
     Shell,
+    /// git 的配置（.gitconfig、.git/config、.gitmodules）。
+    GitConfig,
+    /// systemd 的单元（.service 这些）和配置。
+    Systemd,
+    /// OpenSSH 的 ssh_config、sshd_config、~/.ssh/config。
+    SshConfig,
+    /// 别的 INI 一类「键 = 值」配置（php.ini、my.cnf、supervisor……）。
+    Ini,
 }
 
 impl Kind {
-    const ALL: [Kind; 21] = [
+    const ALL: [Kind; 25] = [
         Kind::Json,
         Kind::Script,
         Kind::Yaml,
@@ -58,6 +66,10 @@ impl Kind {
         Kind::Dockerfile,
         Kind::Go,
         Kind::Shell,
+        Kind::GitConfig,
+        Kind::Systemd,
+        Kind::SshConfig,
+        Kind::Ini,
     ];
 
     /// 哪个格式化子程序格式化它（和 SSHL 在同一个目录里）。Go 写的格式化器单独一个：Go 的运行时不进 sshl-format，
@@ -93,6 +105,10 @@ impl Kind {
             Kind::Dockerfile => "dockerfile",
             Kind::Go => "go",
             Kind::Shell => "shell",
+            Kind::GitConfig => "gitconfig",
+            Kind::Systemd => "systemd",
+            Kind::SshConfig => "sshconfig",
+            Kind::Ini => "ini",
         }
     }
 
@@ -154,7 +170,7 @@ mod tests {
         for kind in Kind::ALL {
             assert_eq!(Kind::from_name(kind.name()), Some(kind));
         }
-        assert_eq!(Kind::from_name("ini"), None);
+        assert_eq!(Kind::from_name("env"), None);
         assert_eq!(Kind::Go.program(), "sshl-format-go");
         assert_eq!(Kind::Shell.program(), "sshl-format-go");
         assert_eq!(Kind::Python.program(), "sshl-format");

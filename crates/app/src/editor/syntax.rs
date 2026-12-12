@@ -114,9 +114,10 @@ fn by_name(dir: &str, name: &str) -> Option<Lang> {
         ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".bash_aliases" | ".profile"
         | ".zshrc" | ".zprofile" | ".zshenv" | ".zlogin" | ".kshrc" => Lang::Shell,
         "composer.lock" | "package-lock.json" => Lang::Json,
-        ".env" | ".gitconfig" | ".editorconfig" | ".npmrc" | ".yarnrc" | ".pylintrc" | ".flake8"
-        | ".htaccess" | "sshd_config" | "ssh_config" | "crontab" | "my.cnf" => Lang::Ini,
-        "config" if matches!(base_name(dir), ".ssh" | ".git") => Lang::Ini,
+        ".env" | ".gitconfig" | "gitconfig" | ".gitmodules" | ".editorconfig" | ".npmrc" | ".yarnrc" | ".pylintrc"
+        | ".flake8" | ".htaccess" | "sshd_config" | "ssh_config" | "crontab" | "my.cnf" => Lang::Ini,
+        // ~/.ssh/config、.git/config、~/.config/git/config、裸仓库的 x.git/config
+        "config" if matches!(base_name(dir), ".ssh" | ".git" | "git") || base_name(dir).ends_with(".git") => Lang::Ini,
         _ if name.starts_with("Dockerfile.") || name.starts_with("dockerfile.") => Lang::Dockerfile,
         _ if name.starts_with(".env.") => Lang::Ini,
         _ => return None,
@@ -3493,6 +3494,10 @@ mod tests {
             ("/etc/ssh/sshd_config", "", Lang::Ini),
             ("/home/u/.ssh/config", "", Lang::Ini),
             ("/srv/repo/.git/config", "", Lang::Ini),
+            ("/srv/repo/.gitmodules", "", Lang::Ini),
+            ("/etc/gitconfig", "", Lang::Ini),
+            ("/home/u/.config/git/config", "", Lang::Ini),
+            ("/srv/git/project.git/config", "", Lang::Ini),
             ("/srv/app/config", "", Lang::Plain),
             ("/etc/supervisor/conf.d/app.conf", "", Lang::Ini),
             ("/etc/php/8.2/fpm/pool.d/www.conf", "", Lang::Ini),

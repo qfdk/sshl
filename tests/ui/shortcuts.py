@@ -38,7 +38,8 @@ FORMAT_FILE = "/tmp/sshl-ui-format.json"
 FORMAT_NAME = os.path.basename(FORMAT_FILE)
 # A shell script: formatted by the second helper, sshl-format-go (Go's shfmt), which SSHL finds next to itself.
 SHELL_FILE = "/tmp/sshl-ui-format.sh"
-SHELL_NAME = os.path.basename(SHELL_FILE)
+# A git config (the user tried a .gitconfig): it has to be called .gitconfig to be recognized, so it goes in a folder of its own.
+GIT_FILE = "/tmp/sshl-ui-git/.gitconfig"
 
 pid = None
 proc = None
@@ -129,8 +130,6 @@ def state():
         "unsaved": f"关闭 {EDIT_NAME}（还没保存）" in b,
         "formatting_open": f"关闭 {FORMAT_NAME}" in b or f"关闭 {FORMAT_NAME}（还没保存）" in b,
         "formatted": f"关闭 {FORMAT_NAME}（还没保存）" in b,
-        "shell_open": f"关闭 {SHELL_NAME}" in b or f"关闭 {SHELL_NAME}（还没保存）" in b,
-        "shell_formatted": f"关闭 {SHELL_NAME}（还没保存）" in b,
         # 编辑器的右键菜单开着
         "editor_menu": "格式化文档" in d.get("menu_items", []),
         "conn_dialog": "从 ~/.ssh/config 导入" in b,
@@ -534,22 +533,40 @@ def e_format():
                   f"{before} / {s} / {after}")
 
 
-def e_format_shell():
+def tab_of(name):
+    """Is this file open in the editor, and is it changed but not saved (the close button on its tab)?"""
+    b = raw_state()["buttons"]
+    return f"关闭 {name}" in b or f"关闭 {name}（还没保存）" in b, f"关闭 {name}（还没保存）" in b
+
+
+def r_format_file(path, content):
+    """Write `content` (printf's format) to `path` on the server, open it in the editor and press ⇧⌘F:
+    the text must change (the tab says it is not saved) without any prompt."""
     if not r_connect():
         return False, "could not connect"
-    dh(f"type printf 'if [ -f x ];then echo  hi;fi\\n' > {SHELL_FILE}", "keys enter")
+    dh(f"type mkdir -p {os.path.dirname(path)} && printf '{content}' > {path}", "keys enter")
     time.sleep(0.8)
-    dh(f"edit {SHELL_FILE}")
+    dh(f"edit {path}")
+    name = os.path.basename(path)
     for _ in range(40):
         time.sleep(0.25)
-        if state()["shell_open"]:
+        if tab_of(name)[0]:
             break
     else:
         return False, "could not open the file"
-    before = state()
+    before = tab_of(name)[1]
     key("f", "cmd+shift", wait=1.5)
-    s = state()
-    return expect(not before["shell_formatted"] and s["shell_formatted"] and not s["prompt"], f"{before} / {s}")
+    prompt = state()["prompt"]
+    after = tab_of(name)[1]
+    return expect(not before and after and not prompt, f"unsaved before={before} after={after} prompt={prompt}")
+
+
+def e_format_shell():
+    return r_format_file(SHELL_FILE, "if [ -f x ];then echo  hi;fi\\n")
+
+
+def e_format_gitconfig():
+    return r_format_file(GIT_FILE, "[user]\\nname=qfdk\\n")
 
 
 def e_context_menu():
@@ -678,6 +695,7 @@ CASES = [
     ("SSH 编辑器有没保存的，终端页 ⌘W → 问保存，Esc 不关，⌘D 关", e_close_tab_unsaved),
     ("SSH 编辑器 ⇧⌘F → 格式化，⌘Z 撤回", e_format),
     ("SSH 编辑器 shell 脚本 ⇧⌘F → 经 sshl-format-go 格式化", e_format_shell),
+    ("SSH 编辑器 .gitconfig ⇧⌘F → 照 git 的写法格式化", e_format_gitconfig),
     ("SSH 编辑器右键 → 菜单开着打字不进文件，Esc 关后打字进文件", e_context_menu),
 ]
 

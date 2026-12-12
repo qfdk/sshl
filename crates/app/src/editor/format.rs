@@ -8,7 +8,7 @@ use super::syntax::Lang;
 
 /// 这个文件能不能格式化、按哪种：先看扩展名（CSS、网页、Go 这些高亮不认的也能格式化），再看高亮认出的语言
 /// （nginx 目录下没扩展名的站点配置、`#!/bin/bash` 的脚本、.bashrc、Dockerfile、package-lock.json）。
-/// INI / systemd 这类「键 值」配置和纯文字不格式化：没有公认的写法。
+/// INI 这一类再按是哪一家的分（`ini_kind`）；纯文字不格式化。
 pub fn kind(path: &str, lang: Lang) -> Option<Kind> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let extension = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, ext)| ext.to_ascii_lowercase());
@@ -35,8 +35,33 @@ pub fn kind(path: &str, lang: Lang) -> Option<Kind> {
             Lang::Lua => Kind::Lua,
             Lang::Sql => Kind::Sql,
             Lang::Dockerfile => Kind::Dockerfile,
-            Lang::Plain | Lang::Ini => return None,
+            Lang::Ini => return ini_kind(path, name, extension.as_deref()),
+            Lang::Plain => return None,
         },
+    };
+    Some(kind)
+}
+
+/// systemd 单元的扩展名（Podman 的 .container、.volume 也是这个写法）。
+const SYSTEMD_UNITS: [&str; 14] =
+    ["service", "socket", "timer", "target", "mount", "automount", "path", "slice", "scope", "network", "netdev", "link", "container", "volume"];
+
+/// 「键 = 值」这一类按是哪一家的配置定：git、systemd、OpenSSH 各有各的写法，别的按 INI（见 sshl-formatters 的 ini.rs）。
+/// 值里的空白算数的不格式化：.env（Docker 的 env 文件连值后面的空格都留着，`键 = 值` 在 shell 里是一条命令）、Java 的 .properties。
+fn ini_kind(path: &str, name: &str, extension: Option<&str>) -> Option<Kind> {
+    if name == ".env" || name.starts_with(".env.") || matches!(extension, Some("env" | "properties")) {
+        return None;
+    }
+    let parent = path.rsplit('/').nth(1).unwrap_or("");
+    let kind = match name {
+        ".gitconfig" | "gitconfig" | ".gitmodules" => Kind::GitConfig,
+        // .git/config、~/.config/git/config、裸仓库的 x.git/config
+        "config" if matches!(parent, ".git" | "git") || parent.ends_with(".git") => Kind::GitConfig,
+        "sshd_config" | "ssh_config" => Kind::SshConfig,
+        "config" if parent == ".ssh" => Kind::SshConfig,
+        _ if matches!(parent, "sshd_config.d" | "ssh_config.d") => Kind::SshConfig,
+        _ if extension.is_some_and(|ext| SYSTEMD_UNITS.contains(&ext)) || path.contains("/systemd/") => Kind::Systemd,
+        _ => Kind::Ini,
     };
     Some(kind)
 }
@@ -91,7 +116,32 @@ mod tests {
         assert_eq!(kind_of("/srv/pom.xml"), Some(Kind::Xml));
         assert_eq!(kind_of("/Library/LaunchDaemons/a.plist"), Some(Kind::Xml));
         assert_eq!(kind_of("/usr/share/nginx/html/page.xhtml"), Some(Kind::Xml));
-        for path in ["/etc/hosts", "/srv/app/.env", "/etc/ssh/sshd_config", "/etc/systemd/system/app.service", "/etc/php/8.2/fpm/php.ini", "/srv/notes.txt"] {
+        // INI 这一类按是哪一家的（用户拿 .gitconfig 试过）
+        for (path, expected) in [
+            ("/root/.gitconfig", Kind::GitConfig),
+            ("/srv/repo/.git/config", Kind::GitConfig),
+            ("/srv/repo/.gitmodules", Kind::GitConfig),
+            ("/srv/git/project.git/config", Kind::GitConfig),
+            ("/etc/gitconfig", Kind::GitConfig),
+            ("/home/u/.config/git/config", Kind::GitConfig),
+            ("/etc/systemd/system/app.service", Kind::Systemd),
+            ("/etc/systemd/system/app.service.d/override.conf", Kind::Systemd),
+            ("/etc/systemd/journald.conf", Kind::Systemd),
+            ("/home/u/.config/containers/systemd/web.container", Kind::Systemd),
+            ("/etc/ssh/sshd_config", Kind::SshConfig),
+            ("/etc/ssh/sshd_config.d/50-cloud-init.conf", Kind::SshConfig),
+            ("/home/u/.ssh/config", Kind::SshConfig),
+            ("/etc/php/8.2/fpm/php.ini", Kind::Ini),
+            ("/etc/php/8.2/fpm/pool.d/www.conf", Kind::Ini),
+            ("/etc/mysql/my.cnf", Kind::Ini),
+            ("/etc/supervisor/conf.d/app.conf", Kind::Ini),
+            ("/srv/app/.editorconfig", Kind::Ini),
+            ("/etc/haproxy/haproxy.cfg", Kind::Ini),
+        ] {
+            assert_eq!(kind_of(path), Some(expected), "{path}");
+        }
+        // 值里的空白算数的（.env、.properties）和纯文字不格式化
+        for path in ["/etc/hosts", "/srv/app/.env", "/srv/app/.env.production", "/srv/app/prod.env", "/srv/app/application.properties", "/srv/notes.txt"] {
             assert_eq!(kind_of(path), None, "{path}");
         }
     }

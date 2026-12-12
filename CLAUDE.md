@@ -19,7 +19,7 @@ crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件�
   src/editor/         内置编辑器（服务器上的文本文件）：page.rs（编辑器页：文件标签、保存、查找替换）、syntax.rs（按行扫的语法高亮）、
                       highlight.rs（接到 gpui-base 的编辑器）、palette.rs（颜色跟终端配色）、text.rs（编码、行尾、缩进）
 crates/format/       sshl-format：编辑器「格式化文档」能格式化的种类（Kind）、报错，和起格式化子程序、等它的那一套（process.rs）。SSHL 主程序只链接这个
-crates/formatters/   sshl-formatters：Rust 写的格式化器（dprint 插件、malva、markup_fmt、pretty_yaml、Ruff、Mago、StyLua，nginx、XML 自己写的），只链接进格式化子程序 sshl-format
+crates/formatters/   sshl-formatters：Rust 写的格式化器（dprint 插件、malva、markup_fmt、pretty_yaml、Ruff、Mago、StyLua，nginx、XML、INI 一类自己写的），只链接进格式化子程序 sshl-format
                       （crates/app/src/bin/sshl-format.rs，和 sshl 一起编、一起装在 SSHL.app/Contents/MacOS/）。不能并回 sshl-format：Ruff 依赖的 salsa 带静态构造函数，
                       链接器删不掉，放在主程序链接的包里时主程序大 2 MB
 crates/format-go/    sshl-format-go：Go（gofmt）和 shell 脚本（shfmt）的格式化子程序。格式化器是 Go 写的（go/，build.rs 编成静态库链接进来），
@@ -469,16 +469,27 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   **格式化文档**（右键菜单、⇧⌘F，`keymap::COMMANDS` 的 `editor-format`，能改；用户 2026-12-12 要的，默认键是用户习惯的 ⌘⇧F——gpui-base 的编辑区也把它绑成自己的替换面板，
   那个面板关着（`searchable(false)`）时让给这里）：`editor/format.rs` 按扩展名、再按高亮认的语言定种类（`format::kind`）：JSON（先把压成一行的 `{` `[` 拆开，dprint 保留单行对象）、
   JavaScript / TypeScript / JSX（引号、分号跟着文件原来多的那种）、YAML、TOML、Markdown（代码块不动、段落不重新折行）、CSS / SCSS / Sass / Less、HTML / Vue / Svelte（里面的 script / style 也格式化）、
-  nginx（`crates/format/src/nginx.rs`：没有现成的，按 nginx 自己读大括号的规则重排缩进，`*_by_lua_block` 整块挪，跨行字符串不动，不递归）。缩进同这个文件按 Tab 插的（`text::detect_indent`）。
+  nginx（`crates/formatters/src/nginx.rs`：没有现成的，按 nginx 自己读大括号的规则重排缩进，`*_by_lua_block` 整块挪，跨行字符串不动，不递归）。缩进同这个文件按 Tab 插的（`text::detect_indent`）。
   同日用户又要「sh 文件也要可以格式化」「go 这样的语言……很多都可以格式化才对」，加了（都用各语言公认的那个格式化器，宁可报错不改也别改坏）：
-  XML（`crates/format/src/xml.rs`，自己写的，同 xmllint --format：只重排只有子元素的元素，里面有字的、`xml:space="preserve"` 的整段原样；
+  XML（`crates/formatters/src/xml.rs`，自己写的，同 xmllint --format：只重排只有子元素的元素，里面有字的、`xml:space="preserve"` 的整段原样；
   markup_fmt 的 XML 会去掉文字两头的空白，plist 的值就变了）、Python（Ruff，Black 的写法；引号数的时候三引号不算）、
   PHP（Mago；按 PHP 7.0 排，不加 7.3 / 8.0 起才认的末尾逗号，heredoc 不缩进、文件末尾的 `?>` 留着——后面有空行时去掉它会少输出一个换行）、
   Lua（StyLua；调用的括号照写的，`require "x"` 不改，排完比一遍语法树）、SQL（dprint 的 SQL 插件，关键字大小写照写的，`LANGUAGE sql / plpgsql` 的函数体也排；
   方言按迹象猜（`sql_dialect`：反引号、`\'`、`#` 注释算 MySQL，`$$`、`::` 算 PostgreSQL），读错了会把字符串里的空白也重排；以前用的 sqlformat 改 `$$` 里的东西，弃了）、
   Dockerfile（dprint；老写法 `ENV 名 值` 改成 `名="值"`，值不变）、Go（gofmt，缩进一律制表符）、shell 脚本（shfmt；方言照 shfmt 认——文件名、`#!`、都没有按 bash，
   `#!/bin/sh` 按 POSIX 读不下来改按 bash（CentOS 的 sh 就是 bash）；case 分支缩不缩、`> file` 带不带空格、折行时 && 放哪头、函数的 { 另不另起一行照文件里多的那种）。
-  INI / systemd 这类「键 值」配置、.env、纯文字不格式化：没有公认的写法。认不出的文件菜单里那项是灰的，按快捷键说一声能格式化哪些。
+  INI 这一类配置也格式化（原先定的是「没有公认的写法、不格式化」，用户同日拿 .gitconfig 试了说「不大行啊」：服务器上最常见的就是它们）。
+  没有现成的，`crates/formatters/src/ini.rs` 自己写，按是哪一家的排（`editor/format.rs` 的 `ini_kind` 按路径分）：git 的配置（.gitconfig、.git/config、x.git/config、.gitmodules）
+  节顶格、变量缩进一格（照缩进了的变量多用的那种，不看编辑器量的——它把续行也算进去，再排一遍会换缩进；一个都没缩进的用制表符，同 `git config` 写的）；
+  systemd（单元的扩展名、路径里有 /systemd/ 的）一律顶格；OpenSSH（ssh_config、sshd_config、它们的 .d 目录、~/.ssh/config）`Host`、`Match` 顶格，下面的设置缩进一格；
+  别的（php.ini、my.cnf、supervisor、.editorconfig……）缩进不动：configparser 里比键缩进得多的行是续行。`=` 两边照文件里多的写法，对齐用的空白留着；
+  键里有空白的（Ansible 清单的主机行 `web1 ansible_host=…`）不动。只动读它的程序不看的空白（照 git 的 config.c、systemd 的 conf-parser.c、OpenSSH 的 readconf.c、Python 的 configparser），
+  原样不动：行尾 `\` 的续行、configparser 缩进的续行（值中间的注释、空行不打断它，空行连进值里、不并）、跨行的引号（PHP 的 ini、TOML 的多行字符串）、读的程序会报错的行；
+  这几样各算各的，哪个说不动就不动（以前引号那段把 configparser 的续行吞了，随机测试比出来过）。空白只认空格、制表符、回车（换页这些 git、systemd 当成字）。
+  连节都没有的（haproxy.cfg、redis.conf、.htaccess，不知道是哪一家的）只去行尾空白、并空行，`=` 不动（modprobe 的 `options snd model=auto` 加了空格是别的参数）。
+  验证法：随机生成乱格式的文件，格式化前后交给真的读法比——`git config --list`、`ssh -G`、`sshd -T`、configparser、lima 虚拟机里 systemd 255 的 `systemctl show`，都要一样、排第二遍不变。
+  .env（Docker 连值后面的空格都留着，`键 = 值` 在 shell 里是一条命令）、Java 的 .properties（值后面的空格算数）、纯文字不格式化。
+  认不出的文件菜单里那项是灰的，按快捷键说一声能格式化哪些。
   **Go、shell 在另一个子程序 `sshl-format-go` 里**（`crates/format-go`，`Kind::program` 定用哪个）：gofmt、shfmt 是 Go 写的，go/ 下面的 Go 代码由 build.rs 编成静态库（c-archive）链接进来，
   Rust 那边照旧是 `child_main`，只换了干活的 `Formatter`。Go 的内存不经过 Rust 的分配器，上限由 Go 那边一个 goroutine 每 5 毫秒看一眼堆（`sshl_limit_memory`），栈最多 256 MB。
   单独一个程序：Go 的运行时不进 SSHL 和 sshl-format（`nm` 查过），Go 1.24 起要 macOS 12，SSHL 本身照样支持 macOS 11，只有这两种在 macOS 11 上用不了（子程序起不来，报「格式化程序出错退出了」）。

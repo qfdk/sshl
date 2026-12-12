@@ -2,15 +2,17 @@
 //! 同日又要「sh 文件也要可以格式化」「go 这样的语言……很多都可以格式化才对」）：按文件类型交给对应的格式化器，都是各语言公认的那一个。
 //! JSON、JavaScript / TypeScript、TOML、Markdown、SQL、Dockerfile 用 dprint 的插件，YAML、CSS、网页（HTML / Vue / Svelte）用 pretty_yaml、malva、markup_fmt
 //! （Deno 的 `deno fmt` 用的就是这一套），Python 用 Ruff，PHP 用 Mago，Lua 用 StyLua；Go（gofmt）和 shell 脚本（shfmt）是 Go 写的，
-//! 在另一个子程序 sshl-format-go 里（`Kind::program`）。nginx 没有现成的，自己按大括号重排缩进（`nginx.rs`）；XML 自己只重排元素之间的缩进（`xml.rs`）。
+//! 在另一个子程序 sshl-format-go 里（`Kind::program`）。nginx 没有现成的，自己按大括号重排缩进（`nginx.rs`）；XML 自己只重排元素之间的缩进（`xml.rs`）；
+//! INI 这一类（git、systemd、ssh 的配置、php.ini……，用户 2026-12-12 拿 .gitconfig 试了说「不大行啊」）也没有现成的，按各家的规矩自己排（`ini.rs`）。
 //! 缩进照文件自己的（同编辑器按 Tab 插的）；引号、分号这类几种写法都对的，照文件里多的那种，格式化后改动少。
 //! 格式化器认不出的语法报错，一个字都不改。
 //! 宁可不格式化也别改坏：markup_fmt 的 XML 会去掉文本两边的空白（plist 里 `<string> a </string>` 的值就变了），所以 XML 自己写；
-//! INI / systemd 这类「键 值」配置没有公认的格式化，缩进还可能有意思（续行），不格式化。
+//! .env（Docker 连值后面的空格都留着）、Java 的 .properties 值里的空白算数，不格式化。
 //!
 //! 格式化在单独的进程（`sshl-format`，见 sshl-format 的 `process.rs`）里跑，不在 SSHL 里：这些格式化器碰到嵌套很深的输入会卡住不动、把栈撑爆、
 //! 或者吃掉几十 GB 内存，在 SSHL 里跑的话整个程序连同所有会话一起没了。SSHL 自己只链接 sshl-format（种类、起子程序），不链接这个包。
 
+mod ini;
 mod nginx;
 mod xml;
 
@@ -49,6 +51,10 @@ pub fn format(kind: Kind, path: &str, text: &str, indent: Indent) -> Result<Stri
         Kind::Lua => lua(text, indent),
         Kind::Sql => sql(name, text, indent),
         Kind::Dockerfile => dockerfile(name, text),
+        Kind::GitConfig => Ok(ini::format(ini::Dialect::Git, text, indent)),
+        Kind::Systemd => Ok(ini::format(ini::Dialect::Systemd, text, indent)),
+        Kind::SshConfig => Ok(ini::format(ini::Dialect::Ssh, text, indent)),
+        Kind::Ini => Ok(ini::format(ini::Dialect::Ini, text, indent)),
         Kind::Go | Kind::Shell => unreachable!("{kind:?} 在 sshl-format-go 里格式化"),
     }
 }

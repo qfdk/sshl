@@ -62,7 +62,7 @@ SSHL 本身全程靠语音完成：发给 AI 编程工具的每一条提示词�
 - 文件与目录上传下载：排队一个一个传，显示速度和剩余时间，可以中途停止；遇到同名文件先问覆盖还是跳过
 - 跟着终端走：终端 cd 到哪，文件管理就到哪；终端里 `sudo -i` 之后，文件管理也以 root 身份操作
 - 把文件拖到终端上，直接上传到终端当前目录；常用的远程目录可以收藏（⌘D）
-- 双击远程的文本文件直接在 SSHL 里改（⌘E 切到编辑器）：⌘S 存回服务器，权限不变；没有写入权限时可以用 sudo 保存，所有者也不变。有行号、撤销、查找替换（⌘F / ⌥⌘F），nginx、shell、YAML、JSON、INI / systemd、TOML、Dockerfile、Python、JavaScript、PHP、SQL、XML、Markdown、Lua 语法高亮，颜色跟终端配色。「格式化文档」（⇧⌘F 或右键，快捷键可以在设置里改）整理 JSON、JavaScript / TypeScript、YAML、TOML、CSS / SCSS / Less、HTML / Vue / Svelte、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile 和 nginx 配置，用的是各语言常用的格式化器（gofmt、shfmt、Ruff……），算一步，⌘Z 撤得回去。右键远程的文本文件选「编辑」也是在这里打开。打开之后服务器上的文件被改过的话，存之前先问；掉线时按的保存，重连上就存；没保存的文件关之前一定先问
+- 双击远程的文本文件直接在 SSHL 里改（⌘E 切到编辑器）：⌘S 存回服务器，权限不变；没有写入权限时可以用 sudo 保存，所有者也不变。有行号、撤销、查找替换（⌘F / ⌥⌘F），nginx、shell、YAML、JSON、INI / systemd、TOML、Dockerfile、Python、JavaScript、PHP、SQL、XML、Markdown、Lua 语法高亮，颜色跟终端配色。「格式化文档」（⇧⌘F 或右键，快捷键可以在设置里改）整理 JSON、JavaScript / TypeScript、YAML、TOML、CSS / SCSS / Less、HTML / Vue / Svelte、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL 和 Dockerfile，用的是各语言常用的格式化器（gofmt、shfmt、Ruff……）；nginx、git、systemd、ssh 和 php.ini、my.cnf 这类 INI 配置照读它的程序的规矩排。算一步，⌘Z 撤得回去。右键远程的文本文件选「编辑」也是在这里打开。打开之后服务器上的文件被改过的话，存之前先问；掉线时按的保存，重连上就存；没保存的文件关之前一定先问
 - 图片、PDF、音视频用预览或 QuickTime 打开；右键「用默认程序打开」用本机的程序打开任何文件，每次保存也自动传回服务器
 - 原地改名：选中后按回车，或者右键「重命名」
 - 新建远程目录，修改权限（常用权限一键选）与属主
