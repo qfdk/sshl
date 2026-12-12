@@ -44,7 +44,7 @@ sidebar = set()
 
 def build_tools():
     os.makedirs(TOOLS, exist_ok=True)
-    for name in ("keypost", "axstate", "axdump"):
+    for name in ("keypost", "axstate"):
         src, out = os.path.join(HERE, f"{name}.swift"), os.path.join(TOOLS, name)
         if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(src):
             subprocess.run(["swiftc", "-O", src, "-o", out], check=True)
@@ -440,11 +440,13 @@ def f_find_tab():
 
 
 def r_connect():
+    """Connect through ⌘K: with the sidebar collapsed (⌘B, saved in the settings this instance reads) it has no buttons."""
     name = SSH_HOST
-    out = subprocess.run([f"{TOOLS}/axdump", str(pid)], capture_output=True, text=True).stdout
-    line = next(l for l in out.splitlines() if f"AXButton | {name} |" in l)
-    x, y = line.split()[-2:]
-    dh(f"click {x} {y} 2")
+    key("k", "cmd")
+    if not state()["quick"]:
+        return False
+    dh(f"type {name}")
+    key("enter")
     for _ in range(40):
         time.sleep(0.25)
         if name in state()["tabs"]:
