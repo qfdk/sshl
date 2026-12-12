@@ -529,8 +529,9 @@ impl EditorPage {
             return;
         }
         let Some(kind) = doc.format else {
-            let options = Options::new(tr!("这种文件不能格式化"))
-                .message(tr!("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、Markdown 和 nginx 配置。"));
+            let options = Options::new(tr!("这种文件不能格式化")).message(tr!(
+                "能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile 和 nginx 配置。"
+            ));
             prompts::alert_later(window, cx, options);
             return;
         };
@@ -1187,7 +1188,7 @@ impl Render for EditorPage {
     }
 }
 
-/// 在后台格式化：格式化子程序（`sshl-format`）跑，这边一个线程等它，不占界面线程。`Err` 是给用户看的原因。
+/// 在后台格式化：格式化子程序（`sshl-format`，Go 和 shell 脚本是 `sshl-format-go`）跑，这边一个线程等它，不占界面线程。`Err` 是给用户看的原因。
 fn format_in_background(kind: sshl_format::Kind, path: String, text: String, indent: Indent) -> impl Future<Output = Result<String, String>> {
     let (sender, receiver) = futures::channel::oneshot::channel();
     let builder = std::thread::Builder::new().name("format".into());
@@ -1206,14 +1207,14 @@ fn format_in_background(kind: sshl_format::Kind, path: String, text: String, ind
 /// 格式化子程序和 SSHL 自己在同一个目录里（SSHL.app/Contents/MacOS/、target/debug/）。
 #[cfg(not(test))]
 fn run_formatter(kind: sshl_format::Kind, path: &str, text: String, indent: Indent) -> Result<String, sshl_format::Failure> {
-    let program = std::env::current_exe().map_err(sshl_format::Failure::Spawn)?.with_file_name("sshl-format");
+    let program = std::env::current_exe().map_err(sshl_format::Failure::Spawn)?.with_file_name(kind.program());
     sshl_format::run(&program, kind, path, text, indent, sshl_format::LIMITS)
 }
 
-/// 单元测试的程序旁边没有格式化子程序；起子程序的那一套在 `tests/format_process.rs` 里测。
+/// 单元测试的程序旁边没有格式化子程序；起子程序的那一套在 `tests/format_process.rs` 里测（Go、shell 的在 `crates/format-go/tests`）。
 #[cfg(test)]
 fn run_formatter(kind: sshl_format::Kind, path: &str, text: String, indent: Indent) -> Result<String, sshl_format::Failure> {
-    sshl_format::format(kind, path, &text, indent).map_err(sshl_format::Failure::Error)
+    sshl_formatters::format(kind, path, &text, indent).map_err(sshl_format::Failure::Error)
 }
 
 /// 换上格式化好的字：只换前后不一样的中间那一段，算一步编辑（⌘Z 一下撤回去）。光标留在原来那个字上，
@@ -1800,15 +1801,15 @@ mod tests {
         assert!(text(&editor, cx).contains('x'), "格式化完焦点在编辑区");
     }
 
-    /// 不能格式化的文件（shell 脚本）：菜单里那一项是灰的，按快捷键说一声能格式化哪些，字不动。
+    /// 不能格式化的文件（sshd_config 这类「键 值」配置）：菜单里那一项是灰的，按快捷键说一声能格式化哪些，字不动。
     #[gpui::test]
     fn files_that_cannot_be_formatted(cx: &mut TestAppContext) {
-        let (editor, cx) = editor_at(cx, "/srv/deploy.sh", "echo  hi\n");
+        let (editor, cx) = editor_at(cx, "/etc/ssh/sshd_config", "Port  22\n");
         assert!(menu_items(&editor, cx)[0].2, "灰的");
         cx.simulate_keystrokes("cmd-shift-f");
         cx.run_until_parked();
         assert!(cx.update(|_, cx| prompts::is_open(cx)));
-        assert_eq!(text(&editor, cx), "echo  hi\n");
+        assert_eq!(text(&editor, cx), "Port  22\n");
     }
 
     /// 文件里有语法错误：说哪儿错了，一个字不改。

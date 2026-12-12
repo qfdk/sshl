@@ -1,0 +1,33 @@
+[package]
+name = "sshl-formatters"
+description = "SSHL 编辑器「格式化文档」的格式化器（Rust 写的那些），只链接进格式化子程序 sshl-format"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition = "2024"
+
+[dependencies]
+sshl-format = { path = "../format" }
+# dprint 的插件和 g-plane 的几个格式化器（Deno 的 deno fmt 用的就是这一套）、Ruff（Python）、Mago（PHP）、StyLua（Lua），都是纯 Rust，
+# 许可是 MIT / Apache-2.0，StyLua 是 MPL-2.0（可以和 GPL 的 SSHL 一起发布）。nginx、XML 没有合适的，自己写（nginx.rs、xml.rs）。
+# 只链接进格式化子程序 sshl-format（crates/app/src/bin/sshl-format.rs）：Ruff 依赖的 salsa 带静态构造函数，链接器删不掉，
+# 所以不能和 SSHL 主程序要用的 sshl-format（种类、起子程序）放在一个包里
+dprint-plugin-typescript = "0.104"
+dprint-plugin-json = "0.28"
+dprint-plugin-toml = "0.11"
+dprint-plugin-markdown = "0.31"
+malva = "0.16"
+markup_fmt = "0.28"
+pretty_yaml = "0.6"
+ruff_python_formatter = "0.0.24"
+ruff_formatter = "0.0.24"
+mago-formatter = "1.65"
+mago-allocator = "1.65"
+mago-php-version = "1.65"
+mago-span = "1.65"
+# 默认的 feature 带编辑器配置、wasm、语言服务器，用不着；5.1（默认就有）到 5.4、LuaJIT 都认
+stylua = { version = "2.6", default-features = false, features = ["lua52", "lua53", "lua54", "luajit"] }
+dprint-plugin-sql = "0.6"
+dprint-plugin-dockerfile = "0.11"
+dprint-core = "0.80"
+quick-xml = "0.41"

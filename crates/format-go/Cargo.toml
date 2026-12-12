@@ -1,0 +1,16 @@
+[package]
+name = "sshl-format-go"
+description = "SSHL 编辑器的「格式化文档」里 Go 写的格式化器（gofmt、shfmt）：单独一个子程序，只有它带 Go 的运行时"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "sshl-format-go"
+path = "src/main.rs"
+
+[dependencies]
+sshl-format = { path = "../format" }
+libc = "0.2"

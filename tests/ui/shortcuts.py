@@ -36,6 +36,9 @@ EDIT_NAME = os.path.basename(EDIT_FILE)
 # The formatting cases open this one: minified JSON that ⇧⌘F spreads over several lines.
 FORMAT_FILE = "/tmp/sshl-ui-format.json"
 FORMAT_NAME = os.path.basename(FORMAT_FILE)
+# A shell script: formatted by the second helper, sshl-format-go (Go's shfmt), which SSHL finds next to itself.
+SHELL_FILE = "/tmp/sshl-ui-format.sh"
+SHELL_NAME = os.path.basename(SHELL_FILE)
 
 pid = None
 proc = None
@@ -126,6 +129,8 @@ def state():
         "unsaved": f"关闭 {EDIT_NAME}（还没保存）" in b,
         "formatting_open": f"关闭 {FORMAT_NAME}" in b or f"关闭 {FORMAT_NAME}（还没保存）" in b,
         "formatted": f"关闭 {FORMAT_NAME}（还没保存）" in b,
+        "shell_open": f"关闭 {SHELL_NAME}" in b or f"关闭 {SHELL_NAME}（还没保存）" in b,
+        "shell_formatted": f"关闭 {SHELL_NAME}（还没保存）" in b,
         # 编辑器的右键菜单开着
         "editor_menu": "格式化文档" in d.get("menu_items", []),
         "conn_dialog": "从 ~/.ssh/config 导入" in b,
@@ -529,6 +534,24 @@ def e_format():
                   f"{before} / {s} / {after}")
 
 
+def e_format_shell():
+    if not r_connect():
+        return False, "could not connect"
+    dh(f"type printf 'if [ -f x ];then echo  hi;fi\\n' > {SHELL_FILE}", "keys enter")
+    time.sleep(0.8)
+    dh(f"edit {SHELL_FILE}")
+    for _ in range(40):
+        time.sleep(0.25)
+        if state()["shell_open"]:
+            break
+    else:
+        return False, "could not open the file"
+    before = state()
+    key("f", "cmd+shift", wait=1.5)
+    s = state()
+    return expect(not before["shell_formatted"] and s["shell_formatted"] and not s["prompt"], f"{before} / {s}")
+
+
 def e_context_menu():
     if not r_edit_json():
         return False, "could not open the file"
@@ -654,6 +677,7 @@ CASES = [
     ("SSH 编辑器有没保存的 ⌘Q → 问保存，Esc 不退", e_quit_unsaved),
     ("SSH 编辑器有没保存的，终端页 ⌘W → 问保存，Esc 不关，⌘D 关", e_close_tab_unsaved),
     ("SSH 编辑器 ⇧⌘F → 格式化，⌘Z 撤回", e_format),
+    ("SSH 编辑器 shell 脚本 ⇧⌘F → 经 sshl-format-go 格式化", e_format_shell),
     ("SSH 编辑器右键 → 菜单开着打字不进文件，Esc 关后打字进文件", e_context_menu),
 ]
 

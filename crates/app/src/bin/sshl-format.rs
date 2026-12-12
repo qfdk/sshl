@@ -5,5 +5,5 @@
 static ALLOCATOR: sshl_format::CappedAllocator = sshl_format::CappedAllocator::new();
 
 fn main() {
-    std::process::exit(sshl_format::child_main());
+    std::process::exit(sshl_format::child_main(&sshl_formatters::FORMATTER));
 }

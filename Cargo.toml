@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/app", "crates/format", "crates/finder-button"]
+members = ["crates/core", "crates/app", "crates/format", "crates/formatters", "crates/format-go", "crates/finder-button"]
 # vendor 里的 GPUI 不算成员：它自己的单元测试要读 Zed 仓库里的文件，从 crates.io 拿到的源码本来就编不过
 exclude = ["vendor/gpui-pre"]
 resolver = "3"

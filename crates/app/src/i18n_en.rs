@@ -653,11 +653,12 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("格式化文档", "Format document"),
     ("剪切", "Cut"),
     ("这种文件不能格式化", "This kind of file can't be formatted"),
-    ("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、Markdown 和 nginx 配置。", "Formatting works for JSON, JavaScript / TypeScript, YAML, TOML, CSS, HTML, Markdown and nginx configs."),
+    ("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、XML、Markdown、shell 脚本、Python、Go、PHP、Lua、SQL、Dockerfile 和 nginx 配置。", "Formatting works for JSON, JavaScript / TypeScript, YAML, TOML, CSS, HTML, XML, Markdown, shell scripts, Python, Go, PHP, Lua, SQL, Dockerfiles and nginx configs."),
     ("格式化失败", "Couldn't format"),
     // editor/format.rs
     ("格式化花的时间太长，停下了。文件可能太大，或者嵌套得太深。", "Formatting took too long and was stopped. The file may be too large or too deeply nested."),
     ("格式化要用的内存太多，停下了。文件可能太大，或者嵌套得太深。", "Formatting needed too much memory and was stopped. The file may be too large or too deeply nested."),
+    ("格式化出来的字太多，没有换上。文件可能嵌套得太深，每层多缩进一截。", "The formatted text came out too large, so it was not applied. The file may be so deeply nested that the indentation piles up."),
     ("格式化程序出错退出了。文件可能嵌套得太深。", "The formatter quit with an error. The file may be too deeply nested."),
     ("没能启动格式化程序：{}", "Couldn't start the formatter: {}"),
     ("第 {} 行多了一个右大括号", "Line {} has an extra closing brace"),

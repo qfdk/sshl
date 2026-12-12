@@ -18,8 +18,12 @@ crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件�
   src/files/          文件管理（本地 / 远程两栏、传输、跟随终端用户）：view.rs 只放状态和整体布局，做法按功能分在 view/ 下
   src/editor/         内置编辑器（服务器上的文本文件）：page.rs（编辑器页：文件标签、保存、查找替换）、syntax.rs（按行扫的语法高亮）、
                       highlight.rs（接到 gpui-base 的编辑器）、palette.rs（颜色跟终端配色）、text.rs（编码、行尾、缩进）
-crates/format/       sshl-format：编辑器「格式化文档」的格式化器（dprint 插件、malva、markup_fmt、pretty_yaml，nginx 自己写的），和在子进程里跑它们的那一套（process.rs）；
-                      子程序本身是 crates/app/src/bin/sshl-format.rs，和 sshl 一起编、一起装在 SSHL.app/Contents/MacOS/
+crates/format/       sshl-format：编辑器「格式化文档」能格式化的种类（Kind）、报错，和起格式化子程序、等它的那一套（process.rs）。SSHL 主程序只链接这个
+crates/formatters/   sshl-formatters：Rust 写的格式化器（dprint 插件、malva、markup_fmt、pretty_yaml、Ruff、Mago、StyLua，nginx、XML 自己写的），只链接进格式化子程序 sshl-format
+                      （crates/app/src/bin/sshl-format.rs，和 sshl 一起编、一起装在 SSHL.app/Contents/MacOS/）。不能并回 sshl-format：Ruff 依赖的 salsa 带静态构造函数，
+                      链接器删不掉，放在主程序链接的包里时主程序大 2 MB
+crates/format-go/    sshl-format-go：Go（gofmt）和 shell 脚本（shfmt）的格式化子程序。格式化器是 Go 写的（go/，build.rs 编成静态库链接进来），
+                      所以单独一个程序、单独一个包：SSHL 和 sshl-format 不带 Go 的运行时，sshl 也不依赖它（cargo build -p sshl 不用装 Go）
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
 vendor/russh/         russh 0.45 + 手动接收窗口补丁（见 vendor/README.md）
@@ -32,11 +36,14 @@ tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 ss
 
 ```bash
 brew install zig                   # Zig 0.17：libghostty-vt 构建用
+brew install go                    # Go：sshl-format-go（gofmt、shfmt）构建用
 cargo run -p sshl                  # 开发版（debug；libghostty-vt 也是 Zig Debug，刷屏很慢，测性能用 release）
-                                   # 它只编 sshl 本身：编辑器的「格式化文档」用的子程序 sshl-format 要 cargo build -p sshl（两个一起编），不然是旧的或没有
+                                   # 它只编 sshl 本身：编辑器的「格式化文档」用的子程序 sshl-format 要 cargo build -p sshl（两个一起编），
+                                   # Go、shell 用的 sshl-format-go 要 cargo build -p sshl-format-go，不然是旧的或没有
 cargo test -p sshl-core            # 后端单元测试（集成测试 #[ignore]，要 SSHL_SFTP_IT / SSHL_SUDO_IT 指向测试容器）
 cargo test -p sshl                 # 界面纯逻辑测试（分组、帧、键位、设置迁移、文件管理逻辑）+ 提示框的键盘交互（gpui 的 test-support，只在测试里开）+ 格式化子程序（tests/format_process.rs）
-cargo test -p sshl-format          # 各种格式化器的输出
+cargo test -p sshl-formatters      # 各种格式化器的输出（种类、报错的来回在 cargo test -p sshl-format）
+cargo test -p sshl-format-go       # Go、shell 脚本的格式化（经真的 sshl-format-go 跑）
 python3 tests/ui/shortcuts.py     # 快捷键 × 状态矩阵（真实按键投给后台的测试实例，不抢焦点；要先 build --release --features devhook，SSHL_UI_SSH=<已存的连接> 加跑 SSH 的）
 cargo clippy --workspace --all-targets   # 自己的 crate 保持零警告（vendor/russh 的 3 条不改：一条没用的 import、两条弃用的 std::u32::MAX / u8::MAX，补丁保持最小）
 scripts/bundle.sh                  # release 构建 + 组装 target/release/bundle/SSHL.app（ad-hoc 签名）
@@ -463,12 +470,28 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   那个面板关着（`searchable(false)`）时让给这里）：`editor/format.rs` 按扩展名、再按高亮认的语言定种类（`format::kind`）：JSON（先把压成一行的 `{` `[` 拆开，dprint 保留单行对象）、
   JavaScript / TypeScript / JSX（引号、分号跟着文件原来多的那种）、YAML、TOML、Markdown（代码块不动、段落不重新折行）、CSS / SCSS / Sass / Less、HTML / Vue / Svelte（里面的 script / style 也格式化）、
   nginx（`crates/format/src/nginx.rs`：没有现成的，按 nginx 自己读大括号的规则重排缩进，`*_by_lua_block` 整块挪，跨行字符串不动，不递归）。缩进同这个文件按 Tab 插的（`text::detect_indent`）。
-  XML、SQL 不做：markup_fmt 的 XML 会去掉文字两头的空白（plist 的值就变了），sqlformat 会改 PostgreSQL `$$` 里的函数体。认不出的文件菜单里那项是灰的，按快捷键说一声能格式化哪些。
+  同日用户又要「sh 文件也要可以格式化」「go 这样的语言……很多都可以格式化才对」，加了（都用各语言公认的那个格式化器，宁可报错不改也别改坏）：
+  XML（`crates/format/src/xml.rs`，自己写的，同 xmllint --format：只重排只有子元素的元素，里面有字的、`xml:space="preserve"` 的整段原样；
+  markup_fmt 的 XML 会去掉文字两头的空白，plist 的值就变了）、Python（Ruff，Black 的写法；引号数的时候三引号不算）、
+  PHP（Mago；按 PHP 7.0 排，不加 7.3 / 8.0 起才认的末尾逗号，heredoc 不缩进、文件末尾的 `?>` 留着——后面有空行时去掉它会少输出一个换行）、
+  Lua（StyLua；调用的括号照写的，`require "x"` 不改，排完比一遍语法树）、SQL（dprint 的 SQL 插件，关键字大小写照写的，`LANGUAGE sql / plpgsql` 的函数体也排；
+  方言按迹象猜（`sql_dialect`：反引号、`\'`、`#` 注释算 MySQL，`$$`、`::` 算 PostgreSQL），读错了会把字符串里的空白也重排；以前用的 sqlformat 改 `$$` 里的东西，弃了）、
+  Dockerfile（dprint；老写法 `ENV 名 值` 改成 `名="值"`，值不变）、Go（gofmt，缩进一律制表符）、shell 脚本（shfmt；方言照 shfmt 认——文件名、`#!`、都没有按 bash，
+  `#!/bin/sh` 按 POSIX 读不下来改按 bash（CentOS 的 sh 就是 bash）；case 分支缩不缩、`> file` 带不带空格、折行时 && 放哪头、函数的 { 另不另起一行照文件里多的那种）。
+  INI / systemd 这类「键 值」配置、.env、纯文字不格式化：没有公认的写法。认不出的文件菜单里那项是灰的，按快捷键说一声能格式化哪些。
+  **Go、shell 在另一个子程序 `sshl-format-go` 里**（`crates/format-go`，`Kind::program` 定用哪个）：gofmt、shfmt 是 Go 写的，go/ 下面的 Go 代码由 build.rs 编成静态库（c-archive）链接进来，
+  Rust 那边照旧是 `child_main`，只换了干活的 `Formatter`。Go 的内存不经过 Rust 的分配器，上限由 Go 那边一个 goroutine 每 5 毫秒看一眼堆（`sshl_limit_memory`），栈最多 256 MB。
+  单独一个程序：Go 的运行时不进 SSHL 和 sshl-format（`nm` 查过），Go 1.24 起要 macOS 12，SSHL 本身照样支持 macOS 11，只有这两种在 macOS 11 上用不了（子程序起不来，报「格式化程序出错退出了」）。
   **格式化在子进程里跑**（`sshl-format`，约定在 `crates/format/src/process.rs`）：release 实测这些格式化器碰到嵌套很深的输入会出事——一万层的 JS 数组（20 KB）dprint 跑十分钟没完，
   十万层的 CSS 把 256 MB 的栈撑爆，十万层的 HTML / YAML 每层多缩进一截、输出 20 GB。在 SSHL 里跑的话卡住的线程停不下来、栈溢出带走整个程序和所有会话。
   所以 SSHL 起子进程（`sshl_format::run`，等它的是一个普通线程），超过 `LIMITS`（10 秒、2 GiB 堆，子进程的 `CappedAllocator` 计数、超了 `_exit`）就停，崩了也只是这一次没成，各说各的原因（`format::explain`）。
-  正常文件远用不到上限：10 MB 的各种文件最慢 1.2 秒（YAML），内存最多 1–1.5 GiB（CSS）；小文件经子进程全程 3 ms。SSHL 主程序不链接格式化器（不然大 6 MB），冷启动不变（实测 328 → 330 ms，噪声内）。
-  单元测试里没有子进程，`run_formatter` 在线程上直接格式化；子进程那一套（卡死、栈溢出、内存超限、找不到程序）在 `crates/app/tests/format_process.rs` 里用真的 `sshl-format` 测。
+  交回的字也有上限（`LIMITS.output` 64 MB，超了是 `Failure::TooLarge`）：几千层的 YAML、XML、Python 内存够用，20 KB 的文件却格式化出几百 MB，读进 SSHL、换进编辑器会卡住界面。
+  读到上限就关掉管道，子程序写不出去马上退出（两个子程序都测了），不等到超时。
+  正常文件远用不到上限：10 MB 的各种文件最慢 1.2 秒（YAML），内存最多 1–1.5 GiB（CSS）；小文件经子进程全程 4 ms。SSHL 主程序不链接格式化器（不然大 6 MB），冷启动不变（实测 328 → 330 ms，噪声内）。
+  后加的几种（release 实测，正常写法的文件）：Python、XML、Dockerfile、Go、shell 10 MB 都在 0.7 秒以内；SQL 6 MB 0.35 秒，PHP（一个 `<?php` 块）5 MB 0.4 秒，Lua 2 MB 1.9 秒，
+  再大的超 2 GiB、报内存不够（Lua 1 MB 就要 0.8 GiB）。PHP 的耗时跟「`?>…<?php` 段数 × 文件大小」成正比：几十段的模板几毫秒，几千段的大文件才碰到 10 秒上限。
+  单元测试里没有子进程，`run_formatter` 在线程上直接格式化（Go、shell 格式化不了）；子进程那一套（卡死、栈溢出、内存超限、找不到程序）在 `crates/app/tests/format_process.rs` 里用真的 `sshl-format` 测，
+  Go、shell 的（方言、照文件的写法、Go 那边的内存上限、深嵌套）在 `crates/format-go/tests/format_go.rs` 里用真的 `sshl-format-go` 测。
   跑完文件没再改过才换上（跑的工夫敲了字就丢掉结果）：只换前后不一样的中间那段、算一步（⌘Z 一下撤回）；光标按「前面有几个非空白字」留在原来那个字上（`follow_offset`），那一行在屏幕上不动。
   报错（语法错误）说哪一行哪一列（格式化器的英文原话，去掉代码摘录），一个字不改。
   **右键菜单**（gpui-base 的 `on_context_menu` 只在右键时叫一下、不带菜单）：格式化文档 / 剪切 / 拷贝 / 粘贴 / 全选，快捷键写实际绑定（剪切这些读 gpui-base 在编辑区上绑的）。

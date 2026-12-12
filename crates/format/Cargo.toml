@@ -1,20 +1,11 @@
 [package]
 name = "sshl-format"
-description = "SSHL 编辑器的「格式化文档」：各种格式化器，和在单独的进程里跑它们的那一套"
+description = "SSHL 编辑器的「格式化文档」：能格式化的种类，和在单独的进程里跑格式化器的那一套（格式化器在 sshl-formatters）"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition = "2024"
 
 [dependencies]
-# dprint 的插件和 g-plane 的几个格式化器（Deno 的 deno fmt 用的就是这一套），都是纯 Rust、MIT。nginx 没有现成的，自己写（nginx.rs）。
-# 只在格式化子程序 sshl-format 里用到：SSHL 主程序只调 `run`，链接时这些都被去掉
-dprint-plugin-typescript = "0.104"
-dprint-plugin-json = "0.28"
-dprint-plugin-toml = "0.11"
-dprint-plugin-markdown = "0.31"
-malva = "0.16"
-markup_fmt = "0.28"
-pretty_yaml = "0.6"
 # 内存超过上限时直接 _exit（在分配器里不能跑退出时的清理）
 libc = "0.2"

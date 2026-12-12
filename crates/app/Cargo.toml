@@ -46,8 +46,10 @@ libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# 编辑器的「格式化文档」：格式化器在单独的进程（src/bin/sshl-format.rs）里跑，这里只用到起那个进程的 `run`
+# 编辑器的「格式化文档」：格式化器在单独的进程（src/bin/sshl-format.rs）里跑，主程序只用到种类和起那个进程的 `run`
 sshl-format = { path = "../format" }
+# 格式化器：只有格式化子程序（src/bin/sshl-format.rs）和单元测试用，主程序不引用它，不链接
+sshl-formatters = { path = "../formatters" }
 
 [dev-dependencies]
 # 测试里看终端线程确认了多少字节（`ShellReceiver::acked_for_tests`）；只在测试构建里打开。
