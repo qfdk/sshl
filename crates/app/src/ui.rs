@@ -395,6 +395,8 @@ pub type MenuAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub struct MenuItem {
     pub label: SharedString,
     pub glyph: Option<Icon>,
+    /// 靠右写的快捷键（同系统菜单），读实际绑定的，没有就不写。
+    pub shortcut: Option<SharedString>,
     pub destructive: bool,
     pub disabled: bool,
     pub action: MenuAction,
@@ -402,7 +404,12 @@ pub struct MenuItem {
 
 impl MenuItem {
     pub fn new(label: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { label: label.into(), glyph: None, destructive: false, disabled: false, action: Box::new(action) }
+        Self { label: label.into(), glyph: None, shortcut: None, destructive: false, disabled: false, action: Box::new(action) }
+    }
+
+    pub fn shortcut(mut self, keys: Option<String>) -> Self {
+        self.shortcut = keys.map(SharedString::from);
+        self
     }
 
     pub fn icon(mut self, glyph: Icon) -> Self {
@@ -450,7 +457,8 @@ pub fn menu_panel(entries: Vec<MenuEntry>, dismiss: impl Fn(&mut Window, &mut Ap
                 } else {
                     theme::color(ui::FOREGROUND)
                 };
-                let MenuItem { label, glyph, disabled, action, .. } = item;
+                let MenuItem { label, glyph, shortcut, disabled, action, .. } = item;
+                let shortcut_color = if disabled { color } else { theme::color(ui::MUTED_FOREGROUND) };
                 div()
                     .id(("menu-item", index))
                     .role(Role::MenuItem)
@@ -470,6 +478,9 @@ pub fn menu_panel(entries: Vec<MenuEntry>, dismiss: impl Fn(&mut Window, &mut Ap
                     })
                     .when_some(glyph, |row, glyph| row.child(icon_sized(glyph, 14.)))
                     .child(label)
+                    .when_some(shortcut, |row, keys| {
+                        row.child(div().ml_auto().pl_6().flex_shrink_0().text_color(shortcut_color).child(keys))
+                    })
                     .into_any_element()
             }
         }))

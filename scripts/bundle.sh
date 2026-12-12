@@ -2,7 +2,7 @@
 # 构建原生版 SSHL.app（release）。产物：target/release/bundle/SSHL.app（ad-hoc 签名）。
 #
 # 字体（JetBrainsMono Nerd Font）、Lucide 图标、应用图标都 include_bytes 进了二进制，
-# bundle 里只需要可执行文件、Info.plist、Dock / Finder 用的 icon.icns，外加命令行 sshl 和访达工具栏按钮。
+# bundle 里只需要可执行文件（sshl 和格式化子程序 sshl-format）、Info.plist、Dock / Finder 用的 icon.icns，外加命令行 sshl 和访达工具栏按钮。
 # 依赖：rust-toolchain.toml 固定的 Rust（rustup 自动装）、Zig 0.17（libghostty-vt 构建用，brew install zig）。
 #
 # 用法: scripts/bundle.sh
@@ -17,12 +17,14 @@ command -v zig >/dev/null || { echo "✗ 缺少 Zig 0.17（brew install zig）�
 VERSION=$(awk '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/,"",$0); split($0,a,"="); print a[2]; exit}' Cargo.toml)
 [ -n "$VERSION" ] || { echo "✗ 读不到 Cargo.toml 的 workspace.package.version"; exit 1; }
 
-# 正式构建：不带 devhook feature（那是无头测试用的按键注入口）。open-in-sshl 是访达工具栏按钮（crates/finder-button）
+# 正式构建：不带 devhook feature（那是无头测试用的按键注入口）。sshl 包里有两个程序：sshl 和格式化子程序 sshl-format
+# （编辑器的「格式化文档」，见 crates/format）；open-in-sshl 是访达工具栏按钮（crates/finder-button）
 cargo build -p sshl -p sshl-finder-button --release
 
 BIN="$ROOT/target/release/sshl"
+FORMATTER="$ROOT/target/release/sshl-format"
 APP="$ROOT/target/release/bundle/SSHL.app"
-[ -x "$BIN" ] || { echo "✗ 没有构建产物: $BIN"; exit 1; }
+[ -x "$BIN" ] && [ -x "$FORMATTER" ] || { echo "✗ 没有构建产物: $BIN / $FORMATTER"; exit 1; }
 
 # 最低系统版本跟随二进制实际的部署目标（LC_BUILD_VERSION 的 minos）
 MIN_MACOS=$(otool -l "$BIN" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos" && !done {print $2; done=1}')
@@ -32,6 +34,8 @@ MIN_MACOS=${MIN_MACOS:-11.0}
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/sshl"
+# SSHL 在自己旁边找它（editor/page.rs 的 run_formatter）
+cp "$FORMATTER" "$APP/Contents/MacOS/sshl-format"
 cp "$ROOT/assets/icons/icon.icns" "$APP/Contents/Resources/icon.icns"
 sed -e "s/__VERSION__/$VERSION/g" -e "s/__MIN_MACOS__/$MIN_MACOS/g" "$ROOT/assets/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"

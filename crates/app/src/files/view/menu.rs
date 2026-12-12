@@ -85,11 +85,14 @@ impl FileManager {
         };
         let mut entries = Vec::new();
         if !item.is_directory {
-            entries.push(MenuEntry::Item(MenuItem::new(tr!("打开"), with_items(vec![item.clone()], open)).icon(Icon::FileText)));
-            // 双击远程的文本文件进 SSHL 的编辑器；想用本机的编辑器（或预览）时走这一项（以前双击的做法）
-            if kind == PaneKind::Remote {
+            // 服务器上的文本文件：「编辑」进 SSHL 的编辑器（同双击），想用本机的编辑器（或预览）时走「用默认程序打开」。
+            // 用户 2026-12-12：右键要能用自带的编辑器——原来这一项叫「打开」，看不出是哪个编辑器
+            if kind == PaneKind::Remote && super::super::open::edits_in_sshl(&item.name, item.size) {
                 let external: fn(&mut FileManager, Vec<FileEntry>, &mut Window, &mut Context<FileManager>) = |fm, items, w, cx| fm.open_externally(items[0].clone(), w, cx);
+                entries.push(MenuEntry::Item(MenuItem::new(tr!("编辑"), with_items(vec![item.clone()], open)).icon(Icon::FileText)));
                 entries.push(MenuEntry::Item(MenuItem::new(tr!("用默认程序打开"), with_items(vec![item.clone()], external)).icon(Icon::ExternalLink)));
+            } else {
+                entries.push(MenuEntry::Item(MenuItem::new(tr!("打开"), with_items(vec![item.clone()], open)).icon(Icon::FileText)));
             }
         }
         entries.extend([

@@ -5,6 +5,8 @@ version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition = "2024"
+# 两个程序：sshl（应用）和 sshl-format（格式化子程序，src/bin/）。cargo run 跑的是应用
+default-run = "sshl"
 
 [features]
 # 开发测试口（见 src/devhook.rs）：debug 构建自带；release 要测时 `--features devhook`，正式构建不带。
@@ -43,6 +45,9 @@ futures = "0.3"
 libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# 编辑器的「格式化文档」：格式化器在单独的进程（src/bin/sshl-format.rs）里跑，这里只用到起那个进程的 `run`
+sshl-format = { path = "../format" }
 
 [dev-dependencies]
 # 测试里看终端线程确认了多少字节（`ShellReceiver::acked_for_tests`）；只在测试构建里打开。

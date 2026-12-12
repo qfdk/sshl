@@ -1,0 +1,84 @@
+//! 编辑器的「格式化文档」：认出文件该按哪种格式化、格式化没成时怎么说。格式化本身在 `sshl-format` crate 里，
+//! 由单独的进程跑（`src/bin/sshl-format.rs`）：格式化器碰到嵌套很深的输入会卡死、把栈撑爆、吃掉几十 GB 内存，不能在 SSHL 里跑。
+
+use sshl_format::{Error, Failure, Kind};
+
+use super::syntax::Lang;
+
+/// 这个文件能不能格式化、按哪种：先看扩展名（CSS、网页这些高亮不认的也能格式化），再看高亮认出的语言
+/// （nginx 目录下没扩展名的站点配置、`#!/usr/bin/env node` 的脚本、package-lock.json）。
+pub fn kind(path: &str, lang: Lang) -> Option<Kind> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, ext)| ext.to_ascii_lowercase());
+    let kind = match extension.as_deref() {
+        Some("css") => Kind::Css,
+        Some("scss") => Kind::Scss,
+        Some("sass") => Kind::Sass,
+        Some("less") => Kind::Less,
+        Some("html" | "htm") => Kind::Html,
+        Some("vue") => Kind::Vue,
+        Some("svelte") => Kind::Svelte,
+        _ => match lang {
+            Lang::Json => Kind::Json,
+            Lang::JavaScript => Kind::Script,
+            Lang::Yaml => Kind::Yaml,
+            Lang::Toml => Kind::Toml,
+            Lang::Markdown => Kind::Markdown,
+            Lang::Nginx => Kind::Nginx,
+            _ => return None,
+        },
+    };
+    Some(kind)
+}
+
+/// 格式化没成，跟用户怎么说。格式化器自己的报错（哪一行哪一列）是英文，原样给。
+pub fn explain(failure: Failure) -> String {
+    match failure {
+        Failure::Error(Error::Syntax(message)) => message,
+        Failure::Error(Error::ExtraBrace(line)) => tr!("第 {} 行多了一个右大括号", line),
+        Failure::Error(Error::MissingBraces(count)) => tr!("少了 {} 个右大括号", count),
+        Failure::Error(Error::UnclosedQuote(line)) => tr!("第 {} 行的引号没有配对", line),
+        Failure::TimedOut => tr!("格式化花的时间太长，停下了。文件可能太大，或者嵌套得太深。").to_string(),
+        Failure::OutOfMemory => tr!("格式化要用的内存太多，停下了。文件可能太大，或者嵌套得太深。").to_string(),
+        Failure::Crashed => tr!("格式化程序出错退出了。文件可能嵌套得太深。").to_string(),
+        Failure::Spawn(error) => tr!("没能启动格式化程序：{}", error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind_of(path: &str) -> Option<Kind> {
+        kind(path, Lang::detect(path, ""))
+    }
+
+    #[test]
+    fn file_types_that_can_be_formatted() {
+        assert_eq!(kind_of("/srv/app/package.json"), Some(Kind::Json));
+        assert_eq!(kind_of("/srv/app/composer.lock"), Some(Kind::Json));
+        assert_eq!(kind_of("/srv/app/server.js"), Some(Kind::Script));
+        assert_eq!(kind_of("/srv/app/src/app.tsx"), Some(Kind::Script));
+        assert_eq!(kind("/usr/local/bin/tool", Lang::detect("/usr/local/bin/tool", "#!/usr/bin/env node")), Some(Kind::Script));
+        assert_eq!(kind_of("/srv/docker-compose.yml"), Some(Kind::Yaml));
+        assert_eq!(kind_of("/etc/nginx/nginx.conf"), Some(Kind::Nginx));
+        assert_eq!(kind_of("/etc/nginx/sites-available/example.com"), Some(Kind::Nginx));
+        assert_eq!(kind_of("/usr/share/nginx/html/index.html"), Some(Kind::Html));
+        assert_eq!(kind_of("/srv/app/style.scss"), Some(Kind::Scss));
+        assert_eq!(kind_of("/srv/app/Cargo.toml"), Some(Kind::Toml));
+        assert_eq!(kind_of("/srv/app/README.md"), Some(Kind::Markdown));
+        assert_eq!(kind_of("/srv/app/App.vue"), Some(Kind::Vue));
+        for path in ["/etc/hosts", "/srv/deploy.sh", "/srv/app/main.py", "/srv/app/.env", "/srv/Dockerfile", "/var/www/index.php", "/etc/ssh/sshd_config", "/srv/db/schema.sql", "/Library/LaunchDaemons/a.plist", "/srv/pom.xml"] {
+            assert_eq!(kind_of(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn failures_are_explained() {
+        assert_eq!(explain(Failure::Error(Error::Syntax("Line 1, column 9: Expected ...".into()))), "Line 1, column 9: Expected ...");
+        assert_eq!(explain(Failure::Error(Error::ExtraBrace(3))), "第 3 行多了一个右大括号");
+        assert_eq!(explain(Failure::Error(Error::MissingBraces(2))), "少了 2 个右大括号");
+        assert_eq!(explain(Failure::Error(Error::UnclosedQuote(1))), "第 1 行的引号没有配对");
+        assert!(explain(Failure::TimedOut).contains("时间太长"));
+    }
+}

@@ -10,7 +10,7 @@ use std::sync::{LazyLock, Mutex};
 
 use gpui::{App, Global, KeyBinding, Keystroke, OperatingSystem, SharedString};
 
-use crate::editor::{self, Find as EditorFind, FindNext as EditorFindNext, FindPrev as EditorFindPrev, FindReplace, Save};
+use crate::editor::{self, Find as EditorFind, FindNext as EditorFindNext, FindPrev as EditorFindPrev, FindReplace, Format as EditorFormat, Save};
 use crate::files::{RenameFile, SelectAllFiles, ToggleBookmark, ToggleHiddenFiles};
 use crate::settings;
 use crate::terminal::view::{self as term, Copy, Find, FindNext, FindPrev, Paste, SelectAll, ZoomIn, ZoomOut, ZoomReset};
@@ -134,6 +134,8 @@ pub static COMMANDS: &[Command] = &[
     command!("editor-replace", Editor, || tr!("查找并替换").into(), ["alt-cmd-f"], [EDITOR], FindReplace),
     command!("editor-find-next", Editor, || tr!("查找下一个").into(), ["cmd-g"], [EDITOR], EditorFindNext),
     command!("editor-find-prev", Editor, || tr!("查找上一个").into(), ["cmd-shift-g"], [EDITOR], EditorFindPrev),
+    // 用户 2026-12-12：「我一般是用 ⌘⇧F」。gpui-base 的编辑区也把它绑成了自己的替换面板，那个面板关着（`searchable(false)`）时让给这里
+    command!("editor-format", Editor, || tr!("格式化文档").into(), ["cmd-shift-f"], [EDITOR], EditorFormat),
     command!("quit", App, || tr!("退出 SSHL").into(), ["cmd-q"], [None], Quit),
     command!("hide", App, || tr!("隐藏 SSHL").into(), ["cmd-h"], [None], Hide),
     command!("hide-others", App, || tr!("隐藏其他").into(), ["alt-cmd-h"], [None], HideOthers),

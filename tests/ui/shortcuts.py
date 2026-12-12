@@ -33,6 +33,9 @@ K = dict(w=13, q=12, t=17, n=45, k=40, comma=43, one=18, two=19, rbracket=30, i=
 # The SSH editor cases write this file on the server (through the terminal) and open it in the editor.
 EDIT_FILE = "/tmp/sshl-ui-edit.txt"
 EDIT_NAME = os.path.basename(EDIT_FILE)
+# The formatting cases open this one: minified JSON that ⇧⌘F spreads over several lines.
+FORMAT_FILE = "/tmp/sshl-ui-format.json"
+FORMAT_NAME = os.path.basename(FORMAT_FILE)
 
 pid = None
 proc = None
@@ -121,6 +124,10 @@ def state():
         # 编辑器里开着那个文件（标签上的关闭按钮），改过没保存的带「（还没保存）」
         "editing": f"关闭 {EDIT_NAME}" in b or f"关闭 {EDIT_NAME}（还没保存）" in b,
         "unsaved": f"关闭 {EDIT_NAME}（还没保存）" in b,
+        "formatting_open": f"关闭 {FORMAT_NAME}" in b or f"关闭 {FORMAT_NAME}（还没保存）" in b,
+        "formatted": f"关闭 {FORMAT_NAME}（还没保存）" in b,
+        # 编辑器的右键菜单开着
+        "editor_menu": "格式化文档" in d.get("menu_items", []),
         "conn_dialog": "从 ~/.ssh/config 导入" in b,
         "settings": settings,
         "quick": "快速连接" in d["windows"],
@@ -496,6 +503,48 @@ def r_edit():
     return state()["unsaved"]
 
 
+def r_edit_json():
+    """Connect, write minified JSON on the server and open it in the editor, unchanged."""
+    if not r_connect():
+        return False
+    dh(f"type printf '{{\"a\":1,\"b\":[1,2]}}\\n' > {FORMAT_FILE}", "keys enter")
+    time.sleep(0.8)
+    dh(f"edit {FORMAT_FILE}")
+    for _ in range(40):
+        time.sleep(0.25)
+        if state()["formatting_open"]:
+            return True
+    return False
+
+
+def e_format():
+    if not r_edit_json():
+        return False, "could not open the file"
+    before = state()
+    key("f", "cmd+shift", wait=1.0)
+    s = state()
+    key("z", "cmd", wait=0.5)
+    after = state()
+    return expect(not before["formatted"] and s["formatted"] and not s["prompt"] and not s["find"] and not after["formatted"],
+                  f"{before} / {s} / {after}")
+
+
+def e_context_menu():
+    if not r_edit_json():
+        return False, "could not open the file"
+    dh("rclick 420 260")
+    time.sleep(0.5)
+    s1 = state()
+    key("z", wait=0.3)
+    s2 = state()
+    key("esc", wait=0.4)
+    s3 = state()
+    key("z", wait=0.4)
+    s4 = state()
+    return expect(s1["editor_menu"] and not s2["formatted"] and not s3["editor_menu"] and s4["formatted"],
+                  f"{s1} / {s2} / {s3} / {s4}")
+
+
 def e_cmd_w_unsaved():
     if not r_edit():
         return False, "could not open the file"
@@ -604,6 +653,8 @@ CASES = [
     ("SSH 编辑器 ⌘F 查找条 Tab 打字 → 不漏，Esc 关", e_find_tab),
     ("SSH 编辑器有没保存的 ⌘Q → 问保存，Esc 不退", e_quit_unsaved),
     ("SSH 编辑器有没保存的，终端页 ⌘W → 问保存，Esc 不关，⌘D 关", e_close_tab_unsaved),
+    ("SSH 编辑器 ⇧⌘F → 格式化，⌘Z 撤回", e_format),
+    ("SSH 编辑器右键 → 菜单开着打字不进文件，Esc 关后打字进文件", e_context_menu),
 ]
 
 build_tools()

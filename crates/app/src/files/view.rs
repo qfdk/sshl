@@ -1072,6 +1072,34 @@ mod tests {
         });
     }
 
+    /// 右键服务器上的文件：能进 SSHL 编辑器的第一项是「编辑」（同双击），后面是「用默认程序打开」；
+    /// 图片、压缩包和本机的文件是「打开」（用户 2026-12-12：右键要能用自带的编辑器，原来都叫「打开」，看不出是哪个）。
+    #[gpui::test]
+    fn remote_text_files_are_edited_from_the_menu(cx: &mut TestAppContext) {
+        fn first_two(files: &mut FileManager, kind: PaneKind, name: &str, window: &mut Window, cx: &mut Context<FileManager>) -> Vec<String> {
+            let entry = super::FileEntry { name: name.into(), path: format!("/srv/{name}"), is_directory: false, size: 10, modified: None, permissions: None, owner: None };
+            files.open_menu(kind, Some(entry), point(px(10.), px(10.)), window, cx);
+            let menu = files.menu.take().unwrap();
+            let labels = files.menu_entries(&menu, cx).into_iter().filter_map(|entry| match entry {
+                crate::ui::MenuEntry::Item(item) => Some(item.label.to_string()),
+                crate::ui::MenuEntry::Separator => None,
+            });
+            labels.take(2).collect()
+        }
+        let (files, cx) = file_manager(cx);
+        cx.update(|window, cx| {
+            files.update(cx, |files, cx| {
+                files.session = Some(session("a"));
+                assert_eq!(first_two(files, PaneKind::Remote, "app.js", window, cx), ["编辑", "用默认程序打开"]);
+                assert_eq!(first_two(files, PaneKind::Remote, "nginx.conf", window, cx)[0], "编辑");
+                assert_eq!(first_two(files, PaneKind::Remote, "shot.png", window, cx)[0], "打开");
+                assert_ne!(first_two(files, PaneKind::Remote, "shot.png", window, cx)[1], "用默认程序打开", "「打开」就是用默认程序，不重复");
+                assert_eq!(first_two(files, PaneKind::Remote, "backup.tar.gz", window, cx)[0], "打开");
+                assert_eq!(first_two(files, PaneKind::Local, "app.js", window, cx)[0], "打开");
+            })
+        });
+    }
+
     /// 身份同步途中又要同步：记着，这一次完了接着同步正在看的那个会话。以前直接丢掉：在 A 同步的工夫切到 B 的文件管理，
     /// B 的终端是 root、文件管理一直以登录用户跑；点「切到 root」赶上后台同步也没反应。
     #[gpui::test]

@@ -650,6 +650,19 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("全部替换（⌘↵）", "Replace all (⌘↵)"),
     ("上一个（⇧↵）", "Previous (⇧↵)"),
     ("下一个（↵）", "Next (↵)"),
+    ("格式化文档", "Format document"),
+    ("剪切", "Cut"),
+    ("这种文件不能格式化", "This kind of file can't be formatted"),
+    ("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、Markdown 和 nginx 配置。", "Formatting works for JSON, JavaScript / TypeScript, YAML, TOML, CSS, HTML, Markdown and nginx configs."),
+    ("格式化失败", "Couldn't format"),
+    // editor/format.rs
+    ("格式化花的时间太长，停下了。文件可能太大，或者嵌套得太深。", "Formatting took too long and was stopped. The file may be too large or too deeply nested."),
+    ("格式化要用的内存太多，停下了。文件可能太大，或者嵌套得太深。", "Formatting needed too much memory and was stopped. The file may be too large or too deeply nested."),
+    ("格式化程序出错退出了。文件可能嵌套得太深。", "The formatter quit with an error. The file may be too deeply nested."),
+    ("没能启动格式化程序：{}", "Couldn't start the formatter: {}"),
+    ("第 {} 行多了一个右大括号", "Line {} has an extra closing brace"),
+    ("少了 {} 个右大括号", "{0} closing {0?brace is|braces are} missing"),
+    ("第 {} 行的引号没有配对", "The quote on line {} is never closed"),
 ];
 
 #[cfg(test)]

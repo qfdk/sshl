@@ -57,12 +57,8 @@ pub fn encode(text: &str, line_ending: LineEnding, bom: bool) -> Vec<u8> {
     out
 }
 
-/// 按 Tab 时插什么、制表符显示多宽。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Indent {
-    pub width: usize,
-    pub tabs: bool,
-}
+/// 按 Tab 时插什么、制表符显示多宽（格式化也按它，所以是格式化那边的类型）。
+pub use sshl_format::Indent;
 
 /// 照文件自己的缩进：行首用制表符的多就插制表符（显示 4 格宽），否则看相邻两行缩进差得最多的是几个空格。
 /// 没有缩进的文件用 `default_width`。

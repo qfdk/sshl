@@ -6,6 +6,7 @@
 //! 没权限时问 sudo）；存之前比一比服务器上的大小和修改时间，打开之后被别人改过就先问。
 //! 查找替换用 gpui-base 编辑器自带的匹配（不开它自己的查找面板：`searchable(false)`，⌘F 交给这一页），
 //! 高亮自己画成终端里查找的样子（黄底黑字、当前那个橙底），不用它拿选区色画的那一套。
+//! 右键菜单（格式化文档、剪切、拷贝、粘贴、全选）是这一页自己画的：gpui-base 只在右键时叫一下，不带菜单。
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -13,16 +14,19 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Div, Edges, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
-    Task, WeakEntity, Window, actions, div, prelude::FluentBuilder, px,
+    Action, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Div, Edges, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div, point, prelude::FluentBuilder, px,
 };
-use gpui_base::input::{Editor, EditorState, Input as TextInput, InputEvent, InputState, Rope, RopeExt as _, TabSize, TextDecoration, TextDecorationCollection};
+use gpui_base::input::{
+    self as base, Editor, EditorState, Input as TextInput, InputEvent, InputState, Rope, RopeExt as _, TabSize, TextDecoration, TextDecorationCollection,
+};
 use sshl_core::sftp::RemoteStamp;
 
+use super::format;
 use super::palette::Palette;
 use super::syntax::Lang;
-use super::text::{self, LineEnding};
+use super::text::{self, Indent, LineEnding};
 use super::highlight;
 use crate::assets::Icon;
 use crate::files::{EditRequest, FileManager, FileSession, LoadedFile, MONO_FONT, Outcome, remote_stamp};
@@ -32,10 +36,12 @@ use crate::settings;
 use crate::theme::{self, term, ui};
 use crate::ui as kit;
 
-actions!(editor, [Save, Find, FindReplace, FindNext, FindPrev, FindClose, FindSwitchField, ReplaceOne, ReplaceAll]);
+actions!(editor, [Save, Find, FindReplace, FindNext, FindPrev, FindClose, FindSwitchField, ReplaceOne, ReplaceAll, Format, CloseMenu]);
 
 /// 编辑器页的按键上下文：⌘S、⌘F 这些（能在设置里改，在 `keymap.rs`）绑在它上面。
 pub const CONTEXT: &str = "EditorPage";
+/// 右键菜单开着时焦点在它上面（同系统的右键菜单：敲的字不落进文件），Esc 关掉。
+const MENU_CONTEXT: &str = "EditorMenu";
 
 /// 查找条里写死的按键：回车 / ⇧回车 上下找，替换框里回车替换当前这个、⌘回车全部替换，Esc 关查找条。
 /// Tab 在查找、替换两个框之间切（不让 Root 把焦点切到别处去，也不能当成字敲进框里）。
@@ -52,6 +58,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", FindClose, Some("EditorReplace > Input")),
         KeyBinding::new("tab", FindSwitchField, Some("EditorReplace > Input")),
         KeyBinding::new("shift-tab", FindSwitchField, Some("EditorReplace > Input")),
+        KeyBinding::new("escape", CloseMenu, Some(MENU_CONTEXT)),
     ]
 }
 
@@ -90,7 +97,19 @@ struct Doc {
     save_on_reconnect: bool,
     /// 查找的高亮。
     highlights: TextDecorationCollection,
+    /// 按 Tab 插的缩进，格式化也按它。
+    indent: Indent,
+    /// 能不能格式化、按哪种。
+    format: Option<sshl_format::Kind>,
+    /// 正在后台格式化。
+    formatting: bool,
     _subscription: Subscription,
+}
+
+/// 开着的右键菜单：在哪个文件上、窗口里哪个位置。
+struct ContextMenu {
+    doc: u64,
+    position: Point<Pixels>,
 }
 
 struct FindBar {
@@ -123,6 +142,8 @@ pub struct EditorPage {
     theme_id: &'static str,
     next_id: u64,
     focus: FocusHandle,
+    menu: Option<ContextMenu>,
+    menu_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -164,6 +185,8 @@ impl EditorPage {
             theme_id: theme.id,
             next_id: 0,
             focus: cx.focus_handle(),
+            menu: None,
+            menu_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -328,7 +351,9 @@ impl EditorPage {
         self.next_id += 1;
         let lang = Lang::detect(&path, loaded.text.lines().next().unwrap_or(""));
         let indent = text::detect_indent(&loaded.text, DEFAULT_INDENT);
+        let format = format::kind(&path, lang);
         let style = self.palette.editor_style();
+        let page = cx.weak_entity();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(lang.name())
@@ -343,6 +368,9 @@ impl EditorPage {
             state.set_editor_style(style);
             state.set_editor_paddings(Edges { top: px(8.), right: px(12.), bottom: px(8.), left: px(4.) });
             state.set_value(loaded.text, window, cx);
+            state.on_context_menu(Rc::new(move |_, _, position, window, cx| {
+                let _ = page.update(cx, |page, cx| page.open_menu(id, position, window, cx));
+            }));
             state
         });
         let saved = state.read(cx).text().clone();
@@ -368,6 +396,9 @@ impl EditorPage {
             saving: false,
             save_on_reconnect: false,
             highlights,
+            indent,
+            format,
+            formatting: false,
             _subscription: subscription,
         });
         cx.emit(EditorEvent::Changed);
@@ -480,6 +511,142 @@ impl EditorPage {
         }
         cx.emit(EditorEvent::Changed);
         cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 格式化
+
+    fn format_action(&mut self, _: &Format, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.shown().map(|doc| doc.id) {
+            self.format(id, window, cx);
+        }
+    }
+
+    /// 格式化这个文件（右键「格式化文档」、⇧⌘F）：在格式化子程序里跑，跑完文件没再改过才换上。换上算一步，⌘Z 撤得回去；
+    /// 光标留在原来那个字上，它那一行在屏幕上的位置不变。格式化器报错（文件里有语法错误）就说哪儿错了，一个字不改。
+    fn format(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc_mut(id) else { return };
+        if doc.formatting {
+            return;
+        }
+        let Some(kind) = doc.format else {
+            let options = Options::new(tr!("这种文件不能格式化"))
+                .message(tr!("能格式化的有 JSON、JavaScript / TypeScript、YAML、TOML、CSS、HTML、Markdown 和 nginx 配置。"));
+            prompts::alert_later(window, cx, options);
+            return;
+        };
+        doc.formatting = true;
+        let before = doc.state.read(cx).text().clone();
+        let job = format_in_background(kind, doc.path.clone(), before.to_string(), doc.indent);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(doc) = this.doc_mut(id) else { return };
+                doc.formatting = false;
+                let state = doc.state.clone();
+                match result {
+                    // 跑的工夫又改了字：这份结果对不上了，不换（再按一次就是）
+                    Ok(formatted) => {
+                        if state.read(cx).text() == &before {
+                            state.update(cx, |state, cx| replace_formatted(state, &formatted, window, cx));
+                        }
+                    }
+                    Err(error) => {
+                        prompts::alert_later(window, cx, Options::new(tr!("格式化失败")).message(error));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------- 右键菜单
+
+    /// 在编辑区里右键（gpui-base 先按系统的习惯挪好了光标：点在选中的字外面就把光标挪过去）。
+    fn open_menu(&mut self, id: u64, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown().map(|doc| doc.id) != Some(id) {
+            return;
+        }
+        self.menu = Some(ContextMenu { doc: id, position });
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, _: &CloseMenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    fn menu_entries(&self, doc: &Doc, window: &Window, cx: &mut Context<Self>) -> Vec<kit::MenuEntry> {
+        let state = doc.state.read(cx);
+        let selected = !state.selected_range().is_empty();
+        let editor_focus = state.focus_handle(cx);
+        let id = doc.id;
+        let page = cx.weak_entity();
+        let format = kit::MenuItem::new(tr!("格式化文档"), move |window, cx| {
+            let _ = page.update(cx, |page, cx| {
+                page.focus_current(window, cx);
+                page.format(id, window, cx);
+            });
+        })
+        .shortcut(keymap::shortcut(cx, "editor-format"))
+        .disabled(doc.format.is_none() || doc.formatting);
+        // 剪切、拷贝、粘贴、全选交给编辑区自己（gpui-base 的动作），快捷键也读它实际绑的
+        let edit = |label: String, action: Box<dyn Action>, disabled: bool| {
+            let shortcut = window
+                .highest_precedence_binding_for_action_in(action.as_ref(), &editor_focus)
+                .and_then(|binding| binding.keystrokes().first().map(|stroke| keymap::display(&stroke.unparse(gpui::OperatingSystem::Mac))));
+            let focus = editor_focus.clone();
+            kit::MenuItem::new(label, move |window, cx| {
+                window.focus(&focus, cx);
+                window.dispatch_action(action.boxed_clone(), cx);
+            })
+            .shortcut(shortcut)
+            .disabled(disabled)
+        };
+        vec![
+            kit::MenuEntry::Item(format),
+            kit::MenuEntry::Separator,
+            kit::MenuEntry::Item(edit(tr!("剪切").into(), Box::new(base::Cut), !selected)),
+            kit::MenuEntry::Item(edit(tr!("拷贝").into(), Box::new(base::Copy), !selected)),
+            kit::MenuEntry::Item(edit(tr!("粘贴").into(), Box::new(base::Paste), false)),
+            kit::MenuEntry::Separator,
+            kit::MenuEntry::Item(edit(tr!("全选").into(), Box::new(base::SelectAll), false)),
+        ]
+    }
+
+    fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        // 菜单开着时换了文件、关了文件：菜单跟着没了
+        let Some(doc) = self.shown().filter(|doc| doc.id == menu.doc) else {
+            self.menu = None;
+            return None;
+        };
+        let position = menu.position;
+        let entries = self.menu_entries(doc, window, cx);
+        let page = cx.weak_entity();
+        let dismiss = move |_: &mut Window, cx: &mut App| {
+            let _ = page.update(cx, |page, cx| {
+                page.menu = None;
+                cx.notify();
+            });
+        };
+        let outside = dismiss.clone();
+        Some(
+            deferred(
+                anchored().position(position).snap_to_window().child(
+                    div()
+                        .id("editor-menu")
+                        .key_context(MENU_CONTEXT)
+                        .track_focus(&self.menu_focus)
+                        .on_action(cx.listener(Self::close_menu))
+                        .occlude()
+                        .on_mouse_down_out(move |_, window, cx| outside(window, cx))
+                        .child(kit::menu_panel(entries, dismiss)),
+                ),
+            )
+            .with_priority(2),
+        )
     }
 
     // ---------------------------------------------------------------- 保存
@@ -975,7 +1142,7 @@ impl EditorPage {
 }
 
 impl Render for EditorPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let settings = settings::get(cx);
         let (family, size) = (settings.font_family.clone(), settings.font_size);
@@ -996,6 +1163,7 @@ impl Render for EditorPage {
             .on_action(cx.listener(Self::switch_field))
             .on_action(cx.listener(Self::replace_one))
             .on_action(cx.listener(Self::replace_all))
+            .on_action(cx.listener(Self::format_action))
             // 按在拿不了焦点的地方（标签行的空白、路径、按钮）：焦点给正在看的文件，不落到外面（工作区的根）去，
             // 不然之后打字、⌘S、⌘F 都没反应。按在编辑区里的它自己拿了焦点（标记过已处理），不动光标；查找条挡着后面，按不到这儿
             .on_mouse_down(
@@ -1007,14 +1175,102 @@ impl Render for EditorPage {
                     }
                 }),
             );
+        let menu = self.render_menu(window, cx);
         let Some(doc) = self.shown() else {
             return page.track_focus(&self.focus);
         };
         let header = self.header(doc, cx);
         let state = doc.state.clone();
         let find = self.find.open.then(|| self.find_bar(cx));
-        page.child(header).child(code_area(family.into(), size).child(Editor::new(&state)).children(find))
+        let code = code_area(family.into(), size).debug_selector(|| "editor-code".into()).child(Editor::new(&state)).children(find);
+        page.child(header).child(code).children(menu)
     }
+}
+
+/// 在后台格式化：格式化子程序（`sshl-format`）跑，这边一个线程等它，不占界面线程。`Err` 是给用户看的原因。
+fn format_in_background(kind: sshl_format::Kind, path: String, text: String, indent: Indent) -> impl Future<Output = Result<String, String>> {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let builder = std::thread::Builder::new().name("format".into());
+    // 测试里在这个线程上直接格式化（debug 构建的栈帧大）
+    #[cfg(test)]
+    let builder = builder.stack_size(64 << 20);
+    let spawned = builder.spawn(move || {
+        let _ = sender.send(run_formatter(kind, &path, text, indent));
+    });
+    async move {
+        spawned.map_err(|error| error.to_string())?;
+        receiver.await.unwrap_or(Err(sshl_format::Failure::Crashed)).map_err(format::explain)
+    }
+}
+
+/// 格式化子程序和 SSHL 自己在同一个目录里（SSHL.app/Contents/MacOS/、target/debug/）。
+#[cfg(not(test))]
+fn run_formatter(kind: sshl_format::Kind, path: &str, text: String, indent: Indent) -> Result<String, sshl_format::Failure> {
+    let program = std::env::current_exe().map_err(sshl_format::Failure::Spawn)?.with_file_name("sshl-format");
+    sshl_format::run(&program, kind, path, text, indent, sshl_format::LIMITS)
+}
+
+/// 单元测试的程序旁边没有格式化子程序；起子程序的那一套在 `tests/format_process.rs` 里测。
+#[cfg(test)]
+fn run_formatter(kind: sshl_format::Kind, path: &str, text: String, indent: Indent) -> Result<String, sshl_format::Failure> {
+    sshl_format::format(kind, path, &text, indent).map_err(sshl_format::Failure::Error)
+}
+
+/// 换上格式化好的字：只换前后不一样的中间那一段，算一步编辑（⌘Z 一下撤回去）。光标留在原来那个字上，
+/// 它那一行在屏幕上的位置不变（整篇往上或往下挪，光标那一行不跳）。
+fn replace_formatted(state: &mut EditorState, formatted: &str, window: &mut Window, cx: &mut Context<EditorState>) {
+    let old = state.text().to_string();
+    if old == formatted {
+        return;
+    }
+    let cursor = state.cursor();
+    let line = state.cursor_position().line;
+    let scroll = state.scroll_offset();
+    let (start, old_end, new_end) = changed_range(&old, formatted);
+    state.set_selected_range(start..old_end, cx);
+    state.replace(formatted[start..new_end].to_string(), window, cx);
+    let cursor = follow_offset(&old, formatted, cursor);
+    state.set_selected_range(cursor..cursor, cx);
+    if let Some(line_height) = state.line_height() {
+        let moved = state.cursor_position().line as f32 - line as f32;
+        state.set_scroll_offset(point(scroll.x, scroll.y - line_height * moved), cx);
+    }
+}
+
+/// 两段字不一样的那一段：（开头，原来的结尾，新的结尾），都在字符边界上。
+fn changed_range(old: &str, new: &str) -> (usize, usize, usize) {
+    let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = (old.len() - start).min(new.len() - start);
+    let mut suffix = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1;
+    }
+    (start, old.len() - suffix, new.len() - suffix)
+}
+
+/// 格式化后光标该在哪：数它前面有几个不是空白的字，在新的字里数到同样多——格式化多半只改空白，数出来正好是原来那个字。
+/// 光标贴在一个字后面（行尾、词尾）就跟着那个字，在空白里就跟着后面那个字。
+fn follow_offset(old: &str, new: &str, offset: usize) -> usize {
+    let before = &old[..offset];
+    let count = before.chars().filter(|c| !c.is_whitespace()).count();
+    let after_a_char = before.chars().next_back().is_some_and(|c| !c.is_whitespace());
+    let mut seen = 0;
+    for (index, c) in new.char_indices() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if seen == count && !after_a_char {
+            return index;
+        }
+        seen += 1;
+        if seen == count && after_a_char {
+            return index + c.len_utf8();
+        }
+    }
+    new.len()
 }
 
 /// 编辑区：字体、字号同终端，也同终端不连字（`->`、`==` 不连成箭头、长等号）。
@@ -1170,6 +1426,11 @@ mod tests {
 
     /// 一个编辑器页，开着连接 a 上的 /etc/nginx/nginx.conf（内容 `text`），焦点在编辑区。
     fn editor_with<'a>(cx: &'a mut TestAppContext, text: &str) -> (Entity<EditorPage>, &'a mut VisualTestContext) {
+        editor_at(cx, "/etc/nginx/nginx.conf", text)
+    }
+
+    /// 同上，开着的是服务器上的 `path`。
+    fn editor_at<'a>(cx: &'a mut TestAppContext, path: &str, text: &str) -> (Entity<EditorPage>, &'a mut VisualTestContext) {
         let host = cx.update(|cx| {
             gpui_base::init(cx);
             cx.set_global(settings::Settings::default());
@@ -1190,11 +1451,12 @@ mod tests {
         });
         let editor = slot.borrow_mut().take().unwrap();
         let text = text.to_string();
+        let (path, name) = (path.to_string(), path.rsplit('/').next().unwrap_or(path).to_string());
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.set_connection(Some("a".into()), cx);
                 let session = FileSession { session_id: "s1".into(), connection_id: "a".into(), name: "a".into() };
-                let request = EditRequest { session, path: "/etc/nginx/nginx.conf".into(), name: "nginx.conf".into() };
+                let request = EditRequest { session, path, name };
                 let file = LoadedFile { loaded: Loaded { text, line_ending: LineEnding::Lf, bom: false }, stamp: None };
                 editor.add_doc(request, file, window, cx);
             })
@@ -1389,6 +1651,191 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|_, cx| prompts::is_open(cx)));
         assert!(!cx.update(|_, cx| editor.read(cx).has_docs("a")));
+    }
+
+    /// 等后台的格式化跑完（真的线程：放开调度器的等待，同终端的测试）。
+    fn wait_formatted(editor: &Entity<EditorPage>, cx: &mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if !cx.update(|_, cx| editor.read(cx).shown().unwrap().formatting) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "格式化没跑完");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn cursor(editor: &Entity<EditorPage>, cx: &mut VisualTestContext) -> Range<usize> {
+        cx.update(|_, cx| editor.read(cx).shown().unwrap().state.read(cx).selected_range())
+    }
+
+    fn set_cursor(editor: &Entity<EditorPage>, offset: usize, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let state = editor.read(cx).shown().unwrap().state.clone();
+            state.update(cx, |state, cx| state.set_selected_range(offset..offset, cx));
+        });
+    }
+
+    fn menu_open(editor: &Entity<EditorPage>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| editor.read(cx).menu.is_some())
+    }
+
+    /// 在编辑区第一行上右键。
+    fn right_click(cx: &mut VisualTestContext) {
+        let code = cx.debug_bounds("editor-code").expect("编辑区画出来了");
+        let at = code.origin + point(px(120.), px(14.));
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// 右键菜单里的各项：（名字，快捷键，是不是灰的）。
+    fn menu_items(editor: &Entity<EditorPage>, cx: &mut VisualTestContext) -> Vec<(String, Option<String>, bool)> {
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let entries = editor.menu_entries(editor.shown().unwrap(), window, cx);
+                entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        kit::MenuEntry::Item(item) => Some((item.label.to_string(), item.shortcut.map(|keys| keys.to_string()), item.disabled)),
+                        kit::MenuEntry::Separator => None,
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    /// 点右键菜单里的某一项（同点击：先收菜单再做）。
+    fn choose_in_menu(editor: &Entity<EditorPage>, label: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let entries = editor.update(cx, |editor, cx| editor.menu_entries(editor.shown().unwrap(), window, cx));
+            let item = entries
+                .into_iter()
+                .find_map(|entry| match entry {
+                    kit::MenuEntry::Item(item) if item.label.as_ref() == label => Some(item),
+                    _ => None,
+                })
+                .expect("菜单里有这一项");
+            editor.update(cx, |editor, cx| {
+                editor.menu = None;
+                cx.notify();
+            });
+            (item.action)(window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// ⌘⇧F 格式化（用户 2026-12-12：「我一般是用 ⌘⇧F」）：换上格式化好的字，算没保存；⌘Z 一下撤回原样。
+    #[gpui::test]
+    fn formatting_is_one_step_to_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/app/package.json", "{\"name\":\"app\",\"private\":true}\n");
+        cx.simulate_keystrokes("cmd-shift-f");
+        wait_formatted(&editor, cx);
+        assert_eq!(text(&editor, cx), "{\n    \"name\": \"app\",\n    \"private\": true\n}\n");
+        assert_eq!(unsaved(&editor, cx), 1);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(text(&editor, cx), "{\"name\":\"app\",\"private\":true}\n");
+        assert_eq!(unsaved(&editor, cx), 0, "撤回去了");
+    }
+
+    /// 格式化后光标还在原来那个字上：贴在字后面的跟着那个字，在空白里的跟着后面那个字。
+    #[gpui::test]
+    fn the_cursor_stays_on_its_character(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/a.json", "{\"a\":1,\"b\":2}\n");
+        set_cursor(&editor, "{\"a\":1,\"".len(), cx);
+        cx.simulate_keystrokes("cmd-shift-f");
+        wait_formatted(&editor, cx);
+        let formatted = text(&editor, cx);
+        let at = cursor(&editor, cx);
+        assert!(at.is_empty());
+        assert_eq!(&formatted[at.start..at.start + 2], "b\"", "光标还在 b 前面：{formatted:?}");
+        assert_eq!(follow_offset("a  b", "a b", 1), 1, "贴在 a 后面");
+        assert_eq!(follow_offset("a  b", "a\n  b", 2), 4, "在空白里：跟着 b");
+        assert_eq!(follow_offset("ab", "a b", 2), 3);
+        assert_eq!(follow_offset("中 文", "中文", 4), 3, "按字符数，不按字节");
+    }
+
+    /// 只换前后不一样的那一段，落在字符边界上。
+    #[test]
+    fn only_the_changed_middle_is_replaced() {
+        assert_eq!(changed_range("a{b}c", "a{ b }c"), (2, 3, 5));
+        assert_eq!(changed_range("same", "same"), (4, 4, 4));
+        assert_eq!(changed_range("中文a", "中文b"), (6, 7, 7));
+        let (start, old_end, new_end) = changed_range("aé", "aè");
+        assert_eq!((start, old_end, new_end), (1, 3, 3), "é、è 头一个字节一样：从字的开头换");
+    }
+
+    /// 在编辑区里右键：出菜单，焦点在菜单上（敲的字不落进文件）；Esc 关掉，焦点回编辑区。
+    #[gpui::test]
+    fn right_click_opens_the_menu(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with(cx, "listen 80;\n");
+        right_click(cx);
+        assert!(menu_open(&editor, cx), "右键出菜单");
+        cx.simulate_input("x");
+        assert_eq!(text(&editor, cx), "listen 80;\n", "菜单开着：敲的字不进文件");
+        cx.simulate_keystrokes("escape");
+        assert!(!menu_open(&editor, cx), "Esc 关掉");
+        cx.simulate_input("y");
+        assert!(text(&editor, cx).contains('y'), "焦点回到编辑区：{:?}", text(&editor, cx));
+    }
+
+    /// 菜单里的「格式化文档」同 ⌘⇧F，写着实际的快捷键；剪切、拷贝没选着字时是灰的。
+    #[gpui::test]
+    fn formatting_from_the_menu(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/app.js", "let a=1\n");
+        right_click(cx);
+        let items = menu_items(&editor, cx);
+        let labels: Vec<&str> = items.iter().map(|(label, _, _)| label.as_str()).collect();
+        assert_eq!(labels, ["格式化文档", "剪切", "拷贝", "粘贴", "全选"]);
+        assert_eq!(items[0].1.as_deref(), Some("⇧⌘F"));
+        assert!(!items[0].2);
+        assert_eq!(items[2].1.as_deref(), Some("⌘C"), "gpui-base 的快捷键也读实际绑定");
+        assert!(items[1].2 && items[2].2, "没选着字：剪切、拷贝是灰的");
+        choose_in_menu(&editor, "格式化文档", cx);
+        wait_formatted(&editor, cx);
+        assert_eq!(text(&editor, cx), "let a = 1;\n");
+        cx.simulate_input("x");
+        assert!(text(&editor, cx).contains('x'), "格式化完焦点在编辑区");
+    }
+
+    /// 不能格式化的文件（shell 脚本）：菜单里那一项是灰的，按快捷键说一声能格式化哪些，字不动。
+    #[gpui::test]
+    fn files_that_cannot_be_formatted(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/deploy.sh", "echo  hi\n");
+        assert!(menu_items(&editor, cx)[0].2, "灰的");
+        cx.simulate_keystrokes("cmd-shift-f");
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| prompts::is_open(cx)));
+        assert_eq!(text(&editor, cx), "echo  hi\n");
+    }
+
+    /// 文件里有语法错误：说哪儿错了，一个字不改。
+    #[gpui::test]
+    fn a_syntax_error_changes_nothing(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/a.json", "{\"a\": 1,, }\n");
+        cx.simulate_keystrokes("cmd-shift-f");
+        wait_formatted(&editor, cx);
+        assert!(cx.update(|_, cx| prompts::is_open(cx)), "报错");
+        assert_eq!(text(&editor, cx), "{\"a\": 1,, }\n");
+        assert_eq!(unsaved(&editor, cx), 0);
+    }
+
+    /// 格式化的工夫又改了字：结果对不上了，不换（不然刚敲的字就没了）。
+    #[gpui::test]
+    fn edits_made_while_formatting_win(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_at(cx, "/srv/a.json", "{\"a\":1}\n");
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                let id = editor.shown().unwrap().id;
+                editor.format(id, window, cx);
+                let state = editor.shown().unwrap().state.clone();
+                state.update(cx, |state, cx| state.insert("x", window, cx));
+            })
+        });
+        wait_formatted(&editor, cx);
+        assert_eq!(text(&editor, cx), "x{\"a\":1}\n");
     }
 
     #[test]

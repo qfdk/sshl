@@ -31,15 +31,26 @@ pub fn open_with_local(name: &str, head: &[u8]) -> Option<OpenWith> {
     (!head.contains(&0)).then_some(OpenWith::TextEditor)
 }
 
-/// 服务器上的这个文件双击时进 SSHL 的编辑器吗：图片、PDF、音视频照旧交给本机程序看，超过 `editor::MAX_BYTES` 的也是
-/// （编辑器整个读进内存）。别的读下来看：是 UTF-8 文本才进编辑器（`editor::text::decode`），不是的照旧交给本机程序。
+/// 服务器上的这个文件双击时进 SSHL 的编辑器吗（右键菜单里也因此是「编辑」）：图片、PDF、音视频照旧交给本机程序看，
+/// 压缩包、安装包、库这些一看扩展名就不是文本的、超过 `editor::MAX_BYTES` 的（编辑器整个读进内存）也是。
+/// 别的读下来看：是 UTF-8 文本才进编辑器（`editor::text::decode`），不是的照旧交给本机程序。
 pub fn edits_in_sshl(name: &str, size: u64) -> bool {
-    !viewable(name) && size <= crate::editor::MAX_BYTES
+    !viewable(name) && !has_extension(name, BINARY) && size <= crate::editor::MAX_BYTES
 }
 
 fn viewable(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, extension)| VIEWABLE.contains(&extension.to_ascii_lowercase().as_str()))
+    has_extension(name, VIEWABLE)
 }
+
+fn has_extension(name: &str, list: &[&str]) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| list.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
+/// 肯定不是文本的：压缩包、安装包、磁盘映像、可执行文件和库、数据库、Office 文档、字体。
+const BINARY: &[&str] = &[
+    "zip", "gz", "tgz", "tar", "bz2", "xz", "zst", "7z", "rar", "jar", "war", "deb", "rpm", "pkg", "dmg", "iso", "exe", "dll", "so", "dylib",
+    "class", "pyc", "wasm", "db", "sqlite", "sqlite3", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "ttf", "otf", "woff", "woff2",
+];
 
 const VIEWABLE: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "ico", "pdf", "mp4", "mov", "m4v", "mp3", "m4a", "wav", "aac",
@@ -88,7 +99,7 @@ mod tests {
         for name in ["nginx.conf", "Dockerfile", ".env", "deploy.sh", "app.py", "config.yaml", "README", "logo.svg"] {
             assert!(edits_in_sshl(name, 2048), "{name}");
         }
-        for name in ["shot.png", "SHOT.JPG", "manual.pdf", "clip.mp4", "song.mp3"] {
+        for name in ["shot.png", "SHOT.JPG", "manual.pdf", "clip.mp4", "song.mp3", "backup.tar.gz", "site.ZIP", "app.jar", "data.sqlite"] {
             assert!(!edits_in_sshl(name, 2048), "{name}");
         }
         assert!(edits_in_sshl("access.log", crate::editor::MAX_BYTES));

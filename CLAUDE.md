@@ -18,6 +18,8 @@ crates/app/           sshl：GPUI 应用（工作区、侧栏、终端、文件�
   src/files/          文件管理（本地 / 远程两栏、传输、跟随终端用户）：view.rs 只放状态和整体布局，做法按功能分在 view/ 下
   src/editor/         内置编辑器（服务器上的文本文件）：page.rs（编辑器页：文件标签、保存、查找替换）、syntax.rs（按行扫的语法高亮）、
                       highlight.rs（接到 gpui-base 的编辑器）、palette.rs（颜色跟终端配色）、text.rs（编码、行尾、缩进）
+crates/format/       sshl-format：编辑器「格式化文档」的格式化器（dprint 插件、malva、markup_fmt、pretty_yaml，nginx 自己写的），和在子进程里跑它们的那一套（process.rs）；
+                      子程序本身是 crates/app/src/bin/sshl-format.rs，和 sshl 一起编、一起装在 SSHL.app/Contents/MacOS/
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
 vendor/russh/         russh 0.45 + 手动接收窗口补丁（见 vendor/README.md）
@@ -31,8 +33,10 @@ tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 ss
 ```bash
 brew install zig                   # Zig 0.17：libghostty-vt 构建用
 cargo run -p sshl                  # 开发版（debug；libghostty-vt 也是 Zig Debug，刷屏很慢，测性能用 release）
+                                   # 它只编 sshl 本身：编辑器的「格式化文档」用的子程序 sshl-format 要 cargo build -p sshl（两个一起编），不然是旧的或没有
 cargo test -p sshl-core            # 后端单元测试（集成测试 #[ignore]，要 SSHL_SFTP_IT / SSHL_SUDO_IT 指向测试容器）
-cargo test -p sshl                 # 界面纯逻辑测试（分组、帧、键位、设置迁移、文件管理逻辑）+ 提示框的键盘交互（gpui 的 test-support，只在测试里开）
+cargo test -p sshl                 # 界面纯逻辑测试（分组、帧、键位、设置迁移、文件管理逻辑）+ 提示框的键盘交互（gpui 的 test-support，只在测试里开）+ 格式化子程序（tests/format_process.rs）
+cargo test -p sshl-format          # 各种格式化器的输出
 python3 tests/ui/shortcuts.py     # 快捷键 × 状态矩阵（真实按键投给后台的测试实例，不抢焦点；要先 build --release --features devhook，SSHL_UI_SSH=<已存的连接> 加跑 SSH 的）
 cargo clippy --workspace --all-targets   # 自己的 crate 保持零警告（vendor/russh 的 3 条不改：一条没用的 import、两条弃用的 std::u32::MAX / u8::MAX，补丁保持最小）
 scripts/bundle.sh                  # release 构建 + 组装 target/release/bundle/SSHL.app（ad-hoc 签名）
@@ -378,7 +382,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   官方标志是多色的，另找许可宽松的彩色版（gilbarbara/logos 是 CC0、devicon 是 MIT）放进 `color/`、`color_logos!` 登记，宽高改成 20，LICENSE 记来源。
 - **快捷键可改**（设置 →「快捷键」页，`keymap.rs`，`settings.key_bindings` 只存改过的：命令 id → 快捷键列表，空列表 = 不要快捷键）：
   能改的登记在 `keymap::COMMANDS`（新建连接、本机终端、⌘K、关标签、切标签、⌘1…9、终端 / 文件管理 / 编辑器 / 系统、面板、侧栏、设置、终端的拷贝粘贴查找字号、
-  文件管理的全选 / 隐藏文件 / 收藏、编辑器的保存 / 查找 / 查找并替换 / 上下一个、退出 / 隐藏 / 最小化 / 全屏），默认值就是原来写死的那些；面板里的上下 / 回车 / Esc 这类导航键写死在各模块的 `key_bindings`，不开放。
+  文件管理的全选 / 隐藏文件 / 收藏、编辑器的保存 / 查找 / 查找并替换 / 上下一个 / 格式化、退出 / 隐藏 / 最小化 / 全屏），默认值就是原来写死的那些；面板里的上下 / 回车 / Esc 这类导航键写死在各模块的 `key_bindings`，不开放。
   全屏（用户 2026-11-25 要的，同系统）默认 ⌃⌘F 和 🌐F（`fn-f`），也在菜单栏「窗口」里。系统自己往窗口菜单里加的「Enter Full Screen」关掉了
   （`fullscreen::no_system_menu_item`，登记在内存里、不写偏好设置）：GPUI 只在菜单名正好是 Window 时登记系统的窗口菜单，英文界面里本来会有两个全屏项。菜单栏上的快捷键取命令的第一个键，而 gpui 写菜单时不带 fn：
   `fn-` + 普通键排第一的话菜单登记成光秃秃的那个字母，所以 ⌃⌘F 排第一（有测试盯着所有命令）。录快捷键不收 fn + 字母（要 ⌘ / ⌃ / ⌥），🌐F 只是默认值。
@@ -418,6 +422,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   ↵ 改名只绑在文件列表（`FILE_LIST_CONTEXT`）上，改名框里的 ↵ / Esc 也自己绑（`FileRename > Input`）：gpui-base 的单行输入框
   处理完回车还 `cx.propagate()`，绑在整个文件管理上的话，地址栏、对话框、改名框里按回车会顺带把选中的那项再改一次名。
 - **文件管理里打开文件**（`files/view/open.rs`，规则在 `files/open.rs`）：双击文件或右键「打开」。本地的交给默认程序（同 Finder）。
+  远程的、能进 SSHL 编辑器的（`edits_in_sshl`：不是图片 / PDF / 音视频、不是压缩包 / 安装包 / 库这些一看扩展名就不是文本的、不超过 10MB）右键第一项叫「编辑」（同双击，进 SSHL 的编辑器），
+  后面是「用默认程序打开」；别的还叫「打开」（用户 2026-12-12：右键要能用自带的编辑器，原来都叫「打开」看不出是哪个）。
   远程的文本文件进 SSHL 自己的编辑器（下一条）；图片、PDF、音视频、超过 10MB 的、不是 UTF-8 文本的，和右键「用默认程序打开」走这里的老路：先下载到 `~/Library/Caches/SSHL/open/<随机>/<原名>`（目录 0700，这次运行第一次打开时清掉上次留下的），再交给本机打开：
   文本（开头 8KB 没有零字节，含没扩展名的配置、日志）一律 `open -t` 进默认文本编辑器——`.command` 这类也只当文字打开，不会被执行；
   二进制只放行图片、PDF、音视频（`open` 给预览 / QuickTime），别的（`.jar`、`.pkg`、`.dmg`…交给默认程序会被执行、安装、挂载）拒绝打开。
@@ -453,7 +459,21 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   ⌥⌘F 只在选着字（拿来当查找词）或焦点已在查找框里时进「替换为」，不然先进查找框（都同 VS Code）。
   按在这一页拿不了焦点的地方（标签行空白、路径、按钮）焦点给编辑区：页面根上接 mouse down（不用 `on_focus`：窗口不在前台时 GPUI 不发焦点事件），
   按在编辑区里的它自己拿焦点、不动光标；查找条 `occlude` 挡着后面，按它的空白处焦点留在查找框里。
-  测试口 `edit <路径>` 在当前 SSH 标签的编辑器里打开服务器上的这个文件。界面测试在 `editor/page.rs`，快捷键矩阵里有编辑器的五条（SSH）。
+  **格式化文档**（右键菜单、⇧⌘F，`keymap::COMMANDS` 的 `editor-format`，能改；用户 2026-12-12 要的，默认键是用户习惯的 ⌘⇧F——gpui-base 的编辑区也把它绑成自己的替换面板，
+  那个面板关着（`searchable(false)`）时让给这里）：`editor/format.rs` 按扩展名、再按高亮认的语言定种类（`format::kind`）：JSON（先把压成一行的 `{` `[` 拆开，dprint 保留单行对象）、
+  JavaScript / TypeScript / JSX（引号、分号跟着文件原来多的那种）、YAML、TOML、Markdown（代码块不动、段落不重新折行）、CSS / SCSS / Sass / Less、HTML / Vue / Svelte（里面的 script / style 也格式化）、
+  nginx（`crates/format/src/nginx.rs`：没有现成的，按 nginx 自己读大括号的规则重排缩进，`*_by_lua_block` 整块挪，跨行字符串不动，不递归）。缩进同这个文件按 Tab 插的（`text::detect_indent`）。
+  XML、SQL 不做：markup_fmt 的 XML 会去掉文字两头的空白（plist 的值就变了），sqlformat 会改 PostgreSQL `$$` 里的函数体。认不出的文件菜单里那项是灰的，按快捷键说一声能格式化哪些。
+  **格式化在子进程里跑**（`sshl-format`，约定在 `crates/format/src/process.rs`）：release 实测这些格式化器碰到嵌套很深的输入会出事——一万层的 JS 数组（20 KB）dprint 跑十分钟没完，
+  十万层的 CSS 把 256 MB 的栈撑爆，十万层的 HTML / YAML 每层多缩进一截、输出 20 GB。在 SSHL 里跑的话卡住的线程停不下来、栈溢出带走整个程序和所有会话。
+  所以 SSHL 起子进程（`sshl_format::run`，等它的是一个普通线程），超过 `LIMITS`（10 秒、2 GiB 堆，子进程的 `CappedAllocator` 计数、超了 `_exit`）就停，崩了也只是这一次没成，各说各的原因（`format::explain`）。
+  正常文件远用不到上限：10 MB 的各种文件最慢 1.2 秒（YAML），内存最多 1–1.5 GiB（CSS）；小文件经子进程全程 3 ms。SSHL 主程序不链接格式化器（不然大 6 MB），冷启动不变（实测 328 → 330 ms，噪声内）。
+  单元测试里没有子进程，`run_formatter` 在线程上直接格式化；子进程那一套（卡死、栈溢出、内存超限、找不到程序）在 `crates/app/tests/format_process.rs` 里用真的 `sshl-format` 测。
+  跑完文件没再改过才换上（跑的工夫敲了字就丢掉结果）：只换前后不一样的中间那段、算一步（⌘Z 一下撤回）；光标按「前面有几个非空白字」留在原来那个字上（`follow_offset`），那一行在屏幕上不动。
+  报错（语法错误）说哪一行哪一列（格式化器的英文原话，去掉代码摘录），一个字不改。
+  **右键菜单**（gpui-base 的 `on_context_menu` 只在右键时叫一下、不带菜单）：格式化文档 / 剪切 / 拷贝 / 粘贴 / 全选，快捷键写实际绑定（剪切这些读 gpui-base 在编辑区上绑的）。
+  菜单开着时焦点在菜单上（`EditorMenu` 上下文：敲的字不进文件，Esc 关、焦点回编辑区），换了文件就收。
+  测试口 `edit <路径>` 在当前 SSH 标签的编辑器里打开服务器上的这个文件。界面测试在 `editor/page.rs`，快捷键矩阵里有编辑器的七条（SSH）。
 - **SFTP 通道复用**：每个 SSH 会话缓存一个 SFTP 会话共用。文件管理身份、它的代数（`identity_generation`）和缓存一起换（`set_identity`）：
   `sftp_for` 打开期间（以 root 起 sftp-server 要等 sudo）身份换过了，打开好的不进缓存、按现在的身份重开（`settle_opened`），不然切回登录用户后还以 root 跑。
 - **数据目录权限**：`~/.sshl` 是 0700（`db::private_dir`，每次开库时保证），`master.key` 建出来就是 0600。
