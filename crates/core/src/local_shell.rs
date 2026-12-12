@@ -558,6 +558,15 @@ mod tests {
         (shell, handle, sink)
     }
 
+    /// 等到前台是这个程序。不能一看到前台有进程就比名字：shell fork 出来的子进程先成了前台，exec 之前名字还是 bash。
+    fn wait_for_foreground(shell: &LocalShell, program: &str) {
+        let start = Instant::now();
+        while shell.foreground_program().as_deref() != Some(program) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{program} 没进前台：{:?}", shell.foreground_program());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn output_and_exit_code_reach_the_sink() {
         let (_shell, _handle, sink) = start("printf 'hello 中文'; exit 3", None);
@@ -610,12 +619,7 @@ mod tests {
         assert_eq!(shell.foreground_program(), None, "提示符下不算在忙");
         assert_eq!(shell.cwd().as_deref(), Some(dir.as_path()));
         handle.write(b"sleep 30\r".to_vec());
-        let start = Instant::now();
-        while shell.foreground_program().is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5), "sleep 没进前台");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(shell.foreground_program().as_deref(), Some("sleep"));
+        wait_for_foreground(&shell, "sleep");
         handle.close();
         sink.wait("关闭", |s| s.closed.lock().unwrap().is_some());
     }
@@ -652,15 +656,15 @@ mod tests {
         assert_eq!(shell.foreground_program(), None, "提示符下不算在忙");
         assert_eq!(shell.cwd().as_deref(), Some(dir.as_path()), "没被切到主目录");
         handle.write(b"sleep 30\r".to_vec());
-        let start = Instant::now();
-        while shell.foreground_program().is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5), "sleep 没进前台");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(shell.foreground_program().as_deref(), Some("sleep"));
+        wait_for_foreground(&shell, "sleep");
         handle.close();
         sink.wait("挂断后退出", |s| s.closed.lock().unwrap().is_some());
-        assert_eq!(unsafe { libc::kill(sh, 0) }, -1, "shell 也退出了");
+        // login 先退，shell 跟着挂断退出要一会儿
+        let start = Instant::now();
+        while unsafe { libc::kill(sh, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "shell 也退出了");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// 子进程只看得到白名单里的变量和我们设的：cargo 跑测试时环境里一堆 CARGO_* / RUST_*，一个都不该跟进去。
