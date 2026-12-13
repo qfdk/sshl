@@ -5,7 +5,7 @@ exclude = ["vendor/gpui-pre"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.20"
+version = "0.7.21"
 authors = ["qfdk"]
 license = "GPL-3.0-only"
 
