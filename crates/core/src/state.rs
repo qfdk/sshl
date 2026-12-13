@@ -15,6 +15,8 @@ pub struct AppState {
     pub sessions: Arc<Mutex<HashMap<String, Arc<SshSession>>>>,
     pub warm_pool: Arc<Mutex<HashMap<String, WarmConn>>>,
     pending_connections: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    /// 本机扫过的分区的索引（磁盘页）。
+    pub local_disks: crate::disk_index::LocalDisks,
 }
 
 impl AppState {

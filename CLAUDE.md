@@ -595,7 +595,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   Developer ID 签了再跑（单测见 `local_ports_of_every_user_when_signed` 的说明）。Homebrew 的 python / perl 也是 ad-hoc 的，从它们里面跑 netstat 同样是空的。
   Linux 的集成测试可以用 lima 虚拟机：`limactl start --name=sshl-test template://docker-rootful`，
   `SSHL_SYSTEMD_IT=127.0.0.1:<SSH 端口> SSHL_SYSTEMD_IT_USER=$USER SSHL_SYSTEMD_IT_KEY=~/.lima/_config/user`。
-- **磁盘页**（系统页的「磁盘」标签，`system_panel/disk.rs` + core 的 `disk_usage.rs` / `disk_scan.rs`，用户 2026-11-18 要的「看服务器空间占用」，比自动更新重要）：
+- **磁盘页**（系统页的「磁盘」标签，`system_panel/disk.rs` + core 的 `disk_usage.rs` / `disk_scan.rs` / `disk_index.rs` / `fsevents.rs`，用户 2026-11-18 要的「看服务器空间占用」，比自动更新重要）：
   用途是磁盘快满时找出哪个文件夹、哪个文件占得多。点开先看默认分区（/，没有就用得最多的那个），像 ncdu 按大小往下点；
   别的分区在顶上一排按钮切换（带使用率）。不要先列一张分区表（用户：「弄了多种目录就很奇怪」），也不按 lsblk 的物理盘分组（做过又撤了：
   用户要的是占用，不是盘的结构）。每一层子目录（来自扫描）和文件（打开那一层时现列：远程走 SFTP、本机按块算，`disk_usage::files_in`）
@@ -616,7 +616,8 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   一律 `stop_scans`。停下 = `ScanProgress::stop`：本机的扫描线程拿下一个目录前收手；远程的扫描命令第一行先报进程号再 `exec` 成 du，
   `disk_usage::run_stoppable` 叫停后以同一身份 kill（只杀进程名还是 du / nice / ionice / taskpolicy 的，防进程号复用），杀的次数和等它退出的时间都有上限。
   回来时显示「扫描已停止」，失败了也只给按钮，不自己重来；停下的扫描晚回来的结果不收（`DiskState::finish_scan` / `finish_deeper` 比对是不是还在跑的那一次）。
-  点进第 4 层往下的目录时补扫那一个（点进去就是要看），一次只补扫一个，离开那个目录就停；重新扫描后退到的那层要补扫也等用户点「扫描这个目录」。
+  远程点进第 4 层往下的目录时补扫那一个（点进去就是要看），一次只补扫一个，离开那个目录就停；重新扫描后退到的那层要补扫也等用户点「扫描这个目录」。
+  本机的往哪儿点都直接从索引里取（见下面「本机重新扫描」），不用补扫。
   实测（lima 虚拟机，冷缓存 du 3.4s）：开始扫描 0.6s 后切走 / 点停止 / 换会话，du 都在 0.67s 时没了。分区列表来自 `df -kP`（只留块设备、网络盘和 /，去掉 tmpfs、snap 的 loop、/proc /sys /dev /run /etc、
   macOS 上 nobrowse 的卷和只读系统卷 /；同一设备挂了几处只留路径最短的）。
   用户要「速度快、别因为太大卡顿」：远程 `du -xk` 只列 4 层（`SCAN_DEPTH`；GNU 老版本只认 `--max-depth`，
@@ -628,13 +629,28 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   列目录用 `getattrlistbulk`（同 Mole 的 Mac 版，用户说「mole 的扫描比较快」）：一次系统调用拿回一批目录项的名字、类型、设备、inode、链接数和占用，
   不再每项 read_dir + lstat 两次系统调用；实测 ~/Library 108 万文件 7.6–8.7s 对 10.2–12.5s（快约 1.4 倍，文件数一致）。原来的列法留作非 macOS 的后备，
   测试里两种列法逐项比对（`both_ways_of_listing_agree`）。Mole 另一半的「快」是把扫过的结果按目录修改时间缓存 7 天、再开直接显示：深处变了上层看不出来，没学。
-  在 APFS / HFS+ 上列父目录时顺带取子目录里有几项（`ATTR_DIR_ENTRYCOUNT`；别的文件系统上可能要把子目录读一遍才数得出，不要），空的不再打开（~/Library 四分之一的目录是空的），
-  缓冲区每个线程一块反复用：墙钟时间不变，用户态 CPU 少四成、内核态少 5%。**本机扫描到顶了**（2026-12-13 用户问能不能再快、能不能用 SIMD，实测）：
+  缓冲区每个线程一块反复用。别拿上级报的子目录项数（`ATTR_DIR_ENTRYCOUNT`）跳过「空目录」（做过又撤了）：嫁接点（MobileAsset 把加密镜像嫁接到
+  `…/*.asset/.AssetData`）在上级里报 0 项、进去却有东西，这台 Mac 上少算 6.5 GB，省下的只是 5% 的内核 CPU。批量列出来的挂载点是底下那个目录
+  （设备号还是本分区的，autofs 的 /System/Volumes/Data/home 就是）：`ATTR_DIR_MOUNTSTATUS` 标着的另外 fstatat 一次拿真的设备号，不然 du -x 不跨的分区被走进去。**本机扫描到顶了**（2026-12-13 用户问能不能再快、能不能用 SIMD，实测）：
   CPU 98% 在内核里（打开目录、getattrlistbulk），我们的代码 1–2%，SIMD 无用。~/Library（136 万文件）1 个线程 33s、4 个 9.0s、8 / 10 个 6.6s、16 个 7.0s，
   内核 CPU 从 10s 涨到 51s（内核里抢锁）；整个数据卷 520 万文件 10 线程约 22s（6 线程 23.5s，CPU 少一半）。盘不是瓶颈（4K 随机读 10 线程每秒 13.6 万次，扫描只用到 3.5–4.5 万），
   APFS 的元数据缓存装不下 ~/Library，第二遍照样是冷的。试过没用的：换 QoS / IO 优先级、按 inode 顺序走、openat、拆成两个进程（总量卡在整机上）、
-  searchfs（整卷单线程 42s，按对象号分段也照样走完整个目录树）。还能快的只有增量重扫（FSEvents 回放改过的目录、只重扫那些，一天的历史回放 3.3s），
-  但一直开着在写的文件（虚拟机磁盘）关掉之前不报改动，大小会是旧的；没做，等用户定。
+  searchfs（整卷单线程 42s，按对象号分段也照样走完整个目录树）。完整扫描快不了，所以重新扫描改成只重列改过的：
+  **本机重新扫描**（用户 2026-12-13：「本地的话可以再快啊」；`disk_index.rs` + `fsevents.rs`）：完整扫描时走到的每个目录都记进索引（`DiskIndex`：名字、上级、
+  直接放在里面的文件多大；整个数据卷 81 万个目录 53 MB，放在 `AppState.local_disks`，只留最近扫的那一个分区），界面要的 4 层树从索引现取。
+  再扫同一个分区时问 macOS 的改动记录（FSEvents，`FSEventStreamCreateRelativeToDevice` 从上次扫描开始前的编号回放；目录级的记录报的是改动所在的目录）：
+  只重列这些目录（名字、inode 都对得上的子目录照旧，新的整个走，没了的删掉），系统说「下面都要重看」的整个重走；丢了记录、编号接不上、
+  积了一百万条以上就整个重扫（`Refresh::Full`）。回放完怎么知道追上了：在临时目录里建、删一个独一无二的探测目录，等到它的记录（`fsevents::probe`）；
+  所以只对临时目录所在的卷（数据卷）这样重扫，外接盘每次照旧整个扫（往深处点照样从索引里取）。
+  流要带 NoDefer（`kFSEventStreamCreateFlagNoDefer`）：不带的话 fseventsd 攒着最多 1.5 秒才发，带了 11–14ms；同一个进程同时开几个流、卷上改动又多时
+  会丢记录（UserDropped），所以一次只开一个（`ONE_STREAM`）。改动记录看不到的四样各补一道：chmod / chown 目录只给上级记一条（重列上级时比子目录的
+  状态改变时间，变了下一轮再列它）；一直开着在写的文件（虚拟机磁盘）关掉之前没有记录（上次扫到的 64 MB 以上的文件每次再 lstat 一眼）；
+  在系统设置里允许访问「文稿」不留记录（读不了的目录每次都再试）；给早就在的文件加硬链接（pnpm），原来那个名字所在的目录没有记录、还按普通文件算着
+  （新出现的硬链接记成「可能多算」，名字都看齐了划掉，累计超过 64 MB 整个重扫；硬链接算在路径排第一的目录名下，两次扫描一样）。
+  最后拿整个卷的用量（`ATTR_VOL_SPACEUSED`）核对：卷比索引多涨 1 GB 以上就是有没看到的增长，整个重扫。系统卷和数据卷 stat 出来是同一个设备号（APFS 卷组），
+  认分区的根要用 statfs 的挂载点（`is_mount_point`）。测试里加文件、删目录、改名、删了重建同名的、硬链接、开着写的大文件、chmod、半路叫停之后都和完整扫描逐个目录比对。
+  实测（这台 Mac 数据卷 539 万文件）：完整扫描 23s 不变，之后重新扫描 0.07–0.34s（回放 11–13ms，重列这期间改过的目录，重算总数约 40ms），
+  扫描期间有程序在大目录里写东西时第一次 2.5s（重列了 8.9 万个文件）；应用里点「重新扫描」到结果出来 0.24–0.84s。
   扫描中显示已扫多少文件、多大（`ScanProgress`）。远程服务器上跑不了我们的代码，还是 du（要并行得把扫描程序传到服务器上，没做，等用户定）。
   服务器上挂在 `ionice -c3 -t`（Linux）或 `taskpolicy -b`（macOS）+ `nice -n 19` 下跑。命令以文件管理当前身份跑（`server_info::exec`，du 读不了某些目录时退出码 1 但照样有输出，
   记下读不了几个，提示 sudo -i 后重扫）。扫描结果按（机器, 分区）留着，切走再回来不重扫；重新扫描时停在深处的话退到新树上最深的祖先再补扫。

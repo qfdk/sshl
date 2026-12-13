@@ -240,32 +240,18 @@ impl DiskTree {
         self.frontier.contains(path)
     }
 
-    /// 本机并行扫描用（`disk_scan`）：第 `depth` 层以内每个目录直接记在它名下的大小（它自己的块 + 直接放在里面的文件，
-    /// 第 `depth` 层的还包括下面的一切）→ 整棵树：从最深的一层往上加，子目录排好序，第 `depth` 层的记成边上的。
-    /// `unreadable`：读不了的目录的路径。
-    pub(crate) fn from_own_sizes(root: String, own: HashMap<String, u64>, depth: usize, unreadable: Vec<String>) -> DiskTree {
-        let below = if root == "/" { "/".to_string() } else { format!("{root}/") };
-        let level = |path: &str| path[root.len()..].split('/').filter(|part| !part.is_empty()).count();
-        let mut nodes: Vec<(usize, String)> =
-            own.keys().filter(|path| **path == root || path.starts_with(&below)).map(|path| (level(path), path.clone())).collect();
-        nodes.sort_by_key(|(level, _)| std::cmp::Reverse(*level));
-        let mut tree = DiskTree { root: root.clone(), sizes: own, unreadable: unreadable.len(), unreadable_at: unreadable, ..DiskTree::default() };
-        for (node_level, node) in nodes {
-            if node == root {
-                continue;
-            }
-            if node_level == depth {
-                tree.frontier.insert(node.clone());
-            }
-            let Some(parent) = parent_of(&node) else { continue };
-            let size = tree.sizes.get(&node).copied().unwrap_or(0);
-            *tree.sizes.entry(parent.clone()).or_default() += size;
-            tree.children.entry(parent).or_default().push(node);
+    /// 本机的索引给出的树（`disk_index`）：子目录在这里排好序。`unreadable`：读不了的目录的路径。
+    pub(crate) fn assemble(
+        root: String,
+        sizes: HashMap<String, u64>,
+        mut children: HashMap<String, Vec<String>>,
+        frontier: HashSet<String>,
+        unreadable: Vec<String>,
+    ) -> DiskTree {
+        for siblings in children.values_mut() {
+            sort_by_size(siblings, &sizes);
         }
-        for siblings in tree.children.values_mut() {
-            sort_by_size(siblings, &tree.sizes);
-        }
-        tree
+        DiskTree { root, sizes, children, frontier, unreadable: unreadable.len(), unreadable_at: unreadable }
     }
 
     /// 补扫了 `sub.root`（原来在边上的目录）：接到树上。补扫时它的大小可能变了（sudo -i 之后看得到更多、文件增删了），用新的：
@@ -385,12 +371,13 @@ fn local_files(path: &str) -> AppResult<Vec<(String, u64)>> {
     Ok(files)
 }
 
-/// 扫 `root`。本机多线程并行扫（`disk_scan`，`progress` 跟着走）；远程用 du：没权限读的目录 du 会报错（退出码 1）
-/// 但照样给出读得到的部分，有输出就算成功，记下读不了几个。`progress` 叫停了就停下（远程杀掉 du），返回 `Cancelled`。
+/// 扫 `root`。本机多线程并行扫，记成索引（`disk_index`：重新扫描只重列改过的目录，往深处点直接从索引里取，`progress` 跟着走）；
+/// 远程用 du：没权限读的目录 du 会报错（退出码 1）但照样给出读得到的部分，有输出就算成功，记下读不了几个。
+/// `progress` 叫停了就停下（远程杀掉 du），返回 `Cancelled`。
 pub async fn scan(state: &AppState, machine: &Machine, root: &str, progress: std::sync::Arc<ScanProgress>) -> AppResult<DiskTree> {
     if *machine == Machine::Local {
-        let root = root.to_string();
-        return tokio::task::spawn_blocking(move || crate::disk_scan::scan_parallel(&root, SCAN_DEPTH, &progress))
+        let (root, disks) = (root.to_string(), state.local_disks.clone());
+        return tokio::task::spawn_blocking(move || disks.scan(&root, SCAN_DEPTH, &progress))
             .await
             .map_err(|e| AppError::Other(format!("scan: {e}")))?;
     }

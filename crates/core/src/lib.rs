@@ -5,10 +5,13 @@ pub mod auto_auth;
 pub mod config_store;
 pub mod crypto_store;
 pub mod db;
+pub mod disk_index;
 pub mod disk_scan;
 pub mod disk_usage;
 pub mod error;
 pub mod events;
+#[cfg(target_os = "macos")]
+mod fsevents;
 pub mod i18n;
 pub mod known_hosts;
 pub mod local_fs;
