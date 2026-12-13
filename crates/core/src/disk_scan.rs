@@ -4,6 +4,10 @@
 //!
 //! macOS 上列目录用 `getattrlistbulk`（同 Mole 的 Mac 版）：一次系统调用拿回一批目录项的名字、类型、设备、inode、链接数和占用，
 //! 不用每个文件再单独 lstat 一次（`read_dir` + `metadata` 是两次系统调用 / 项）。别的系统用 `read_dir`。
+//! 在 APFS、HFS+ 上顺带取每个子目录里有几项：空目录不再打开它列一遍（~/Library 里四分之一的目录是空的）。
+//!
+//! 快慢卡在系统读文件系统的元数据上，不在我们的代码里：扫描 98% 的 CPU 时间在内核里（打开目录、`getattrlistbulk`），
+//! 我们自己的代码只占 1–2%，SIMD 之类帮不上。线程多了内核里抢锁，到 8–10 个线程就到顶了（再加只多费 CPU）。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -82,7 +86,8 @@ impl Queue {
     }
 }
 
-type Lister = fn(&Path, &ScanProgress) -> io::Result<Vec<Item>>;
+/// 列一个目录。第二个参数：顺带取各子目录里有几项（[`Item::entries`]），只在取起来不费事的文件系统上要（[`counts_entries_cheaply`]）。
+type Lister = fn(&Path, bool, &ScanProgress) -> io::Result<Vec<Item>>;
 
 /// 并行扫 `root`（阻塞，放在后台线程里调）。中途叫停（[`ScanProgress::stop`]）返回 `Cancelled`。
 pub fn scan_parallel(root: &str, depth: usize, progress: &ScanProgress) -> AppResult<DiskTree> {
@@ -95,11 +100,12 @@ fn scan_with(root: &str, depth: usize, progress: &ScanProgress, list: Lister) ->
     let device = meta.dev();
     // 核都用上：线程是 utility 优先级（见 `yield_to_interactive_work`），前台有事时系统自己会让
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 12);
+    let counts = counts_entries_cheaply(&root);
     let start = Task { path: PathBuf::from(&root), level: 0, node: Arc::from(root.as_str()) };
     let queue = Queue { state: Mutex::new((vec![start], 0)), ready: Condvar::new() };
     let hardlinks = Mutex::new(HashSet::new());
     let unreadable = Mutex::new(Vec::new());
-    let shared = Shared { queue: &queue, list, device, depth, hardlinks: &hardlinks, unreadable: &unreadable, progress };
+    let shared = Shared { queue: &queue, list, counts, device, depth, hardlinks: &hardlinks, unreadable: &unreadable, progress };
     let parts: Vec<HashMap<Arc<str>, u64>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(|| work(&shared))).collect();
         workers.into_iter().map(|worker| worker.join().unwrap_or_default()).collect()
@@ -121,12 +127,35 @@ struct Shared<'a> {
     queue: &'a Queue,
     /// 怎么列一个目录（测试里两种列法都跑一遍比结果）。
     list: Lister,
+    /// 列的时候顺带取子目录里有几项。
+    counts: bool,
     device: u64,
     depth: usize,
     hardlinks: &'a Mutex<HashSet<(u64, u64)>>,
     /// 读不了的目录的路径。
     unreadable: &'a Mutex<Vec<String>>,
     progress: &'a ScanProgress,
+}
+
+/// 子目录里有几项（`ATTR_DIR_ENTRYCOUNT`）取起来不费事吗：APFS、HFS+ 记在目录自己身上，别的文件系统（exFAT、网络盘）
+/// 可能要把子目录整个读一遍才数得出来（getattrlist(2)：「usually expensive to calculate on non-HFS [Plus] volumes」）。
+/// 扫描不跨分区，看根目录所在的就行。
+#[cfg(target_os = "macos")]
+fn counts_entries_cheaply(root: &str) -> bool {
+    let Ok(path) = std::ffi::CString::new(root) else { return false };
+    // SAFETY: path 以 NUL 结尾；statfs 只往 info 里写
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut info) } != 0 {
+        return false;
+    }
+    // SAFETY: f_fstypename 是内核填的、以 NUL 结尾的短名字
+    let name = unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) };
+    matches!(name.to_bytes(), b"apfs" | b"hfs")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn counts_entries_cheaply(_root: &str) -> bool {
+    false
 }
 
 /// 扫描线程降到 utility 优先级：SSHL 的界面（主线程是 user-interactive）和别的程序的前台工作都排在它前面，
@@ -149,22 +178,24 @@ struct Item {
     dev: u64,
     ino: u64,
     nlink: u64,
+    /// 目录里有几项（批量列法、要了才有）。0 就是空目录：它自己占的块在这里已经记上了，不用再打开它列一遍。
+    entries: Option<u32>,
 }
 
 /// 列一个目录（不跟随符号链接：链接本身算一项）。中途叫停了就少列一些（调用的人照样会收手）。
 #[cfg(target_os = "macos")]
-fn list(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
-    bulk::list(dir, progress)
+fn list(dir: &Path, counts: bool, progress: &ScanProgress) -> io::Result<Vec<Item>> {
+    bulk::list(dir, counts, progress)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn list(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
-    list_each(dir, progress)
+fn list(dir: &Path, counts: bool, progress: &ScanProgress) -> io::Result<Vec<Item>> {
+    list_each(dir, counts, progress)
 }
 
-/// `read_dir` + 每项一个 lstat。
+/// `read_dir` + 每项一个 lstat。不取子目录里有几项（要的话得把每个子目录读一遍）。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn list_each(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
+fn list_each(dir: &Path, _counts: bool, progress: &ScanProgress) -> io::Result<Vec<Item>> {
     let mut items = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
         // 一个目录里几百万个文件也不用等它列完才停
@@ -174,7 +205,7 @@ fn list_each(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
         let Ok(meta) = entry.metadata() else { continue };
         // 目录的链接数用不到（只有文件的硬链接要查重），同批量列法记成 1
         let nlink = if meta.is_dir() { 1 } else { meta.nlink() };
-        items.push(Item { name: entry.file_name(), dir: meta.is_dir(), bytes: meta.blocks() * 512, dev: meta.dev(), ino: meta.ino(), nlink });
+        items.push(Item { name: entry.file_name(), dir: meta.is_dir(), bytes: meta.blocks() * 512, dev: meta.dev(), ino: meta.ino(), nlink, entries: None });
     }
     Ok(items)
 }
@@ -182,6 +213,7 @@ fn list_each(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
 /// macOS：`getattrlistbulk` 一次拿回一批目录项和要的属性（格式见 getattrlist(2)）。
 #[cfg(target_os = "macos")]
 mod bulk {
+    use std::cell::RefCell;
     use std::ffi::{CString, OsString};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -195,7 +227,12 @@ mod bulk {
     /// 一次取多少字节的目录项：一项一百字节上下，一次一千多项。
     const BUFFER: usize = 128 * 1024;
 
-    pub(super) fn list(dir: &Path, progress: &ScanProgress) -> io::Result<Vec<Item>> {
+    thread_local! {
+        /// 每个扫描线程一块，列每个目录都用它：每次新分配的话，整个数据卷八十万个目录要清零上百 GB 内存。
+        static SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0u8; BUFFER]);
+    }
+
+    pub(super) fn list(dir: &Path, counts: bool, progress: &ScanProgress) -> io::Result<Vec<Item>> {
         let path = CString::new(dir.as_os_str().as_bytes())?;
         // SAFETY: path 是以 NUL 结尾的路径；只读打开目录
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -209,16 +246,20 @@ mod bulk {
             reserved: 0,
             commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME | libc::ATTR_CMN_DEVID | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_FILEID,
             volattr: 0,
-            dirattr: libc::ATTR_DIR_ALLOCSIZE,
+            dirattr: libc::ATTR_DIR_ALLOCSIZE | if counts { libc::ATTR_DIR_ENTRYCOUNT } else { 0 },
             fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE,
             forkattr: 0,
         };
-        let mut buffer = vec![0u8; BUFFER];
+        SCRATCH.with_borrow_mut(|buffer| read_all(&fd, &mut request, buffer, progress))
+    }
+
+    /// 把目录（`fd`）里的项一批批读完。
+    fn read_all(fd: &OwnedFd, request: &mut libc::attrlist, buffer: &mut [u8], progress: &ScanProgress) -> io::Result<Vec<Item>> {
         let mut items = Vec::new();
         while !progress.stopped() {
-            // SAFETY: request、buffer 都活着且大小如实给出；内核往 buffer 里最多写 BUFFER 字节
+            // SAFETY: request、buffer 都活着且大小如实给出；内核往 buffer 里最多写 buffer.len() 字节
             let count = unsafe {
-                libc::getattrlistbulk(fd.as_raw_fd(), (&raw mut request).cast(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
+                libc::getattrlistbulk(fd.as_raw_fd(), std::ptr::from_mut(request).cast(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
             };
             if count < 0 {
                 return Err(io::Error::last_os_error());
@@ -228,7 +269,7 @@ mod bulk {
             }
             let mut at = 0;
             for _ in 0..count {
-                let Some(length) = read_u32(&buffer, at).map(|length| length as usize).filter(|length| *length > 0) else { break };
+                let Some(length) = read_u32(buffer, at).map(|length| length as usize).filter(|length| *length > 0) else { break };
                 if let Some(item) = parse(buffer.get(at..at + length).unwrap_or_default()) {
                     items.push(item);
                 }
@@ -270,8 +311,13 @@ mod bulk {
             at += 8;
         }
         let dir = kind == VDIR;
-        let (mut nlink, mut bytes) = (1, 0);
+        let (mut nlink, mut bytes, mut entries) = (1, 0, None);
         if dir {
+            // 文件系统给不出的属性不在 returned 里（没要的也不在）：那就不知道有几项，照常打开列
+            if dirs & libc::ATTR_DIR_ENTRYCOUNT != 0 {
+                entries = Some(read_u32(entry, at)?);
+                at += 4;
+            }
             if dirs & libc::ATTR_DIR_ALLOCSIZE != 0 {
                 bytes = read_u64(entry, at)?;
             }
@@ -284,7 +330,7 @@ mod bulk {
                 bytes = read_u64(entry, at)?;
             }
         }
-        Some(Item { name: name?, dir, bytes, dev, ino, nlink })
+        Some(Item { name: name?, dir, bytes, dev, ino, nlink, entries })
     }
 
     fn read_u32(buffer: &[u8], at: usize) -> Option<u32> {
@@ -303,7 +349,7 @@ fn work(shared: &Shared) -> HashMap<Arc<str>, u64> {
     while let Some(task) = shared.queue.pop(shared.progress) {
         let (mut here, mut files) = (0u64, 0u64);
         let mut found = Vec::new();
-        match (shared.list)(&task.path, shared.progress) {
+        match (shared.list)(&task.path, shared.counts, shared.progress) {
             Err(_) => {
                 shared.unreadable.lock().unwrap_or_else(|e| e.into_inner()).push(task.path.to_string_lossy().into_owned());
             }
@@ -319,7 +365,10 @@ fn work(shared: &Shared) -> HashMap<Arc<str>, u64> {
                         let node: Arc<str> = if level <= shared.depth { Arc::from(path.to_string_lossy().as_ref()) } else { task.node.clone() };
                         // 目录本身占的块记在它名下（也让空目录、读不了的目录出现在树上）
                         *sizes.entry(node.clone()).or_default() += item.bytes;
-                        found.push(Task { path, level, node });
+                        // 空目录：上面那行就是它的全部，不用再打开（读不了的空目录也就不算读不了：里面本来没东西）
+                        if item.entries != Some(0) {
+                            found.push(Task { path, level, node });
+                        }
                     } else {
                         // 硬链接只算一次：只有链接数大于 1 的才去查（少见，锁不常拿）
                         if item.nlink > 1 && !shared.hardlinks.lock().unwrap_or_else(|e| e.into_inner()).insert((item.dev, item.ino)) {
@@ -395,8 +444,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// 两种列法（macOS 的批量、通用的逐个 lstat）列出来的一模一样：普通文件、空文件、子目录、符号链接、硬链接、中文名，
-    /// 加上 3000 个文件（批量的一次取不完，要取好几次）。
+    /// 两种列法（macOS 的批量、通用的逐个 lstat）列出来的一模一样：普通文件、空文件、子目录、空目录、符号链接、硬链接、中文名，
+    /// 加上 3000 个文件（批量的一次取不完，要取好几次）。批量的还数出了子目录里有几项。
     #[test]
     fn both_ways_of_listing_agree() {
         let root = temp_dir("list");
@@ -404,6 +453,7 @@ mod tests {
         write(&root.join("空的"), 0);
         write(&root.join("中文 名字.txt"), 5_000);
         std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
         std::fs::hard_link(root.join("data.bin"), root.join("same.bin")).unwrap();
         std::os::unix::fs::symlink(root.join("data.bin"), root.join("link")).unwrap();
         std::os::unix::fs::symlink("/nowhere", root.join("dangling")).unwrap();
@@ -415,18 +465,24 @@ mod tests {
             items.sort_by(|a, b| a.name.cmp(&b.name));
             items
         };
-        let each = sorted(list_each(&root, &progress).unwrap());
-        let listed = sorted(list(&root, &progress).unwrap());
-        assert_eq!(each.len(), 3007);
+        let each = sorted(list_each(&root, false, &progress).unwrap());
+        let listed = sorted(list(&root, true, &progress).unwrap());
+        assert_eq!(each.len(), 3008);
         assert_eq!(listed.len(), each.len());
         for (a, b) in listed.iter().zip(&each) {
-            assert_eq!(a, b);
+            assert_eq!(Item { entries: None, ..a.clone() }, *b);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(counts_entries_cheaply(&root.to_string_lossy()), "临时目录在 APFS 上");
+            let entries = |name: &str| listed.iter().find(|item| item.name == name).unwrap().entries;
+            assert_eq!((entries("sub"), entries("empty"), entries("data.bin")), (Some(1), Some(0), None));
         }
         let data = each.iter().find(|item| item.name == "data.bin").unwrap();
         assert!(data.nlink == 2 && data.bytes >= 123_456 && !data.dir);
         assert!(each.iter().find(|item| item.name == "sub").unwrap().dir);
         assert!(!each.iter().find(|item| item.name == "link").unwrap().dir, "符号链接不跟过去");
-        assert!(list(&root.join("nope"), &progress).is_err(), "读不了的报错（算进读不了的目录里）");
+        assert!(list(&root.join("nope"), true, &progress).is_err(), "读不了的报错（算进读不了的目录里）");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -451,8 +507,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_dir("scan-rescan");
         write(&root.join("a/b/f.bin"), 1_000);
-        std::fs::create_dir_all(root.join("a/b/locked")).unwrap();
-        std::fs::create_dir_all(root.join("other/locked")).unwrap();
+        // 锁着的目录里得有东西：空目录不打开，也就不算读不了
+        write(&root.join("a/b/locked/g.bin"), 10);
+        write(&root.join("other/locked/g.bin"), 10);
         let mode = |dir: &str, mode: u32| std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
         mode("a/b/locked", 0o000);
         mode("other/locked", 0o000);
@@ -465,6 +522,29 @@ mod tests {
         mode("other/locked", 0o755);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(tree.unreadable, 1, "a 下面的读得了；other/locked 还是读不了");
+    }
+
+    /// 空目录不打开：列它的父目录时就知道它是空的，它自己占的块那时已经记上了。所以锁着的空目录不算读不了
+    /// （里面本来没东西，总数不缺），锁着的不空的照算；空目录照样在树上。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn empty_folders_are_not_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("scan-empty");
+        std::fs::create_dir_all(root.join("a/empty")).unwrap();
+        write(&root.join("a/full/f.bin"), 10);
+        let mode = |dir: &str, mode: u32| std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode("a/empty", 0o000);
+        mode("a/full", 0o000);
+        let path = root.to_string_lossy().into_owned();
+        let tree = scan_parallel(&path, 4, &ScanProgress::default()).unwrap();
+        mode("a/empty", 0o755);
+        mode("a/full", 0o755);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(tree.unreadable, 1, "只有不空的那个读不了");
+        let mut names: Vec<String> = tree.entries(&format!("{path}/a")).into_iter().map(|e| e.name).collect();
+        names.sort();
+        assert_eq!(names, ["empty", "full"]);
     }
 
     /// 叫停：扫描线程收手（不会有线程卡在等任务上），返回 Cancelled；开始前就叫停的一个目录都不走。
@@ -497,7 +577,16 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// 实测速度：两种列法交替各扫两遍（第一遍可能吃冷缓存）。
+    /// 这个进程到现在用了多少 CPU 秒：（用户态, 内核态）。
+    fn cpu_seconds() -> (f64, f64) {
+        // SAFETY: rusage 是纯数据结构，getrusage 只往里写
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + f64::from(t.tv_usec) / 1e6;
+        (seconds(usage.ru_utime), seconds(usage.ru_stime))
+    }
+
+    /// 实测速度：两种列法交替各扫两遍（第一遍可能吃冷缓存），每遍报墙钟时间和用户态 / 内核态各用了多少 CPU 秒。
     /// `SSHL_SCAN_BENCH=$HOME/Library cargo test --release -p sshl-core bench_parallel_scan -- --ignored --nocapture`
     #[test]
     #[ignore = "要 SSHL_SCAN_BENCH 指向一个大目录"]
@@ -505,12 +594,14 @@ mod tests {
         let Ok(path) = std::env::var("SSHL_SCAN_BENCH") else { return };
         for round in 1..=2 {
             for (name, lister) in [("read_dir + lstat", list_each as Lister), ("getattrlistbulk", list as Lister)] {
-                let started = std::time::Instant::now();
+                let (started, (user, system)) = (std::time::Instant::now(), cpu_seconds());
                 let progress = ScanProgress::default();
                 let tree = scan_with(&path, 4, &progress, lister).unwrap();
+                let (wall, (user_after, system_after)) = (started.elapsed().as_secs_f64(), cpu_seconds());
                 println!(
-                    "round {round} {name}: {:.2}s, {} files, {} MB, {} unreadable",
-                    started.elapsed().as_secs_f64(),
+                    "round {round} {name}: {wall:.2}s (user {:.2}s, sys {:.2}s), {} files, {} MB, {} unreadable",
+                    user_after - user,
+                    system_after - system,
                     progress.files.load(Ordering::Relaxed),
                     tree.size(&path).unwrap_or(0) / 1_000_000,
                     tree.unreadable,
