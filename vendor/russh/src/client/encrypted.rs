@@ -502,7 +502,7 @@ impl Session {
 
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Data {
-                        data: CryptoVec::from_slice(data),
+                        data: CryptoVec::from_slice_unlocked(data),
                     });
                 }
 
@@ -528,7 +528,7 @@ impl Session {
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::ExtendedData {
                         ext: extended_code,
-                        data: CryptoVec::from_slice(data),
+                        data: CryptoVec::from_slice_unlocked(data),
                     });
                 }
 

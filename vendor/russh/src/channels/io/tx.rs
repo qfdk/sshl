@@ -65,10 +65,8 @@ where
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let mut data = CryptoVec::new_zeroed(writable);
         #[allow(clippy::indexing_slicing)] // Clamped to maximum `buf.len()` with `.min`
-        data.copy_from_slice(&buf[..writable]);
-        data.resize(writable);
+        let data = CryptoVec::from_slice_unlocked(&buf[..writable]);
 
         *window_size -= writable as u32;
         drop(window_size);

@@ -56,3 +56,7 @@ data-encoding = "2.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-text = "20"
 core-foundation = "0.9"
+
+[lints.rust]
+# .cargo/config.toml 传进来的 cfg（测试 crypto_uses_the_cpu_instructions 看它们）
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aes_armv8)", "cfg(polyval_armv8)", "cfg(chacha20_force_neon)"] }

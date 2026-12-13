@@ -1,7 +1,8 @@
 # vendor/russh
 
-crates.io 上的 russh **0.45.0** 原样拷贝，再加 `russh-manual-window.patch`（`patch -p1 -d russh`）。
-由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入；russh-keys / russh-sftp 仍来自 crates.io。
+crates.io 上的 russh **0.45.0** 原样拷贝，再依次打 `russh-manual-window.patch`、`russh-rekey-strict-kex.patch`、
+`russh-gcm-no-copy.patch`、`russh-unlocked-channel-data.patch`（都是 `patch -p1 -d russh`）。
+由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入；russh-keys / russh-sftp 仍来自 crates.io，russh-cryptovec 也 vendor 了（见下面）。
 
 ## 为什么要补丁
 
@@ -23,12 +24,43 @@ keepalive 全停（实测渲染端卡住时开通道 5s 超时）。上游 0.65 
   `Encrypted::{set_manual_window, grant_window}`；`ChannelMsg::GrantWindow`；
   `client::Msg::ChannelOpenSessionManualWindow`；`channel_open_generic` 增加 `window_size` 参数。
 
+## 补丁二：OpenSSH 换密钥时不断开（`russh-rekey-strict-kex.patch`）
+
+OpenSSH 9.6 起握手时谈好 strict kex（防 Terrapin），之后换密钥的 KEXINIT 里不再带那个标记（OpenSSH 的 PROTOCOL 1.10：
+标记只在第一次的 KEXINIT 里算数）。russh 0.45 把换密钥时缺这个标记当成违反 strict kex，直接断开连接。OpenSSH 用 chacha20-poly1305 时
+每 1 GiB 换一次密钥（GCM 是 64 GiB），所以一条连接（终端、文件管理、系统页共用）累计收或发过 1 GiB 就掉线。
+补丁去掉 `client/encrypted.rs` 里换密钥那一支的这个检查（strict kex 照旧对整条连接生效，NEWKEYS 后序号照旧清零）。
+测试：`crates/core/src/ssh.rs` 的 `a_rekey_started_by_openssh_keeps_the_connection`（本机 /usr/sbin/sshd，`RekeyLimit 1M`，两种 AEAD 各收发 4MB）。
+
+## 补丁三：AES-GCM 解密不多拷一份（`russh-gcm-no-copy.patch`）
+
+`cipher/gcm.rs` 的 `open` 每个包都 `vec!` 一份密文、拷进去，之后不用。删掉。
+
+## 补丁四：通道数据不锁内存（`russh-unlocked-channel-data.patch`，配合 vendor/russh-cryptovec）
+
+收到的 CHANNEL_DATA / EXTENDED_DATA 和要发出去的通道数据，每个包都装进一个新的 `CryptoVec`：分配时 mlock、释放时逐字节清零再 munlock。
+大文件传输时这两样占客户端 CPU 的近四成（比 AES-GCM 本身还多）。数据交给 SSHL 后本来就拷进普通内存（终端、文件），锁着没有意义，
+所以这三处改用 `CryptoVec::from_slice_unlocked`（不 mlock，释放时照样清零）。密钥、会话里的其他缓冲区照旧锁。
+本机 1 GiB（AES-GCM）：读通道 CPU 1.7 → 1.04 秒，SFTP 下载 2.7 → 2.15 秒，上传 2.3 → 1.76 秒、650 → 840 MB/s。
+
 ## 升级 russh 时
 
 重新拉对应版本源码，按 `russh-manual-window.patch` 的意图移植（0.65 的对应位置：
 `session.rs` `adjust_window_size`、`client/encrypted.rs` CHANNEL_DATA 分支、`client/mod.rs`
 `handle_msg`），再跑 `crates/core/src/ssh.rs` 里的 `terminal_window_against_real_sshd` 集成测试。
+另外三个补丁看上游修了没有（换密钥的检查、gcm 的拷贝），没修的照搬，跑 `a_rekey_started_by_openssh_keeps_the_connection`。
 vendor 之后拿不到 0.45.x 的补丁版本，安全公告需自行关注。
+
+# vendor/russh-cryptovec
+
+crates.io 上的 russh-cryptovec **0.7.3**（`Cargo.toml`、`Cargo.toml.orig`、`src/`）+ `russh-cryptovec-fast-wipe.patch`
+（`patch -p1 -d russh-cryptovec`），由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入。
+
+- 清零（释放、扩容时）原来逐字节 `write_volatile`，每秒只有 1 GB 上下，比解密还慢。Apple 平台改用 `memset_s`
+  （C11 规定不许被优化掉，按 memset 的速度、向量化），别的平台照旧（`wipe`）。
+- `CryptoVec::from_slice_unlocked`：不 mlock 的版本（`locked` 记着，扩容、释放时不 mlock / munlock），给 russh 补丁四用。
+- 上游的 `large_resize_panics` 申请 1 TB 来测「分配失败会 panic」：Linux 上分配直接失败，macOS 却给出这么多虚拟内存，
+  测试收尾时把这 1 TB 写一遍零，整台 Mac 内存耗尽（2026-12-13 跑出来过）。改成申请 4 EiB（比任何机器的地址空间都大）。
 
 # vendor/gpui-pre
 

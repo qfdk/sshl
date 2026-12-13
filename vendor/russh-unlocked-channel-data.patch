@@ -1,0 +1,38 @@
+diff --git a/src/channels/io/tx.rs b/src/channels/io/tx.rs
+index 47ce272..0ca9b61 100644
+--- a/src/channels/io/tx.rs
++++ b/src/channels/io/tx.rs
+@@ -65,10 +65,8 @@ where
+             cx.waker().wake_by_ref();
+             return Poll::Pending;
+         }
+-        let mut data = CryptoVec::new_zeroed(writable);
+         #[allow(clippy::indexing_slicing)] // Clamped to maximum `buf.len()` with `.min`
+-        data.copy_from_slice(&buf[..writable]);
+-        data.resize(writable);
++        let data = CryptoVec::from_slice_unlocked(&buf[..writable]);
+ 
+         *window_size -= writable as u32;
+         drop(window_size);
+diff --git a/src/client/encrypted.rs b/src/client/encrypted.rs
+index 32445e4..2c183dc 100644
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -502,7 +502,7 @@ impl Session {
+ 
+                 if let Some(chan) = self.channels.get(&channel_num) {
+                     let _ = chan.send(ChannelMsg::Data {
+-                        data: CryptoVec::from_slice(data),
++                        data: CryptoVec::from_slice_unlocked(data),
+                     });
+                 }
+ 
+@@ -528,7 +528,7 @@ impl Session {
+                 if let Some(chan) = self.channels.get(&channel_num) {
+                     let _ = chan.send(ChannelMsg::ExtendedData {
+                         ext: extended_code,
+-                        data: CryptoVec::from_slice(data),
++                        data: CryptoVec::from_slice_unlocked(data),
+                     });
+                 }
+ 

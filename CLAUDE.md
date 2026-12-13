@@ -26,7 +26,9 @@ crates/format-go/    sshl-format-go：Go（gofmt）和 shell 脚本（shfmt）�
                       所以单独一个程序、单独一个包：SSHL 和 sshl-format 不带 Go 的运行时，sshl 也不依赖它（cargo build -p sshl 不用装 Go）
 crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，不链接 GPUI）
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
-vendor/russh/         russh 0.45 + 手动接收窗口补丁（见 vendor/README.md）
+vendor/russh/         russh 0.45 + 四个补丁：手动接收窗口、OpenSSH 换密钥不断开、GCM 解密少拷一份、通道数据不锁内存（见 vendor/README.md）
+vendor/russh-cryptovec/ russh-cryptovec 0.7.3 + 补丁：清零用 memset_s、不 mlock 的通道数据缓冲区
+.cargo/config.toml    aarch64 打开 aes / polyval / chacha20 的硬件实现（RustCrypto 默认纯软件）
 vendor/gpui-pre/      gpui-pre 0.3.12 + 两个补丁：缓存视图照抄时重放无障碍信息、一帧里画过的字形不再查第二遍（见 vendor/README.md）
 scripts/              bundle.sh（构建 SSHL.app）、deploy.sh（本地安装）、release.sh（签名 + 公证的发布包）、sign.sh（三处共用的签名）、finder-button-icon.swift（访达按钮的图标）
 tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 sshd 容器
@@ -406,6 +408,13 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 - **IPC 已不存在**：界面直接调 `sshl_core`。后端跑在独立 tokio 运行时（`backend.rs`），界面用 `backend::spawn` 在 GPUI 执行器里
   await 结果；后端事件（传输进度、连接列表变化）经 `sshl_core::events::Events` 回调转回界面线程。
 - **预热池**归后端所有（`sshl_core::warm::run`），界面不发预热调用。
+- **加密算法**（`ssh.rs` 的 `CIPHERS`）：AES-256-GCM 排第一（russh 默认 ChaCha20-Poly1305 第一），靠 `.cargo/config.toml`
+  给 aarch64 打开的 aes / polyval（PMULL）/ chacha20（NEON）硬件实现：RustCrypto 默认只用纯软件，AES-GCM 只有 130 MB/s。
+  本机 1 GiB 实测（release，连同 vendor 里 russh / russh-cryptovec 的两个性能补丁）：读通道 292 → 1075 MB/s、SFTP 下载 ~270 → 895、上传 260 → 840，
+  CPU 少一半以上；ChaCha20-Poly1305 卡在 ~290 MB/s（poly1305 没有硬件实现）。服务器不支持 GCM 时照旧往后挑。
+  设了 RUSTFLAGS 环境变量会整个盖掉 config 里的 rustflags，AES-GCM 悄悄退回软件实现（测试 `crypto_uses_the_cpu_instructions` 会失败）：要临时加编译参数时把那三个 cfg 一起带上。
+  OpenSSH 每 1 GiB（ChaCha20）/ 64 GiB（GCM）换一次密钥：russh 0.45 原来在换密钥时断开连接（vendor 补丁修了，
+  测试 `a_rekey_started_by_openssh_keeps_the_connection` 用本机自带的 /usr/sbin/sshd，不用容器）。
 - **SFTP 超时**：没有单请求超时；`sftp_stall.rs` 包住通道，整整 `SFTP_STALL`（60s）一个字节都没收到才让所有等待中的请求失败，
   `sftp_for` 再以同一身份重开。下载写 `.<name>.<rand>.sshl-part`，成功后改名，失败不留半截、不覆盖原文件。
   上传同理：先写远端同目录的 `.<name>.<rand>.sshl-part`，传完删旧文件再改名（SFTP rename 不覆盖），沿用原文件权限位；

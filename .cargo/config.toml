@@ -1,0 +1,5 @@
+# Apple 芯片的 AES 指令、PMULL、NEON：RustCrypto 的 aes、polyval（这两个合起来是 AES-GCM）和 chacha20 默认只用纯软件实现，
+# 这几个 cfg 打开硬件实现。AES-256-GCM 因此快七倍多（本机 1 GiB 读通道 130 → 1000 MB/s），所以 SSHL 把它排在第一
+#（crates/core/src/ssh.rs 的 CIPHERS）。设了 RUSTFLAGS 环境变量时这里整个不生效：测试 crypto_uses_the_cpu_instructions 会失败。
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8", "--cfg", "chacha20_force_neon"]

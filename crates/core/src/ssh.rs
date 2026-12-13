@@ -236,6 +236,17 @@ pub(crate) fn warm_key(host: &str, port: u16, username: &str) -> String {
 /// 刷屏时的积压不跟着变大。
 pub(crate) const CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
 
+/// 加密算法的先后：AES-256-GCM 排第一（russh 默认 ChaCha20-Poly1305 第一，其余照它）。Apple 芯片有 AES 指令，
+/// `.cargo/config.toml` 打开了 aes / polyval 的硬件实现：本机 1 GiB 实测读通道、SFTP 下载 / 上传都是 ChaCha20-Poly1305 的
+/// 2.5–3.5 倍，CPU 不到一半（poly1305 没有硬件实现，ChaCha20-Poly1305 卡在 ~290 MB/s）。服务器不支持 GCM 时照旧往后挑。
+const CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
 /// `recorded`：known_hosts 里这台主机记过的密钥类型，握手时排在前面（见 [`host_key_algorithms`]）。
 fn russh_config(recorded: &[String]) -> Arc<russh::client::Config> {
     Arc::new(russh::client::Config {
@@ -243,7 +254,7 @@ fn russh_config(recorded: &[String]) -> Arc<russh::client::Config> {
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(10)),
         keepalive_max: 1,
-        preferred: russh::Preferred { key: host_key_algorithms(recorded).into(), ..Default::default() },
+        preferred: russh::Preferred { key: host_key_algorithms(recorded).into(), cipher: CIPHERS.into(), ..Default::default() },
         ..Default::default()
     })
 }
@@ -891,6 +902,28 @@ impl TerminalWindow {
 #[cfg(test)]
 mod tests {
     use super::{expand_home, host_key_algorithms, is_transient_connect_error, TerminalWindow, GRANT_BATCH, TERMINAL_WINDOW};
+
+    /// AES-256-GCM 排第一（Apple 芯片上它快三倍，见 `CIPHERS`），其余照 russh 的默认，一个不少。
+    #[test]
+    fn prefers_aes_gcm() {
+        use std::collections::HashSet;
+        let config = super::russh_config(&[]);
+        let ours = &config.preferred.cipher;
+        assert_eq!(ours[0], russh::cipher::AES_256_GCM);
+        let default = &russh::Preferred::DEFAULT.cipher;
+        assert_eq!(ours.len(), default.len());
+        assert_eq!(ours.iter().collect::<HashSet<_>>(), default.iter().collect::<HashSet<_>>());
+    }
+
+    /// `.cargo/config.toml` 给 aarch64 打开了 aes、polyval、chacha20 的硬件实现。设了 RUSTFLAGS 环境变量（整个盖掉那里的设置）、
+    /// 或者 target 名对不上时这里失败：AES-GCM 会悄悄退回慢七倍的纯软件实现。
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn crypto_uses_the_cpu_instructions() {
+        let cfgs = [("aes_armv8", cfg!(aes_armv8)), ("polyval_armv8", cfg!(polyval_armv8)), ("chacha20_force_neon", cfg!(chacha20_force_neon))];
+        let missing: Vec<_> = cfgs.iter().filter(|(_, on)| !on).map(|(name, _)| *name).collect();
+        assert!(missing.is_empty(), "没打开：{missing:?}");
+    }
 
     /// 切到已开的标签时探活（开一个通道）。大文件传输时开通道的请求 / 回复排在几 MB 数据后面，慢的链路上 2 秒开不出来：
     /// 这期间服务器一直在发东西，连接是好的，不能当成断了——以前当成断了，整条连接被断开，终端里跑着的程序跟着被挂断、传输失败。
