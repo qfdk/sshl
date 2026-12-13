@@ -50,6 +50,12 @@ const GHOST: [u64; 10] = [34, 21, 13, 9, 7, 5, 4, 3, 2, 2];
 const GHOST_TINT: [f32; 2] = [0.035, 0.06];
 /// 正中那张卡片的宽。
 const STAGE_WIDTH: f32 = 440.;
+/// 卡片里那条粗用量条：高、圆角、字号；字离条两头和两段的分界至少 `PAD`，两段字之间至少隔 `GAP`。
+const STAGE_BAR_HEIGHT: f32 = 24.;
+const STAGE_BAR_RADIUS: f32 = 6.;
+const STAGE_BAR_FONT: f32 = 12.;
+const STAGE_BAR_PAD: f32 = 10.;
+const STAGE_BAR_GAP: f32 = 12.;
 
 /// 一个分区的扫描。
 pub(super) enum Scan {
@@ -317,6 +323,109 @@ fn spinner(size: f32) -> impl IntoElement {
         .with_animation("disk-spin", Animation::new(Duration::from_secs(1)).repeat(), |svg, delta| {
             svg.with_transformation(Transformation::rotate(percentage(delta)))
         })
+}
+
+/// 粗用量条里的一段字：离条的左头多远（`x`），压在已用那段的实心颜色上（`on_fill`，字色见 [`ink_on`]）还是在可用那段的灰底上。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarLabel {
+    pub x: f32,
+    pub on_fill: bool,
+}
+
+/// 粗用量条里「已用」「可用」两段字摆在哪：各自在自己那一段里居中（同 macOS「存储空间」那条）。`width` 是条宽，`fill` 是已用那段多宽，
+/// `used` / `free` 是两段字多宽。一段窄得放不下自己的字时，字挪到隔壁那段、贴着分界：几乎没用时「已用」写在灰色那段的开头，
+/// 快满时「可用」写在已用那段的末尾；同一段里的另一段字让开，两段字不重叠。两段放不下就只写「已用」，再放不下就都不写，不截断。
+pub fn bar_labels(width: f32, fill: f32, used: f32, free: f32) -> (Option<BarLabel>, Option<BarLabel>) {
+    let fill = fill.clamp(0., width);
+    let rest = width - fill;
+    let fits = |text: f32, room: f32| text + 2. * STAGE_BAR_PAD <= room;
+    let used_at = if fits(used, fill) {
+        Some(BarLabel { x: (fill - used) / 2., on_fill: true })
+    } else if fits(used, rest) {
+        Some(BarLabel { x: fill + STAGE_BAR_PAD, on_fill: false })
+    } else {
+        None
+    };
+    let free_at = if fits(free, rest) {
+        Some(BarLabel { x: fill + (rest - free) / 2., on_fill: false })
+    } else if fits(free, fill) {
+        Some(BarLabel { x: fill - STAGE_BAR_PAD - free, on_fill: true })
+    } else {
+        None
+    };
+    match (used_at, free_at) {
+        // 「已用」挪进了灰色那段：「可用」往右让，让到头还挤就不写它
+        (Some(u), Some(f)) if !u.on_fill && !f.on_fill => {
+            let x = f.x.max(u.x + used + STAGE_BAR_GAP);
+            (used_at, (x + free <= width - STAGE_BAR_PAD).then_some(BarLabel { x, ..f }))
+        }
+        // 「可用」挪进了已用那段：「已用」往左让，让到头还挤就不写「可用」，「已用」照旧居中
+        (Some(u), Some(f)) if u.on_fill && f.on_fill => {
+            let x = u.x.min(f.x - STAGE_BAR_GAP - used);
+            if x >= STAGE_BAR_PAD { (Some(BarLabel { x, ..u }), free_at) } else { (used_at, None) }
+        }
+        pair => pair,
+    }
+}
+
+/// 卡片里那条粗用量条：已用那段、可用那段里各写着多少（同 macOS「存储空间」那条，字写在自己那一段的颜色上；
+/// 原来字在条下面另起一行、前面带圆点，用户 2026-12-13 嫌「很奇怪」）。已用那段是用量色（青，用量高时橙 / 红），
+/// 可用那段是中性灰（同 macOS 的可用空间；用同色浅底的话两段看着是一个颜色，用户要分得开）。
+/// 摆法见 [`bar_labels`]：要先知道条多宽、字多宽，所以在 `container_query` 里画。
+fn usage_bar(fs: &Filesystem) -> impl IntoElement {
+    let ratio = (fs.used as f32 / fs.total.max(1) as f32).clamp(0., 1.);
+    let color = usage_color(ratio, ui::TEAL);
+    let used: SharedString = tr!("已用 {}", format_bytes(fs.used)).into();
+    let free: SharedString = tr!("可用 {}", format_bytes(fs.available)).into();
+    container_query(move |size, window, _| {
+        let width = f32::from(size.width);
+        let fill = width * ratio;
+        // 量字用的字体：同画出来的（继承的界面字体，加粗一档，等宽数字）
+        let style = window.text_style();
+        let font = Font { weight: FontWeight::MEDIUM, features: TABULAR.clone(), ..style.font() };
+        let measure = |text: &SharedString| {
+            let run = TextRun { len: text.len(), font: font.clone(), color: style.color, background_color: None, underline: None, strikethrough: None };
+            f32::from(window.text_system().shape_line(text.clone(), px(STAGE_BAR_FONT), &[run], None).width)
+        };
+        let (used_at, free_at) = bar_labels(width, fill, measure(&used), measure(&free));
+        let dark = theme::is_dark();
+        let ink = ink_on(color, dark);
+        let label = |text: SharedString, at: BarLabel| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(at.x))
+                .h_full()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_color(theme::color(if at.on_fill { ink } else { ui::FOREGROUND }))
+                .child(text)
+        };
+        div()
+            .size_full()
+            .relative()
+            .rounded(px(STAGE_BAR_RADIUS))
+            .bg(theme::color(ui::SECONDARY))
+            .text_size(px(STAGE_BAR_FONT))
+            .font_weight(FontWeight::MEDIUM)
+            .font_features(TABULAR.clone())
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h_full()
+                    .w(px(fill))
+                    .bg(theme::color(color))
+                    // 已用那段和分界是直的；离条的右头不到一个圆角时右边也圆，不然直角从条的圆角里戳出去
+                    .map(|d| if fill > width - STAGE_BAR_RADIUS { d.rounded(px(STAGE_BAR_RADIUS)) } else { d.rounded_l(px(STAGE_BAR_RADIUS)) }),
+            )
+            .children(used_at.map(|at| label(used, at)))
+            .children(free_at.map(|at| label(free, at)))
+    })
+    .w_full()
+    .h(px(STAGE_BAR_HEIGHT))
 }
 
 /// 一条用量条：`ratio` 是 0–1。
@@ -736,10 +845,9 @@ impl SystemPanel {
             action("disk-scan-folder", kit::Variant::Primary, tr!("扫描这个目录"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.scan_deeper(key.clone(), path.clone(), cx)))
         };
-        let muted = |text: &str| div().w_full().text_center().text_xs().text_color(theme::color(ui::MUTED_FOREGROUND)).child(text.to_string());
-        // 卡片下半截：这一步的说明和按钮
+        // 卡片下半截：这一步一行字和按钮。原来下面还有灰字说明（会读遍整个分区、离开就停、macOS 会问能不能访问「文稿」），
+        // 用户 2026-12-13 嫌「过于啰唆」，删了：读不了的目录扫完后在列表上面说
         let step = || div().w_full().flex().flex_col().items_center().gap(px(10.));
-        let permission_hint = local.then(|| muted(tr!("第一次扫描时 macOS 可能会问 SSHL 能不能访问「文稿」「桌面」等文件夹；不允许的话这些文件夹算不进来。")));
         // 本机并行扫描有进度：已扫多少文件、多大（远程用 du，拿不到，只显示用了几秒）
         // 整个磁盘不写「/」（单独一个斜杠看着奇怪），别的分区、目录写路径
         let whole_disk = root_label(&mount) != mount;
@@ -759,21 +867,16 @@ impl SystemPanel {
         let title = |text: String| div().text_sm().font_weight(FontWeight::MEDIUM).text_center().child(text);
         let body = match shown {
             Shown::Idle(stopped) => {
-                let heading = if whole_disk { tr!("扫描整个磁盘，看看是哪些文件夹和文件占了空间").to_string() } else { tr!("扫描 {}，看看是哪些文件夹和文件占了空间", mount) };
-                let (heading, hint) = if stopped {
-                    (tr!("扫描已停止").to_string(), tr!("离开这一页时扫描会停下，不在后台一直占着资源。"))
-                } else if local {
-                    (heading, tr!("会读遍整个分区，分区越大越久。离开这一页就停下。"))
+                let heading = if stopped {
+                    tr!("扫描已停止").to_string()
+                } else if whole_disk {
+                    tr!("扫描整个磁盘，看看是哪些文件夹和文件占了空间").to_string()
                 } else {
-                    (heading, tr!("会读遍整个分区，分区越大越久。在服务器上以最低的 CPU 和磁盘优先级跑，离开这一页就停下。"))
+                    tr!("扫描 {}，看看是哪些文件夹和文件占了空间", mount)
                 };
-                let content = step().child(title(heading)).child(muted(hint)).children(permission_hint).child(start("disk-start", tr!("开始扫描"), cx));
-                self.stage(&mount, content)
+                self.stage(&mount, step().child(title(heading)).child(start("disk-start", tr!("开始扫描"), cx)))
             }
-            Shown::Scanning(secs, files, bytes) => {
-                let content = scanning(&mount, (secs, files, bytes)).child(muted(tr!("分区越大越久。扫完后往下点都是现成的，不用再等。"))).children(permission_hint).child(stop);
-                self.stage(&mount, content)
-            }
+            Shown::Scanning(secs, files, bytes) => self.stage(&mount, scanning(&mount, (secs, files, bytes)).child(stop)),
             Shown::Deeper(secs, files, bytes) => self.stage(&mount, scanning(&path, (secs, files, bytes)).child(stop)),
             Shown::Failed(error) => self.stage(&mount, step().child(title(tr!("扫描失败：{}", error.trim()))).child(start("disk-retry", tr!("重新扫描"), cx))),
             Shown::DeeperIdle(error) => {
@@ -786,7 +889,8 @@ impl SystemPanel {
     }
 
     /// 还没有扫描结果时（没扫、扫描中、停下了、失败了）中间那一块：底下铺一张很淡的示意矩形树图（扫完就是这样；不然一大片空白，
-    /// 用户：「很空白，很难受」），正中一张卡片：这个分区（硬盘图标、名字、设备）、粗用量条和已用 / 可用 / 总共，下面是这一步的说明和按钮（`content`）。
+    /// 用户：「很空白，很难受」），正中一张卡片：这个分区（硬盘图标、名字、设备，名字那一行右边是总共多大）、粗用量条（已用、可用写在各自那一段里，
+    /// 见 [`usage_bar`]），下面是这一步一行字和按钮（`content`）。
     fn stage(&self, mount: &str, content: Div) -> AnyElement {
         let dark = usize::from(theme::is_dark());
         let fs = self.disk.filesystems.as_deref().and_then(|all| all.iter().find(|fs| fs.mount == mount)).cloned();
@@ -806,6 +910,8 @@ impl SystemPanel {
         let label = root_label(mount);
         // 「整个磁盘」下面写设备和挂载点；挂载点本身就是名字的，只写设备
         let device = fs.as_ref().map(|fs| if label == mount { fs.device.clone() } else { format!("{} · {}", fs.device, fs.mount) });
+        // 总共多大写在名字那一行的右边（同 macOS「存储空间」标题右边的「已使用 … / …」）：条里的可用那段放不下第二段字
+        let total = fs.as_ref().map(|fs| tr!("总共 {}", format_bytes(fs.total)));
         let header = div()
             .w_full()
             .flex()
@@ -825,38 +931,32 @@ impl SystemPanel {
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(12.))
+                            .child(div().flex_1().min_w_0().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(label))
+                            .when_some(total, |d, total| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(13.))
+                                        .font_features(TABULAR.clone())
+                                        .text_color(theme::color(ui::MUTED_FOREGROUND))
+                                        .child(total),
+                                )
+                            }),
+                    )
                     .when_some(device, |d, device| d.child(div().font_family(MONO).text_xs().text_color(theme::color(ui::MUTED_FOREGROUND)).child(device))),
             );
-        let usage = fs.map(|fs| {
-            let ratio = fs.used as f32 / fs.total.max(1) as f32;
-            let color = usage_color(ratio, ui::TEAL);
-            let track = theme::alpha(color, RING_TRACK[dark]);
-            let dot = |fill: Hsla| div().size(px(8.)).rounded_full().bg(fill);
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(div().h(px(10.)).w_full().rounded_full().bg(track).child(div().h_full().rounded_full().w(gpui::relative(ratio.clamp(0., 1.))).bg(theme::color(color))))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .text_xs()
-                        .font_features(TABULAR.clone())
-                        .text_color(theme::color(ui::MUTED_FOREGROUND))
-                        .child(div().flex().items_center().gap(px(6.)).child(dot(theme::color(color))).child(tr!("已用 {}", format_bytes(fs.used))))
-                        .child(div().flex().items_center().gap(px(6.)).child(dot(track)).child(tr!("可用 {}", format_bytes(fs.available))))
-                        .child(div().flex_1())
-                        .child(tr!("总共 {}", format_bytes(fs.total))),
-                )
-        });
+        let usage = fs.as_ref().map(usage_bar);
         let card = div()
             .w(px(STAGE_WIDTH))
             .max_w_full()
@@ -1428,5 +1528,92 @@ mod tests {
         assert_eq!(deepest_known(&tree, "/data", "/data/gone/x"), "/data");
         let root = disk_usage::parse_du("5\t/\n", "/", 0, 4);
         assert_eq!(deepest_known(&root, "/", "/var/lib"), "/");
+    }
+
+    /// 卡片里的粗用量条：「已用」「可用」各自在自己那一段里居中，同 macOS「存储空间」那条。用户自己的盘：926 GB 用了 564 GB。
+    #[test]
+    fn usage_labels_sit_in_their_own_part_of_the_bar() {
+        let fill = 400. * 564. / 926.;
+        let (used, free) = bar_labels(400., fill, 67., 67.);
+        assert_eq!(used, Some(BarLabel { x: (fill - 67.) / 2., on_fill: true }), "已用写在已用那段里");
+        assert_eq!(free, Some(BarLabel { x: fill + (400. - fill - 67.) / 2., on_fill: false }), "可用写在可用那段里");
+    }
+
+    /// 一段窄得写不下自己的字：字挪到隔壁那段、贴着分界，同一段里的另一段字让开；让不开就少写一段，不截断。
+    #[test]
+    fn a_part_too_narrow_for_its_label_lends_it_to_the_other() {
+        // 几乎没用：「已用」写在灰色那段的开头，「可用」照旧在灰色那段里居中
+        let (used, free) = bar_labels(400., 8., 67., 67.);
+        assert_eq!(used, Some(BarLabel { x: 8. + STAGE_BAR_PAD, on_fill: false }));
+        assert_eq!(free, Some(BarLabel { x: 8. + (392. - 67.) / 2., on_fill: false }));
+        let (used, free) = bar_labels(200., 8., 67., 67.);
+        assert_eq!(free, Some(BarLabel { x: used.unwrap().x + 67. + STAGE_BAR_GAP, on_fill: false }), "条窄些：「可用」往右让");
+        assert_eq!(bar_labels(160., 8., 67., 67.), (Some(BarLabel { x: 8. + STAGE_BAR_PAD, on_fill: false }), None), "让不开：只写「已用」");
+
+        // 快满了：「可用」写在已用那段的末尾，压在实心色上
+        let (used, free) = bar_labels(400., 392., 67., 67.);
+        assert_eq!(free, Some(BarLabel { x: 392. - STAGE_BAR_PAD - 67., on_fill: true }));
+        assert_eq!(used, Some(BarLabel { x: (392. - 67.) / 2., on_fill: true }));
+        let (used, free) = bar_labels(200., 192., 67., 67.);
+        assert_eq!(used, Some(BarLabel { x: free.unwrap().x - STAGE_BAR_GAP - 67., on_fill: true }), "条窄些：「已用」往左让");
+        assert_eq!(bar_labels(160., 152., 67., 67.), (Some(BarLabel { x: (152. - 67.) / 2., on_fill: true }), None), "让不开：「已用」照旧居中，不写「可用」");
+
+        assert_eq!(bar_labels(60., 30., 67., 67.), (None, None), "一段字都放不下");
+    }
+
+    /// 不管用了多少、条多宽、字多长：每段字整个在实心色上或整个在灰底上（不压着分界，字色才对）、不出条、离边至少 PAD，
+    /// 两段字至少隔 GAP；「已用」只要有一段放得下就写出来。
+    #[test]
+    fn usage_labels_never_overlap_or_straddle_the_boundary() {
+        let eps = 0.01;
+        for width in [120., 200., 300., 400., 600.] {
+            for percent in 0..=100 {
+                let fill = width * percent as f32 / 100.;
+                for used in [40., 67., 90., 130.] {
+                    for free in [40., 67., 90., 130.] {
+                        let case = format!("宽 {width}，用了 {percent}%，字宽 {used} / {free}");
+                        let (used_at, free_at) = bar_labels(width, fill, used, free);
+                        let span = |at: BarLabel, w: f32| {
+                            let (start, end) = if at.on_fill { (0., fill) } else { (fill, width) };
+                            assert!(at.x >= start + STAGE_BAR_PAD - eps && at.x + w <= end - STAGE_BAR_PAD + eps, "{case}：字出了自己那一段 {at:?}");
+                            (at.x, at.x + w)
+                        };
+                        if let Some(at) = used_at {
+                            span(at, used);
+                        }
+                        if let Some(at) = free_at {
+                            span(at, free);
+                        }
+                        if let (Some(u), Some(f)) = (used_at, free_at) {
+                            let ((a0, a1), (b0, b1)) = (span(u, used), span(f, free));
+                            assert!(b0 - a1 >= STAGE_BAR_GAP - eps || a0 - b1 >= STAGE_BAR_GAP - eps, "{case}：两段字挤在一起 {u:?} {f:?}");
+                        }
+                        let room = used + 2. * STAGE_BAR_PAD;
+                        assert_eq!(used_at.is_some(), room <= fill || room <= width - fill, "{case}：「已用」该写没写");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 条上的字两种外观下都看得清（4.5:1）：已用那段的实心色（青，用量高时橙 / 红）上，可用那段的灰底上；
+    /// 灰底在卡片上看得出条有多长。
+    #[test]
+    fn text_on_the_usage_bar_stays_readable() {
+        use crate::theme::term::contrast;
+        for dark in [false, true] {
+            let name = if dark { "深色" } else { "浅色" };
+            let at = |token: ui::Token| Rgb::hex(token.resolve(dark));
+            for fill in [ui::TEAL, ui::WARNING, ui::DESTRUCTIVE] {
+                let on_fill = contrast(at(ink_on(fill, dark)), at(fill));
+                assert!(on_fill >= 4.5, "{name}：{fill:?} 实心色上的字只有 {on_fill:.2}:1");
+                let edge = contrast(at(fill), at(ui::SECONDARY));
+                assert!(edge >= 2., "{name}：{fill:?} 和可用那段的灰分不开（{edge:.2}:1）");
+            }
+            let on_track = contrast(at(ui::FOREGROUND), at(ui::SECONDARY));
+            assert!(on_track >= 4.5, "{name}：可用那段灰底上的字只有 {on_track:.2}:1");
+            let track = contrast(at(ui::SECONDARY), at(ui::CARD));
+            assert!(track >= 1.15, "{name}：可用那段的灰在卡片上看不出来（{track:.2}:1）");
+        }
     }
 }

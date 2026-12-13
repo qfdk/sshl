@@ -25,6 +25,7 @@ use crate::assets::{Brand, Icon};
 use crate::brands;
 use crate::backend;
 use crate::prompts::{self, Options};
+use crate::terminal::frame::Rgb;
 use crate::theme::{self, ui};
 use crate::ui::{self as kit, MenuEntry, MenuItem};
 
@@ -491,6 +492,13 @@ pub fn readable(color: ui::Token) -> ui::Token {
         ui::PRIMARY => ui::ACCENT_FOREGROUND,
         other => other,
     }
+}
+
+/// 写在实心颜色（用量条里已用那段的青 / 橙 / 红）上的字：卡片底色（浅色下白、深色下深灰）和正文色里跟它对比高的那个。
+/// 浅色下青、红上是白字，橙上是深字；深色下这几个颜色都亮，一律深字。
+pub fn ink_on(fill: ui::Token, dark: bool) -> ui::Token {
+    let contrast = |text: ui::Token| theme::term::contrast(Rgb::hex(text.resolve(dark)), Rgb::hex(fill.resolve(dark)));
+    if contrast(ui::CARD) >= contrast(ui::FOREGROUND) { ui::CARD } else { ui::FOREGROUND }
 }
 
 /// 进程 CPU% 怎么标：没在用的淡色数字，用一点（≥ 0.5）数字上色，用得多（≥ 5）再加同色浅底（[`CPU_TINT`]）。颜色见 [`cpu_color`]。
