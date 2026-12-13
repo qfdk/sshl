@@ -341,6 +341,11 @@ pub fn format_bytes(bytes: u64) -> String {
     if unit == 0 { format!("{bytes}\u{a0}B") } else if value >= 100. { format!("{value:.0}\u{a0}{}", UNITS[unit]) } else { format!("{value:.1}\u{a0}{}", UNITS[unit]) }
 }
 
+/// 指标卡片「内存已用」「磁盘已用」两段的字：大字是已用多少，小字是总共多少，圆环是已用的比例。
+fn used_of_total(used: u64, total: u64) -> (String, Option<String>, Option<f32>) {
+    (format_bytes(used), Some(tr!("共 {}", format_bytes(total))), Some(used as f32 / total.max(1) as f32))
+}
+
 pub fn format_uptime(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
     match (days, hours) {
@@ -1093,15 +1098,12 @@ impl SystemPanel {
         let cpus = o.cpus.map(|c| tr!("{} 核", c));
         let load_ratio = o.load.zip(o.cpus).map(|(l, c)| l[0] / c.max(1) as f32);
         let (memory, memory_sub, memory_ratio) = match (o.mem_total, o.mem_available) {
-            (Some(total), Some(available)) => {
-                let used = total.saturating_sub(available);
-                (format_bytes(used), Some(tr!("共 {}", format_bytes(total))), Some(used as f32 / total.max(1) as f32))
-            }
+            (Some(total), Some(available)) => used_of_total(total.saturating_sub(available), total),
             (Some(total), None) => (format_bytes(total), Some(tr!("总量").into()), None),
             _ => (dash(), None, None),
         };
         let (disk, disk_sub, disk_ratio) = match (o.disk_total, o.disk_used) {
-            (Some(total), Some(used)) => (format_bytes(used), Some(tr!("共 {} · /", format_bytes(total))), Some(used as f32 / total.max(1) as f32)),
+            (Some(total), Some(used)) => used_of_total(used, total),
             _ => (dash(), None, None),
         };
         let uptime = o.uptime_secs.map(format_uptime).unwrap_or_else(dash);
@@ -1948,6 +1950,16 @@ mod tests {
         assert_eq!(format_uptime(30), "1 分钟");
         assert_eq!(format_uptime(3 * 3600 + 20 * 60), "3 小时 20 分");
         assert_eq!(format_uptime(12 * 86400 + 5 * 3600), "12 天 5 小时");
+    }
+
+    #[test]
+    fn usage_segments_say_how_much_is_used_of_the_total() {
+        // 内存、磁盘一样：大字是已用，小字只写总共多少。磁盘以前是「共 926 GB · /」，结尾单独一个「/」像没写完
+        let gib = 1024 * 1024 * 1024;
+        let (value, sub, ratio) = used_of_total(593 * gib, 926 * gib);
+        assert_eq!(value, "593\u{a0}GB");
+        assert_eq!(sub.as_deref(), Some("共 926\u{a0}GB"));
+        assert_eq!(format!("{:.0}%", ratio.unwrap() * 100.), "64%");
     }
 
     /// 远程的列表（`apps::tree`）里各自单独的进程：PID 顺序。

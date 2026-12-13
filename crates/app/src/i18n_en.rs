@@ -462,7 +462,6 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("{} 核", "{0} {0?core|cores}"),
     ("共 {}", "of {}"),
     ("总量", "Total"),
-    ("共 {} · /", "of {} · /"),
     ("负载（1 / 5 / 15 分钟）", "Load (1 / 5 / 15 min)"),
     ("内存已用", "Memory used"),
     ("磁盘已用", "Disk used"),
