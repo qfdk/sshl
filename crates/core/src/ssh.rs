@@ -1390,6 +1390,116 @@ mod tests {
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     }
 
+    /// 只给一个测试用的本机 OpenSSH：macOS 自带的 /usr/sbin/sshd，以当前用户跑在 127.0.0.1 的空闲端口上，只认这次生成的私钥。
+    /// `extra` 追加到 sshd_config。drop 时停掉 sshd、删掉临时目录。
+    struct LocalSshd {
+        port: u16,
+        key: std::path::PathBuf,
+        dir: std::path::PathBuf,
+        child: std::process::Child,
+    }
+
+    impl Drop for LocalSshd {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn local_sshd(extra: &str) -> LocalSshd {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("sshl-sshd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["host", "client"] {
+            let ok = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(dir.join(name)).status().unwrap().success();
+            assert!(ok, "ssh-keygen");
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = dir.join("sshd_config");
+        std::fs::write(
+            &config,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {host}\nAuthorizedKeysFile {authorized}\nPasswordAuthentication no\n\
+                 KbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nPidFile none\nLogLevel ERROR\n{extra}\n",
+                host = dir.join("host").display(),
+                authorized = dir.join("client.pub").display(),
+            ),
+        )
+        .unwrap();
+        let child = Command::new("/usr/sbin/sshd").arg("-D").arg("-e").arg("-f").arg(&config).stdin(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let sshd = LocalSshd { port, key: dir.join("client"), dir, child };
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "sshd 没起来");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sshd
+    }
+
+    /// 服务器发起的换密钥不能断开连接。OpenSSH 9.6 起握手时谈好 strict kex（防 Terrapin），之后换密钥的 KEXINIT 里不再带
+    /// 那个标记（OpenSSH 的 PROTOCOL 1.10：标记只在第一次的 KEXINIT 里算数）。russh 0.45 把这当成违反 strict kex、断开连接：
+    /// OpenSSH 用 chacha20-poly1305 时每 1 GiB 换一次，一条连接（终端、文件管理、系统页共用）累计收或发过 1 GiB 就掉线。
+    /// 这里让服务器每 1MB 就换一次（`RekeyLimit 1M`），两种 AEAD 各收、发 4MB，内容逐字节比对。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rekey_started_by_openssh_keeps_the_connection() {
+        for cipher in ["aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com"] {
+            transfer_across_rekeys(cipher).await;
+        }
+    }
+
+    async fn transfer_across_rekeys(cipher: &str) {
+        use russh::ChannelMsg;
+        let sshd = local_sshd(&format!("RekeyLimit 1M\nCiphers {cipher}"));
+        // 伪随机的内容：全是零的话，缓冲区串了、没拷全都看不出来
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<u8> = (0..4 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let sent = sshd.dir.join("sent");
+        let back = sshd.dir.join("back");
+        std::fs::write(&sent, &data).unwrap();
+        let user = std::env::var("USER").unwrap();
+        let key = sshd.key.to_string_lossy().into_owned();
+        let h = super::do_handshake("127.0.0.1", sshd.port, &user, super::Credentials::Key { key: &key, passphrase: None }, crate::known_hosts::HostKeyCheck::trust_any_for_tests())
+            .await
+            .unwrap();
+
+        // 收：服务器发出 4MB（换四次密钥）
+        let mut ch = h.channel_open_session().await.unwrap();
+        ch.exec(true, format!("cat {}", crate::shell_command::quote(&sent.to_string_lossy()))).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => got.extend_from_slice(&data),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        assert!(got == data, "{cipher}：收到 {} / {} 字节，内容不对或不全（不全就是换密钥时连接断了）", got.len(), data.len());
+
+        // 发：往服务器写 4MB
+        let mut ch = h.channel_open_session().await.unwrap();
+        ch.exec(true, format!("cat > {}", crate::shell_command::quote(&back.to_string_lossy()))).await.unwrap();
+        for block in data.chunks(32 * 1024) {
+            ch.data(block).await.unwrap();
+        }
+        ch.eof().await.unwrap();
+        while let Some(msg) = ch.wait().await {
+            if let ChannelMsg::Close = msg {
+                break;
+            }
+        }
+        let written = std::fs::read(&back).unwrap();
+        assert!(written == data, "{cipher}：服务器收到 {} / {} 字节，内容不对或不全", written.len(), data.len());
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+
     #[test]
     fn treats_macos_host_down_as_transient() {
         let error = std::io::Error::from_raw_os_error(64);

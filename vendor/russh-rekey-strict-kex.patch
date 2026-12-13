@@ -1,0 +1,32 @@
+diff --git a/src/client/encrypted.rs b/src/client/encrypted.rs
+index 32445e4..2c183dc 100644
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -26,8 +26,8 @@ use crate::negotiation::{Named, Select};
+ use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage};
+ use crate::session::{Encrypted, EncryptedState, GlobalRequestResponse, Kex, KexInit};
+ use crate::{
+-    auth, msg, negotiation, strict_kex_violation, Channel, ChannelId, ChannelMsg,
+-    ChannelOpenFailure, ChannelParams, CryptoVec, Sig,
++    auth, msg, negotiation, Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelParams,
++    CryptoVec, Sig,
+ };
+ 
+ thread_local! {
+@@ -71,11 +71,11 @@ impl Session {
+                 };
+ 
+                 if let Some(kexinit) = kexinit {
+-                    if let Some(ref algo) = kexinit.algo {
+-                        if self.common.strict_kex && !algo.strict_kex {
+-                            return Err(strict_kex_violation(msg::KEXINIT, 0).into());
+-                        }
+-                    }
++                    // This is a re-key. The strict-kex marker is only valid in the initial
++                    // KEXINIT and OpenSSH leaves it out when it re-keys (PROTOCOL 1.10), so its
++                    // absence here is not a violation: strict kex stays on for the connection.
++                    // Rejecting it dropped every connection on OpenSSH's first re-key
++                    // (after 1 GiB with chacha20-poly1305).
+ 
+                     let dhdone = kexinit.client_parse(
+                         self.common.config.as_ref(),
