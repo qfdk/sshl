@@ -56,6 +56,8 @@ const STAGE_BAR_RADIUS: f32 = 6.;
 const STAGE_BAR_FONT: f32 = 12.;
 const STAGE_BAR_PAD: f32 = 10.;
 const STAGE_BAR_GAP: f32 = 12.;
+/// 分区用量的颜色（卡片里的用量条和图标、面包屑右边的小条、切换分区的百分比），用到 75% / 90% 换橙 / 红（[`usage_color`]）。
+const VOLUME: ui::Token = ui::BLUE;
 
 /// 一个分区的扫描。
 pub(super) enum Scan {
@@ -369,12 +371,12 @@ pub fn bar_labels(width: f32, fill: f32, used: f32, free: f32) -> (Option<BarLab
 }
 
 /// 卡片里那条粗用量条：已用那段、可用那段里各写着多少（同 macOS「存储空间」那条，字写在自己那一段的颜色上；
-/// 原来字在条下面另起一行、前面带圆点，用户 2026-12-13 嫌「很奇怪」）。已用那段是用量色（青，用量高时橙 / 红），
+/// 原来字在条下面另起一行、前面带圆点，用户 2026-12-13 嫌「很奇怪」）。已用那段是用量色（蓝，用量高时橙 / 红），
 /// 可用那段是中性灰（同 macOS 的可用空间；用同色浅底的话两段看着是一个颜色，用户要分得开）。
 /// 摆法见 [`bar_labels`]：要先知道条多宽、字多宽，所以在 `container_query` 里画。
 fn usage_bar(fs: &Filesystem) -> impl IntoElement {
     let ratio = (fs.used as f32 / fs.total.max(1) as f32).clamp(0., 1.);
-    let color = usage_color(ratio, ui::TEAL);
+    let color = usage_color(ratio, VOLUME);
     let used: SharedString = tr!("已用 {}", format_bytes(fs.used)).into();
     let free: SharedString = tr!("可用 {}", format_bytes(fs.available)).into();
     container_query(move |size, window, _| {
@@ -688,7 +690,7 @@ impl SystemPanel {
                 .children(filesystems.iter().enumerate().map(|(index, fs)| {
                     let active = fs.mount == current;
                     let ratio = fs.used as f32 / fs.total.max(1) as f32;
-                    let color = usage_color(ratio, ui::TEAL);
+                    let color = usage_color(ratio, VOLUME);
                     let mount = fs.mount.clone();
                     div()
                         .id(("disk-volume", index))
@@ -815,7 +817,7 @@ impl SystemPanel {
                         .font_features(TABULAR.clone())
                         .text_color(theme::color(ui::MUTED_FOREGROUND))
                         .child(tr!("已用 {} / {}", format_bytes(used), format_bytes(total)))
-                        .child(div().w(px(90.)).flex().child(bar(ratio, usage_color(ratio, ui::TEAL)))),
+                        .child(div().w(px(90.)).flex().child(bar(ratio, usage_color(ratio, VOLUME)))),
                 )
             })
             .when(has_tree, |d| {
@@ -925,8 +927,8 @@ impl SystemPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme::alpha(ui::TEAL, super::SEGMENT_TINT[dark] + 0.04))
-                    .text_color(theme::color(ui::TEAL))
+                    .bg(theme::alpha(VOLUME, super::SEGMENT_TINT[dark] + 0.04))
+                    .text_color(theme::color(VOLUME))
                     .child(kit::icon_sized(Icon::HardDrive, 22.)),
             )
             .child(
@@ -1596,15 +1598,17 @@ mod tests {
         }
     }
 
-    /// 条上的字两种外观下都看得清（4.5:1）：已用那段的实心色（青，用量高时橙 / 红）上，可用那段的灰底上；
+    /// 条上的字两种外观下都看得清（4.5:1）：已用那段的实心色（蓝，用量高时橙 / 红）上，可用那段的灰底上；
     /// 灰底在卡片上看得出条有多长。
     #[test]
     fn text_on_the_usage_bar_stays_readable() {
         use crate::theme::term::contrast;
+        // 分区用量是蓝的（用户 2026-12-13：青绿「占了大多数」，「比较喜欢那种蓝的配色」）
+        assert_eq!(usage_color(0.6, VOLUME), ui::BLUE);
         for dark in [false, true] {
             let name = if dark { "深色" } else { "浅色" };
             let at = |token: ui::Token| Rgb::hex(token.resolve(dark));
-            for fill in [ui::TEAL, ui::WARNING, ui::DESTRUCTIVE] {
+            for fill in [VOLUME, ui::WARNING, ui::DESTRUCTIVE] {
                 let on_fill = contrast(at(ink_on(fill, dark)), at(fill));
                 assert!(on_fill >= 4.5, "{name}：{fill:?} 实心色上的字只有 {on_fill:.2}:1");
                 let edge = contrast(at(fill), at(ui::SECONDARY));

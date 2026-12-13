@@ -489,13 +489,13 @@ pub fn readable(color: ui::Token) -> ui::Token {
         ui::SUCCESS => ui::SUCCESS_FOREGROUND,
         ui::WARNING => ui::WARNING_FOREGROUND,
         ui::DESTRUCTIVE => ui::DESTRUCTIVE_FOREGROUND,
-        ui::PRIMARY => ui::ACCENT_FOREGROUND,
+        ui::PRIMARY | ui::BLUE => ui::ACCENT_FOREGROUND,
         other => other,
     }
 }
 
-/// 写在实心颜色（用量条里已用那段的青 / 橙 / 红）上的字：卡片底色（浅色下白、深色下深灰）和正文色里跟它对比高的那个。
-/// 浅色下青、红上是白字，橙上是深字；深色下这几个颜色都亮，一律深字。
+/// 写在实心颜色（用量条里已用那段的蓝 / 橙 / 红）上的字：卡片底色（浅色下白、深色下深灰）和正文色里跟它对比高的那个。
+/// 浅色下蓝、红上是白字，橙上是深字；深色下这几个颜色都亮，一律深字。
 pub fn ink_on(fill: ui::Token, dark: bool) -> ui::Token {
     let contrast = |text: ui::Token| theme::term::contrast(Rgb::hex(text.resolve(dark)), Rgb::hex(fill.resolve(dark)));
     if contrast(ui::CARD) >= contrast(ui::FOREGROUND) { ui::CARD } else { ui::FOREGROUND }
@@ -2131,6 +2131,7 @@ mod tests {
         assert_eq!(readable(ui::WARNING), ui::WARNING_FOREGROUND);
         assert_eq!(readable(ui::DESTRUCTIVE), ui::DESTRUCTIVE_FOREGROUND);
         assert_eq!(readable(ui::PRIMARY), ui::ACCENT_FOREGROUND, "负载圆环里的百分比：主色在浅蓝底上不够清楚");
+        assert_eq!(readable(ui::BLUE), ui::ACCENT_FOREGROUND, "切换分区的百分比：选中的那个是浅蓝底");
         assert_eq!(readable(ui::VIOLET), ui::VIOLET);
     }
 

@@ -127,6 +127,9 @@ pub mod ui {
     /// 「系统」页区分指标用：内存紫、磁盘青绿。
     pub const VIOLET: Token = token(0x7c3aed, 0xa78bfa);
     pub const TEAL: Token = token(0x0f766e, 0x2dd4bf);
+    /// 磁盘页的分区用量（卡片里的用量条和图标、面包屑右边的小条、切换分区的百分比）。用户 2026-12-13：青绿「占了大多数」，「比较喜欢那种蓝的配色」。
+    /// 浅色同主色；深色比主色亮一档（同上面两个，深色下用亮的那一号）：用量条上要写字，深色的主色上深字、白字都不到 4.5:1。
+    pub const BLUE: Token = token(0x2777c3, 0x64a2e2);
     pub const BORDER: Token = token(0xe2e8f0, 0x34373d);
     /// 没勾的复选框的边：比普通边框深一号，在卡片上认得出是个框。
     pub const CHECK_BORDER: Token = token(0xcbd5e1, 0x555963);
