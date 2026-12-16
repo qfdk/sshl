@@ -4,17 +4,21 @@ English | [简体中文](README.zh-CN.md)
 
 > Connect. Type. Transfer.
 
-A lightweight native SSH client for macOS: terminal and SFTP file manager in one window. Pure Rust — the UI is built with GPUI (GPU-rendered), terminal emulation is libghostty-vt (the Ghostty core), and the backend is russh + russh-sftp. No WebView; cold start takes about 0.3 seconds.
+A lightweight native SSH client for macOS: terminal, SFTP file manager, editor and system monitor in one window. Pure Rust — the UI is built with GPUI (GPU-rendered), terminal emulation is libghostty-vt (the Ghostty core), and the backend is russh + russh-sftp. No WebView; cold start takes about 0.3 seconds.
 
-![Terminal: tabs and a grouped connection list](docs/screenshots/terminal.png)
+![The terminal: an SSH session, with the tabs along the top](docs/screenshots/terminal.png)
 
-| Find in terminal (⌘F) | File manager (⌘O) |
+| Find in terminal (⌘F) | Quick connect (⌘K) |
 | --- | --- |
-| ![Search the scrollback with highlighted matches](docs/screenshots/find.png) | ![Two-pane local / remote file manager](docs/screenshots/files.png) |
+| ![Search the scrollback with highlighted matches](docs/screenshots/find.png) | ![Type a few letters to open a saved connection; each shows its server's OS logo](docs/screenshots/quick-connect.png) |
 
-| System (⌘P) | Dark mode |
+| File manager (⌘O) | Editor (⌘E) |
 | --- | --- |
-| ![Load, memory, disk and uptime, with the process table below](docs/screenshots/system.png) | ![The file manager in the dark appearance](docs/screenshots/dark.png) |
+| ![Two-pane local / remote file manager](docs/screenshots/files.png) | ![Editing nginx.conf on the server, with syntax highlighting](docs/screenshots/editor.png) |
+
+| System (⌘P) | Disk usage, in the dark appearance |
+| --- | --- |
+| ![Load, memory, disk and uptime, with the process table below](docs/screenshots/system.png) | ![Which folders take the space, as a list and a treemap](docs/screenshots/disk.png) |
 
 ## Sponsor
 
@@ -41,6 +45,9 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 - Find (⌘F): searches the screen and the whole scrollback, highlights matches, Enter jumps through them
 - GNU screen output goes into the normal scrollback, so the mouse wheel and ⌘F work inside `screen` without touching `~/.screenrc` on the server
 - ⌘-click a URL to open it in the browser (wrapped long links and program-declared hyperlinks both work); ⌘+ / ⌘- / ⌘0 change the font size
+- In a local terminal, ⌘-click a file path too (a screenshot path Claude Code printed, `src/main.rs:12`): images, PDFs and media open in their default app, text files in your text editor, folders in Finder
+- Programs that copy through OSC 52 (tmux, Neovim and many other terminal tools) put the text on your Mac's clipboard, over SSH too
+- ⌘V pastes a copied image into Claude Code running in a local terminal, the same as its own Ctrl+V
 - Mac editing keys, as in Ghostty: ⌘← / ⌘→ go to the start / end of the line, ⌘⌫ deletes to the start, ⌥← / ⌥→ move by word
 - Pasting several lines into a program that would run each line as it arrives (no bracketed paste) asks first
 - Switch tabs with ⌘1 … ⌘9, ⌘⇧[ / ⌘⇧] (or ⌃Tab / ⌃⇧Tab); double-click or right-click a tab to rename it. Full screen with 🌐F or ⌃⌘F
@@ -67,13 +74,14 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 - Rename in place: select an item and press Enter, or right-click › Rename
 - Create remote directories, change permissions (common modes in one click) and ownership
 - SFTP reuses the existing SSH session, so no extra connection is made
+- Fast transfers: AES-256-GCM is tried first and runs on the CPU's AES instructions, about three times quicker than ChaCha20 (around 900 MB/s against an SSH server on the same Mac)
 
 **System** (⌘P)
 - Load, memory, disk, uptime
 - Three lists — processes, listening ports, systemd services — with search (matches are highlighted) and sorting. You can kill processes, start / stop services, and toggle start-on-boot
 - Processes are folded together: on a server, nginx's master and workers or PostgreSQL and its background processes are one row you can expand; well-known server software and AI tools (nginx, Redis, PostgreSQL, Docker, Node.js, Claude Code, Codex, Gemini CLI, Ollama…) show their logos
 - Disk usage: when a disk fills up, see which folders and files take the space — click Start scan, then go down folder by folder, biggest first (like ncdu), with a treemap beside the list. Scans run at low priority and stop when you leave the tab, so they never keep loading a server
-- Local terminal tabs have it too, for this Mac: processes grouped by app with their icons (Chrome's helpers count as Chrome, Docker's virtual machine as Docker), listening ports (every user's port shows its process) and disk usage, so you can find what holds a port and kill it
+- Local terminal tabs have it too, for this Mac: processes grouped by app with their icons (Chrome's helpers count as Chrome, Docker's virtual machine as Docker), listening ports (every user's port shows its process) and disk usage, so you can find what holds a port and kill it. Rescanning this Mac only revisits the folders that changed since the last scan, so it takes under a second
 
 **Shortcuts**
 - Every shortcut above can be changed in Settings → Shortcuts: click one and press the new keys. The defaults follow your keyboard layout (on a French AZERTY keyboard ⌘1 is ⌘&, as in other Mac apps)
@@ -108,7 +116,7 @@ The app is written to `target/release/bundle/SSHL.app`. `scripts/deploy.sh` inst
 
 - Connections, groups, and encrypted credentials live in SQLite (`~/.sshl/sshl.db`)
 - The encryption key is stored separately in `~/.sshl/master.key` (mode 0600)
-- Host keys are recorded in `~/.sshl/known_hosts`. Hosts already trusted in `~/.ssh/known_hosts` are trusted directly (that file is only read, never written)
+- Host keys are recorded in `~/.sshl/known_hosts`. Hosts already trusted in `~/.ssh/known_hosts` are trusted directly, read the way OpenSSH reads it: host patterns, hashed names and `@revoked` keys (that file is only read, never written)
 
 ## Security
 

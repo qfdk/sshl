@@ -4,17 +4,21 @@
 
 > Connect. Type. Transfer.
 
-轻量级原生 macOS SSH 客户端：终端 + SFTP 文件管理放在同一个窗口。纯 Rust：界面用 GPUI（GPU 渲染），终端模拟用 libghostty-vt（Ghostty 内核），后端 russh + russh-sftp。不用 WebView，冷启动约 0.3 秒。
+轻量级原生 macOS SSH 客户端：终端、SFTP 文件管理、编辑器和系统监控放在同一个窗口。纯 Rust：界面用 GPUI（GPU 渲染），终端模拟用 libghostty-vt（Ghostty 内核），后端 russh + russh-sftp。不用 WebView，冷启动约 0.3 秒。
 
-![终端：多标签、分组的连接列表](docs/screenshots/zh/terminal.png)
+![终端：上面一排是标签，下面是 SSH 会话](docs/screenshots/zh/terminal.png)
 
-| 终端里查找（⌘F） | 文件管理（⌘O） |
+| 终端里查找（⌘F） | 快速连接（⌘K） |
 | --- | --- |
-| ![在回滚历史里查找，匹配处高亮](docs/screenshots/zh/find.png) | ![本地 / 远程双栏文件管理](docs/screenshots/zh/files.png) |
+| ![在回滚历史里查找，匹配处高亮](docs/screenshots/zh/find.png) | ![敲几个字母打开保存的连接，图标是服务器的系统](docs/screenshots/zh/quick-connect.png) |
 
-| 系统（⌘P） | 深色外观 |
+| 文件管理（⌘O） | 编辑器（⌘E） |
 | --- | --- |
-| ![负载、内存、磁盘、运行时间，下面是进程表](docs/screenshots/zh/system.png) | ![深色外观下的文件管理](docs/screenshots/zh/dark.png) |
+| ![本地 / 远程双栏文件管理](docs/screenshots/zh/files.png) | ![直接改服务器上的 nginx.conf，带语法高亮](docs/screenshots/zh/editor.png) |
+
+| 系统（⌘P） | 磁盘占用（深色外观） |
+| --- | --- |
+| ![负载、内存、磁盘、运行时间，下面是进程表](docs/screenshots/zh/system.png) | ![哪些文件夹占了空间：列表和矩形树图](docs/screenshots/zh/disk.png) |
 
 ## 赞助
 
@@ -41,6 +45,9 @@ SSHL 本身全程靠语音完成：发给 AI 编程工具的每一条提示词�
 - 查找（⌘F）：搜屏幕和全部回滚历史，匹配处高亮，回车逐个跳
 - GNU screen 里的输出照样进回滚历史：滚轮、⌘F 直接能用，服务器上不用改 `~/.screenrc`
 - 按住 ⌘ 点击网址用浏览器打开（折行的长链接、程序标注的超链接都认）；⌘+ / ⌘- / ⌘0 调字号
+- 本机终端里的文件路径也能按住 ⌘ 点开（Claude Code 打出来的截图路径、`src/main.rs:12`）：图片、PDF、音视频用默认程序打开，文本进文本编辑器，文件夹在访达里打开
+- 程序经 OSC 52 复制的字（tmux、Neovim 和不少终端工具）直接进 Mac 的剪贴板，在 SSH 连着的服务器上复制也一样
+- 剪贴板里是图片时，⌘V 把它粘给本机终端里的 Claude Code，同它自己的 Ctrl+V
 - Mac 的编辑键，同 Ghostty：⌘← / ⌘→ 到行首 / 行尾，⌘⌫ 删到行首，⌥← / ⌥→ 按词移动
 - 粘贴多行文字时，如果程序会逐行执行（没开括号粘贴），先问一句再贴
 - 标签切换 ⌘1 … ⌘9、⌘⇧[ / ⌘⇧]（或 ⌃Tab / ⌃⇧Tab）；双击标签或右键可重命名。全屏用 🌐F 或 ⌃⌘F
@@ -67,13 +74,14 @@ SSHL 本身全程靠语音完成：发给 AI 编程工具的每一条提示词�
 - 原地改名：选中后按回车，或者右键「重命名」
 - 新建远程目录，修改权限（常用权限一键选）与属主
 - SFTP 复用已建立的 SSH 会话，不额外建连
+- 传得快：优先用 AES-256-GCM，跑在 CPU 的 AES 指令上，比 ChaCha20 快三倍左右（连本机的 SSH 服务器约 900 MB/s）
 
 **系统**（⌘P）
 - 负载、内存、磁盘、运行时间
 - 进程、监听端口、systemd 服务三个列表，可搜索（命中的字高亮）、排序；可以结束进程、启停服务、开关开机启动
 - 进程合起来看：服务器上 nginx 的 master 和 worker、PostgreSQL 和它的后台进程各是一行，点开看每个进程；常见的服务端软件和 AI 工具（nginx、Redis、PostgreSQL、Docker、Node.js、Claude Code、Codex、Gemini CLI、Ollama…）带标志
 - 磁盘占用：磁盘快满时看是哪个文件夹、哪个文件占得多——点「开始扫描」，再像 ncdu 一样按大小一层层往下点，列表旁边是矩形树图。扫描用低优先级跑，离开这一页就停，不会一直压着服务器
-- 本机终端标签也有，看的是这台 Mac：进程按应用合起来、带应用图标（Chrome 的 Helper 算 Chrome，Docker 的虚拟机算 Docker），监听端口（别的用户的端口也能看到是哪个进程）和磁盘占用，端口被占了直接找到进程结束掉
+- 本机终端标签也有，看的是这台 Mac：进程按应用合起来、带应用图标（Chrome 的 Helper 算 Chrome，Docker 的虚拟机算 Docker），监听端口（别的用户的端口也能看到是哪个进程）和磁盘占用，端口被占了直接找到进程结束掉。重新扫描这台 Mac 时只重看上次扫描之后改过的文件夹，一秒以内就好
 
 **快捷键**
 - 上面这些快捷键都可以在 设置 →「快捷键」里改：点一下再按新的组合键。默认快捷键跟着键盘布局走（法语 AZERTY 键盘上 ⌘1 就是 ⌘&，同其他 Mac 应用）
@@ -108,7 +116,7 @@ scripts/bundle.sh             # 构建 SSHL.app
 
 - 连接、分组与加密后的凭据存于 SQLite（`~/.sshl/sshl.db`）
 - 凭据加密密钥单独存放在 `~/.sshl/master.key`（权限 0600）
-- 主机公钥记录在 `~/.sshl/known_hosts`；`~/.ssh/known_hosts` 里已经认可的主机直接信任（只读不写）
+- 主机公钥记录在 `~/.sshl/known_hosts`；`~/.ssh/known_hosts` 里已经认可的主机直接信任，照 OpenSSH 的读法认主机通配、哈希过的主机名和 `@revoked`（只读不写）
 
 ## 安全说明
 
