@@ -106,11 +106,10 @@ fn compare_names(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
 }
 
-/// 列表里的先后。按名称排时文件夹在前（反过来排也是，同访达「按名称排序时文件夹保持在顶部」）；按别的列排时文件夹和文件
-/// 放在一起比（同访达、`ls -lt`：按修改日期排，最新的那一项在最上面，不管是不是文件夹）。这一列没有值的（服务器没给修改时间、
-/// 所有者、权限；文件夹没有大小）不管正着反着都在最后；值一样的先文件夹、再按名称，反过来排时这两样也不倒。
+/// 列表里的先后：文件夹总在文件前面，不管按哪一列、正着反着排（用户 2026-12-16：「习惯文件夹在上面」），两组各自按这一列排。
+/// 这一列没有值的（服务器没给修改时间、所有者、权限）不管正着反着都在自己那一组的最后；文件夹没有大小，按大小排时文件夹按名称。
+/// 值一样的按名称，反过来排时也不倒。
 fn compare(a: &FileEntry, b: &FileEntry, sort: FileSort) -> Ordering {
-    let folders_first = || b.is_directory.cmp(&a.is_directory);
     let by_name = || compare_names(&a.name, &b.name);
     let ordered = |order: Ordering| if sort.descending { order.reverse() } else { order };
     let by_value = |x: Option<u64>, y: Option<u64>| match (x, y) {
@@ -121,8 +120,8 @@ fn compare(a: &FileEntry, b: &FileEntry, sort: FileSort) -> Ordering {
     let date = |e: &FileEntry| e.modified.filter(|m| *m > 0);
     // 模式位是 0 = 服务器没给（类型位也没有）；`chmod 000` 的文件还带着类型位
     let mode = |e: &FileEntry| e.permissions.filter(|m| *m != 0).map(|m| u64::from(m & 0o7777));
-    let order = match sort.column {
-        FileColumn::Name => return folders_first().then_with(|| ordered(by_name())),
+    let by_column = || match sort.column {
+        FileColumn::Name => ordered(by_name()),
         FileColumn::Size => by_value(size(a), size(b)),
         FileColumn::Modified => by_value(date(a), date(b)),
         FileColumn::Permissions => by_value(mode(a), mode(b)),
@@ -131,7 +130,7 @@ fn compare(a: &FileEntry, b: &FileEntry, sort: FileSort) -> Ordering {
             (x, y) => x.is_none().cmp(&y.is_none()),
         },
     };
-    order.then_with(folders_first).then_with(by_name)
+    b.is_directory.cmp(&a.is_directory).then_with(by_column).then_with(by_name)
 }
 
 pub fn sort_files(files: &mut [FileEntry], sort: FileSort) {
@@ -426,10 +425,10 @@ mod tests {
         assert_eq!(names(&sorted(files, FileColumn::Name, true)), ["Zeta", "alpha", "b.txt", "A.txt"]);
     }
 
-    /// 按修改日期排：文件夹和文件放在一起比（同访达、`ls -lt`），最新的那一项在最上面；服务器没给时间的不管正着反着都在最后；
-    /// 时间一样的（解压出来的一批）先文件夹、再按名称，反过来排也不倒。
+    /// 按修改日期排：文件夹还是在前（用户习惯文件夹在上面），文件夹、文件各自最新的在最上面；服务器没给时间的不管正着反着
+    /// 都在自己那一组的最后；时间一样的（解压出来的一批）按名称，反过来排也不倒。
     #[test]
-    fn by_date_folders_and_files_mix_and_unknown_dates_go_last() {
+    fn by_date_folders_stay_on_top_and_unknown_dates_go_last() {
         let files = vec![
             file("old.log", false, 1, Some(1_000)),
             file("releases", true, 0, Some(3_000)),
@@ -439,22 +438,23 @@ mod tests {
             file("shared", true, 0, Some(2_000)),
             file("zero", false, 1, Some(0)),
             file("mystery", false, 1, None),
+            file("cache", true, 0, None),
         ];
-        let newest_first = ["new.log", "releases", "shared", "a.tar", "b.tar", "old.log", "mystery", "zero"];
+        let newest_first = ["releases", "shared", "cache", "new.log", "a.tar", "b.tar", "old.log", "mystery", "zero"];
         assert_eq!(names(&sorted(files.clone(), FileColumn::Modified, true)), newest_first);
-        let oldest_first = ["old.log", "shared", "a.tar", "b.tar", "releases", "new.log", "mystery", "zero"];
+        let oldest_first = ["shared", "releases", "cache", "old.log", "a.tar", "b.tar", "new.log", "mystery", "zero"];
         assert_eq!(names(&sorted(files, FileColumn::Modified, false)), oldest_first);
     }
 
-    /// 按大小排：文件夹没有大小（列里是「-」，服务器报的 4096 是目录项本身），不管正着反着都排在文件后面、按名称。
+    /// 按大小排：文件夹没有大小（列里是「-」，服务器报的 4096 是目录项本身），照样在前、按名称；文件按大小。
     #[test]
-    fn by_size_folders_come_after_the_files() {
+    fn by_size_folders_stay_on_top_by_name() {
         let files = vec![file("logs", true, 4096, None), file("big.iso", false, 900, None), file("app", true, 4096, None), file("tiny", false, 3, None), file("mid", false, 40, None)];
-        assert_eq!(names(&sorted(files.clone(), FileColumn::Size, true)), ["big.iso", "mid", "tiny", "app", "logs"]);
-        assert_eq!(names(&sorted(files, FileColumn::Size, false)), ["tiny", "mid", "big.iso", "app", "logs"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Size, true)), ["app", "logs", "big.iso", "mid", "tiny"]);
+        assert_eq!(names(&sorted(files, FileColumn::Size, false)), ["app", "logs", "tiny", "mid", "big.iso"]);
     }
 
-    /// 所有者、权限（远程才有）：服务器没给的在最后，一样的先文件夹、再按名称。
+    /// 所有者、权限（远程才有）：文件夹在前；服务器没给的在自己那一组的最后，一样的按名称。
     #[test]
     fn by_owner_and_mode() {
         let with = |name: &str, dir: bool, owner: Option<&str>, mode: u32| FileEntry {
@@ -473,9 +473,9 @@ mod tests {
             with("tmp", true, None, 0o41777),
             with("odd", false, Some("root"), 0),
         ];
-        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, false)), ["odd", "secret", "cache", "index.php", "tmp"]);
-        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, true)), ["cache", "index.php", "odd", "secret", "tmp"]);
-        assert_eq!(names(&sorted(files.clone(), FileColumn::Permissions, false)), ["secret", "index.php", "cache", "tmp", "odd"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, false)), ["cache", "tmp", "odd", "secret", "index.php"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, true)), ["cache", "tmp", "index.php", "odd", "secret"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Permissions, false)), ["cache", "tmp", "secret", "index.php", "odd"]);
         assert_eq!(names(&sorted(files, FileColumn::Permissions, true)), ["tmp", "cache", "index.php", "secret", "odd"]);
     }
 
