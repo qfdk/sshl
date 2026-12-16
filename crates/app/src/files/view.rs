@@ -30,9 +30,9 @@ use super::identity::{
     FileIdentity, SessionRecord, SyncStatus, TerminalIdentity, Via, record_sync_result, sync_file_user,
 };
 use super::model::{
-    FileEntry, ListCache, PaneKind, basename, bookmark_lines, checks_to_permissions, format_date, format_file_size,
-    format_permissions, is_root_path, join_path, normalize_remote_path, parent_path, permissions_to_checks,
-    readable_permissions, remote_home_from, valid_octal, visible_files,
+    FileColumn, FileEntry, FileSort, ListCache, PaneKind, basename, bookmark_lines, checks_to_permissions, format_date,
+    format_file_size, format_permissions, is_root_path, join_path, normalize_remote_path, parent_path,
+    permissions_to_checks, readable_permissions, remote_home_from, sort_files, valid_octal, visible_files,
 };
 use super::progress::{SpeedMeter, TransferProgress, TransferStatus, describe_progress};
 use super::sudo::{Outcome, Secret, saved_password_choices, sudo_error_message, upload_with_sudo_fallback};
@@ -594,6 +594,20 @@ impl FileManager {
         }
     }
 
+    /// 点了列名：按这一列排，再点同一列反过来（`FileSort::clicked`）。写进设置（这一栏换目录、换服务器、重开 SSHL 都照这样排）；
+    /// 列着的就地重排、回到顶部，不重新列目录，选中的照旧（按路径记的）。
+    fn sort_by_column(&mut self, kind: PaneKind, column: FileColumn, cx: &mut Context<Self>) {
+        let sort = file_sort(kind, cx).clicked(column);
+        crate::settings::update(cx, |s| match kind {
+            PaneKind::Local => s.local_file_sort = sort,
+            PaneKind::Remote => s.remote_file_sort = sort,
+        });
+        let pane = self.pane_mut(kind);
+        sort_files(&mut pane.files, sort);
+        pane.rows.reset();
+        cx.notify();
+    }
+
     /// 显示 / 隐藏点开头的文件（⌘⇧.）。两侧都从缓存重新套用，不重新列目录。
     fn toggle_hidden_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::settings::update(cx, |s| s.show_hidden_files = !s.show_hidden_files);
@@ -788,6 +802,15 @@ impl Render for FileManager {
             .children(menu)
             .children(permission)
             .children(new_folder)
+    }
+}
+
+/// 这一栏按什么排（点列名换，记在设置里）。
+fn file_sort(kind: PaneKind, cx: &App) -> FileSort {
+    let settings = crate::settings::get(cx);
+    match kind {
+        PaneKind::Local => settings.local_file_sort,
+        PaneKind::Remote => settings.remote_file_sort,
     }
 }
 

@@ -12,7 +12,7 @@ mod sudo;
 mod view;
 
 pub use delete::shell_quote;
-pub use model::{bookmark_label, bookmark_lines};
+pub use model::{FileSort, bookmark_label, bookmark_lines};
 pub use open::{OpenWith, open_with_local, read_head};
 pub use sudo::Outcome;
 pub(crate) use view::MONO_FONT;

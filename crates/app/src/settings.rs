@@ -6,6 +6,7 @@ use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 use sshl_core::i18n::{self, Lang};
 
+use crate::files::FileSort;
 use crate::keymap::Overrides;
 use crate::theme::{Appearance, term};
 
@@ -58,6 +59,9 @@ pub struct Settings {
     pub local_pane_flex: Option<f32>,
     /// 文件管理显示点开头的隐藏文件（⌘⇧.）。
     pub show_hidden_files: bool,
+    /// 文件管理两栏各按哪一列排、是不是反过来（点列名换）：换目录、换服务器、重开都照这样排。
+    pub local_file_sort: FileSort,
+    pub remote_file_sort: FileSort,
     /// 终端里拖选完自动复制。
     pub copy_on_select: bool,
     /// 终端里右键直接粘贴（程序在接收鼠标时除外）。
@@ -91,6 +95,8 @@ impl Default for Settings {
             sidebar_collapsed: false,
             local_pane_flex: None,
             show_hidden_files: false,
+            local_file_sort: FileSort::default(),
+            remote_file_sort: FileSort::default(),
             copy_on_select: false,
             right_click_paste: false,
             open_terminal_on_launch: true,
@@ -348,6 +354,20 @@ mod tests {
         let unknown: Settings = serde_json::from_str(r#"{"language":"fr","fontSize":14}"#).unwrap();
         assert_eq!((unknown.language, unknown.font_size), (Language::System, 14.0), "不认识的语言按跟随系统，别的设置不能跟着丢");
         assert_eq!(Language::Zh.resolve(), Lang::Zh);
+    }
+
+    /// 文件管理的排法两栏各记一份；不认识的列按名称，写错了类型的那一项回默认、别的照读。
+    #[test]
+    fn file_sorts_are_kept_per_pane() {
+        let json = |sort: FileSort| serde_json::to_string(&sort).unwrap();
+        let s = parse(r#"{"remoteFileSort":{"column":"modified","descending":true},"localFileSort":{"column":"size"}}"#);
+        assert_eq!(json(s.remote_file_sort), r#"{"column":"modified","descending":true}"#);
+        assert_eq!(json(s.local_file_sort), r#"{"column":"size","descending":false}"#);
+        let s = parse(r#"{"remoteFileSort":{"column":"colour","descending":true},"localFileSort":"size","showHiddenFiles":true}"#);
+        assert_eq!(json(s.remote_file_sort), r#"{"column":"name","descending":true}"#, "不认识的列按名称");
+        assert_eq!(s.local_file_sort, FileSort::default(), "类型不对的那一项回默认");
+        assert!(s.show_hidden_files, "别的照读");
+        assert_eq!(parse(r#"{"fontSize":14}"#).remote_file_sort, FileSort::default(), "旧设置里没有这一项：按名称");
     }
 
     #[test]

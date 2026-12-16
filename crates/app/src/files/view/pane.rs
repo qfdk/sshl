@@ -1,5 +1,7 @@
 //! 一栏的画法：表头（标题、地址栏、按钮）、列名、文件行；栏窄时先藏哪些列。
 
+use gpui::{Div, Stateful};
+
 use super::dragging::{DragFiles, DragPreview};
 use super::*;
 
@@ -9,7 +11,8 @@ pub(super) const NAME_MIN_WIDTH: f32 = 140.;
 pub(super) const SIZE_WIDTH: f32 = 80.;
 pub(super) const DATE_WIDTH: f32 = 144.;
 pub(super) const OWNER_WIDTH: f32 = 96.;
-pub(super) const PERMISSIONS_WIDTH: f32 = 64.;
+/// 放得下英文的列名加排序箭头（「Mode ↑」）。
+pub(super) const PERMISSIONS_WIDTH: f32 = 72.;
 
 /// 名称以外显示哪些列。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,6 +206,26 @@ impl FileManager {
         out
     }
 
+    /// 列名：点了按这一列排、再点反过来（`sort_by_column`）；正在按它排的蓝字 + 箭头（同系统页的表头）。
+    fn column_header(kind: PaneKind, column: FileColumn, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let sort = file_sort(kind, cx);
+        div()
+            .id(("file-column", column as usize))
+            .role(Role::Button)
+            .aria_label(SharedString::from(tr!("按{}排序", label)))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::color(ui::FOREGROUND)))
+            .child(label)
+            .when(sort.column == column, |d| {
+                d.text_color(theme::color(ui::PRIMARY)).child(kit::icon_sized(if sort.descending { Icon::ArrowDown } else { Icon::ArrowUp }, 12.))
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.sort_by_column(kind, column, cx)))
+    }
+
     pub(super) fn pane_button(&self, id: (&'static str, usize), glyph: Icon, title: &'static str, disabled: bool, on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         kit::button(id, Variant::Ghost)
             .w(px(32.))
@@ -382,11 +405,13 @@ impl FileManager {
             .text_color(theme::color(ui::MUTED_FOREGROUND))
             .border_b_1()
             .border_color(theme::color(ui::BORDER))
-            .child(div().flex_1().min_w_0().px(px(14.)).child(tr!("名称")))
-            .when(shown.size, |c| c.child(div().w(px(SIZE_WIDTH)).flex_shrink_0().px_3().flex().justify_end().child(tr!("大小"))))
-            .when(shown.date, |c| c.child(div().w(px(DATE_WIDTH)).flex_shrink_0().px_3().child(tr!("修改日期"))))
-            .when(shown.owner, |c| c.child(div().w(px(OWNER_WIDTH)).flex_shrink_0().px_3().child(tr!("所有者"))))
-            .when(shown.permissions, |c| c.child(div().w(px(PERMISSIONS_WIDTH)).flex_shrink_0().px_3().child(tr!("权限"))));
+            .child(Self::column_header(kind, FileColumn::Name, tr!("名称"), cx).flex_1().min_w_0().px(px(14.)))
+            .when(shown.size, |c| c.child(Self::column_header(kind, FileColumn::Size, tr!("大小"), cx).w(px(SIZE_WIDTH)).flex_shrink_0().px_3().justify_end()))
+            .when(shown.date, |c| c.child(Self::column_header(kind, FileColumn::Modified, tr!("修改日期"), cx).w(px(DATE_WIDTH)).flex_shrink_0().px_3()))
+            .when(shown.owner, |c| c.child(Self::column_header(kind, FileColumn::Owner, tr!("所有者"), cx).w(px(OWNER_WIDTH)).flex_shrink_0().px_3()))
+            .when(shown.permissions, |c| {
+                c.child(Self::column_header(kind, FileColumn::Permissions, tr!("权限"), cx).w(px(PERMISSIONS_WIDTH)).flex_shrink_0().px_3())
+            });
 
         let list = div()
             .id(("file-list", kind as usize))

@@ -84,11 +84,12 @@ impl FileManager {
             }
         };
         let show_hidden = crate::settings::get(cx).show_hidden_files;
+        let sort = file_sort(kind, cx);
         let pane = self.pane_mut(kind);
         pane.request += 1;
         let request = pane.request;
         if let Some(cached) = &cached {
-            (pane.files, pane.hidden) = visible_files(cached.clone(), show_hidden);
+            (pane.files, pane.hidden) = visible_files(cached.clone(), show_hidden, sort);
         }
         pane.loading = cached.is_none();
         pane.error = None;
@@ -113,9 +114,11 @@ impl FileManager {
                         if kind == PaneKind::Remote && current != Some(path.as_str()) {
                             return;
                         }
+                        // 列的工夫换了排法的话，按现在的排
                         let show_hidden = crate::settings::get(cx).show_hidden_files;
+                        let sort = file_sort(kind, cx);
                         let pane = this.pane_mut(kind);
-                        (pane.files, pane.hidden) = visible_files(files, show_hidden);
+                        (pane.files, pane.hidden) = visible_files(files, show_hidden, sort);
                         pane.loading = false;
                         this.after_files_changed(kind);
                     }

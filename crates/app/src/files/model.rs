@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use sshl_core::config_store::Bookmark;
 use sshl_core::local_fs::LocalEntry;
 use sshl_core::sftp::RemoteEntry;
@@ -70,23 +71,80 @@ impl From<LocalEntry> for FileEntry {
     }
 }
 
+/// 文件列表按哪一列排（点列名换，`FileSort`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileColumn {
+    Size,
+    Modified,
+    Owner,
+    Permissions,
+    /// 不认识的值（手改的、以后加的列）也按名称（serde 要求这一项放在最后）。
+    #[default]
+    #[serde(other)]
+    Name,
+}
+
+/// 一栏的排法：按哪一列、是不是反过来。两栏各一份，记在设置里（`Settings::local_file_sort` / `remote_file_sort`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileSort {
+    pub column: FileColumn,
+    pub descending: bool,
+}
+
+impl FileSort {
+    /// 点了列名：再点同一列反过来；换一列时大小、修改日期从大、从新排起（同访达：最大的、最新的在最上面），别的从小到大。
+    pub fn clicked(self, column: FileColumn) -> Self {
+        let descending = if self.column == column { !self.descending } else { matches!(column, FileColumn::Size | FileColumn::Modified) };
+        Self { column, descending }
+    }
+}
+
 /// 名称排序同 `localeCompare`：不分大小写，只差大小写时小写在前。
 fn compare_names(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
 }
 
-/// 文件夹在前，再按名称。
-/// 排好序、按开关去掉点开头的隐藏文件，返回 (显示的, 隐藏了几个)。
-pub fn visible_files(files: Vec<FileEntry>, show_hidden: bool) -> (Vec<FileEntry>, usize) {
-    let total = files.len();
-    let shown: Vec<FileEntry> = sort_files(files).into_iter().filter(|f| show_hidden || !f.name.starts_with('.')).collect();
-    let hidden = total - shown.len();
-    (shown, hidden)
+/// 列表里的先后。按名称排时文件夹在前（反过来排也是，同访达「按名称排序时文件夹保持在顶部」）；按别的列排时文件夹和文件
+/// 放在一起比（同访达、`ls -lt`：按修改日期排，最新的那一项在最上面，不管是不是文件夹）。这一列没有值的（服务器没给修改时间、
+/// 所有者、权限；文件夹没有大小）不管正着反着都在最后；值一样的先文件夹、再按名称，反过来排时这两样也不倒。
+fn compare(a: &FileEntry, b: &FileEntry, sort: FileSort) -> Ordering {
+    let folders_first = || b.is_directory.cmp(&a.is_directory);
+    let by_name = || compare_names(&a.name, &b.name);
+    let ordered = |order: Ordering| if sort.descending { order.reverse() } else { order };
+    let by_value = |x: Option<u64>, y: Option<u64>| match (x, y) {
+        (Some(x), Some(y)) => ordered(x.cmp(&y)),
+        _ => x.is_none().cmp(&y.is_none()),
+    };
+    let size = |e: &FileEntry| (!e.is_directory).then_some(e.size);
+    let date = |e: &FileEntry| e.modified.filter(|m| *m > 0);
+    // 模式位是 0 = 服务器没给（类型位也没有）；`chmod 000` 的文件还带着类型位
+    let mode = |e: &FileEntry| e.permissions.filter(|m| *m != 0).map(|m| u64::from(m & 0o7777));
+    let order = match sort.column {
+        FileColumn::Name => return folders_first().then_with(|| ordered(by_name())),
+        FileColumn::Size => by_value(size(a), size(b)),
+        FileColumn::Modified => by_value(date(a), date(b)),
+        FileColumn::Permissions => by_value(mode(a), mode(b)),
+        FileColumn::Owner => match (&a.owner, &b.owner) {
+            (Some(x), Some(y)) => ordered(compare_names(x, y)),
+            (x, y) => x.is_none().cmp(&y.is_none()),
+        },
+    };
+    order.then_with(folders_first).then_with(by_name)
 }
 
-pub fn sort_files(mut files: Vec<FileEntry>) -> Vec<FileEntry> {
-    files.sort_by(|a, b| b.is_directory.cmp(&a.is_directory).then_with(|| compare_names(&a.name, &b.name)));
-    files
+pub fn sort_files(files: &mut [FileEntry], sort: FileSort) {
+    files.sort_by(|a, b| compare(a, b, sort));
+}
+
+/// 按开关去掉点开头的隐藏文件、按这一栏的排法排好，返回 (显示的, 隐藏了几个)。
+pub fn visible_files(files: Vec<FileEntry>, show_hidden: bool, sort: FileSort) -> (Vec<FileEntry>, usize) {
+    let total = files.len();
+    let mut shown: Vec<FileEntry> = files.into_iter().filter(|f| show_hidden || !f.name.starts_with('.')).collect();
+    sort_files(&mut shown, sort);
+    let hidden = total - shown.len();
+    (shown, hidden)
 }
 
 fn collapse_slashes(value: &str) -> String {
@@ -334,15 +392,106 @@ mod tests {
         FileEntry { name: name.into(), path: format!("/x/{name}"), is_directory: dir, size: 0, modified: None, permissions: None, owner: None }
     }
 
+    fn file(name: &str, dir: bool, size: u64, modified: Option<u64>) -> FileEntry {
+        FileEntry { name: name.into(), path: format!("/x/{name}"), is_directory: dir, size, modified, permissions: None, owner: None }
+    }
+
+    fn names(files: &[FileEntry]) -> Vec<&str> {
+        files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    fn sorted(mut files: Vec<FileEntry>, column: FileColumn, descending: bool) -> Vec<FileEntry> {
+        sort_files(&mut files, FileSort { column, descending });
+        files
+    }
+
     #[test]
     fn hidden_files_are_left_out_and_counted() {
         let files = vec![entry(".bashrc", false), entry("b.txt", false), entry(".ssh", true), entry("app", true)];
-        let (shown, hidden) = visible_files(files.clone(), false);
-        assert_eq!(shown.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["app", "b.txt"]);
+        let (shown, hidden) = visible_files(files.clone(), false, FileSort::default());
+        assert_eq!(names(&shown), ["app", "b.txt"]);
         assert_eq!(hidden, 2);
-        let (shown, hidden) = visible_files(files, true);
-        assert_eq!(shown.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), [".ssh", "app", ".bashrc", "b.txt"]);
+        let (shown, hidden) = visible_files(files.clone(), true, FileSort::default());
+        assert_eq!(names(&shown), [".ssh", "app", ".bashrc", "b.txt"]);
         assert_eq!(hidden, 0);
+        let (shown, _) = visible_files(files, false, FileSort { column: FileColumn::Name, descending: true });
+        assert_eq!(names(&shown), ["app", "b.txt"], "列出来就按这一栏的排法排");
+    }
+
+    /// 按名称排：文件夹总在前（反过来排也是，同访达「按名称排序时文件夹保持在顶部」），各自按名称、不分大小写。
+    #[test]
+    fn by_name_folders_stay_on_top_both_ways() {
+        let files = vec![entry("b.txt", false), entry("Zeta", true), entry("alpha", true), entry("A.txt", false)];
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Name, false)), ["alpha", "Zeta", "A.txt", "b.txt"]);
+        assert_eq!(names(&sorted(files, FileColumn::Name, true)), ["Zeta", "alpha", "b.txt", "A.txt"]);
+    }
+
+    /// 按修改日期排：文件夹和文件放在一起比（同访达、`ls -lt`），最新的那一项在最上面；服务器没给时间的不管正着反着都在最后；
+    /// 时间一样的（解压出来的一批）先文件夹、再按名称，反过来排也不倒。
+    #[test]
+    fn by_date_folders_and_files_mix_and_unknown_dates_go_last() {
+        let files = vec![
+            file("old.log", false, 1, Some(1_000)),
+            file("releases", true, 0, Some(3_000)),
+            file("new.log", false, 1, Some(4_000)),
+            file("b.tar", false, 1, Some(2_000)),
+            file("a.tar", false, 1, Some(2_000)),
+            file("shared", true, 0, Some(2_000)),
+            file("zero", false, 1, Some(0)),
+            file("mystery", false, 1, None),
+        ];
+        let newest_first = ["new.log", "releases", "shared", "a.tar", "b.tar", "old.log", "mystery", "zero"];
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Modified, true)), newest_first);
+        let oldest_first = ["old.log", "shared", "a.tar", "b.tar", "releases", "new.log", "mystery", "zero"];
+        assert_eq!(names(&sorted(files, FileColumn::Modified, false)), oldest_first);
+    }
+
+    /// 按大小排：文件夹没有大小（列里是「-」，服务器报的 4096 是目录项本身），不管正着反着都排在文件后面、按名称。
+    #[test]
+    fn by_size_folders_come_after_the_files() {
+        let files = vec![file("logs", true, 4096, None), file("big.iso", false, 900, None), file("app", true, 4096, None), file("tiny", false, 3, None), file("mid", false, 40, None)];
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Size, true)), ["big.iso", "mid", "tiny", "app", "logs"]);
+        assert_eq!(names(&sorted(files, FileColumn::Size, false)), ["tiny", "mid", "big.iso", "app", "logs"]);
+    }
+
+    /// 所有者、权限（远程才有）：服务器没给的在最后，一样的先文件夹、再按名称。
+    #[test]
+    fn by_owner_and_mode() {
+        let with = |name: &str, dir: bool, owner: Option<&str>, mode: u32| FileEntry {
+            name: name.into(),
+            path: format!("/srv/{name}"),
+            is_directory: dir,
+            size: 1,
+            modified: None,
+            permissions: Some(mode),
+            owner: owner.map(Into::into),
+        };
+        let files = vec![
+            with("index.php", false, Some("www-data"), 0o100644),
+            with("cache", true, Some("www-data"), 0o40775),
+            with("secret", false, Some("root"), 0o100600),
+            with("tmp", true, None, 0o41777),
+            with("odd", false, Some("root"), 0),
+        ];
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, false)), ["odd", "secret", "cache", "index.php", "tmp"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Owner, true)), ["cache", "index.php", "odd", "secret", "tmp"]);
+        assert_eq!(names(&sorted(files.clone(), FileColumn::Permissions, false)), ["secret", "index.php", "cache", "tmp", "odd"]);
+        assert_eq!(names(&sorted(files, FileColumn::Permissions, true)), ["tmp", "cache", "index.php", "secret", "odd"]);
+    }
+
+    /// 点列名：换一列时大小、修改日期从大、从新排起（同访达：最大的、最新的在最上面），别的从小到大；再点同一列反过来。
+    #[test]
+    fn clicking_a_column_header() {
+        let name = FileSort::default();
+        assert_eq!(name, FileSort { column: FileColumn::Name, descending: false }, "没点过时同以前：按名称");
+        let newest = name.clicked(FileColumn::Modified);
+        assert_eq!(newest, FileSort { column: FileColumn::Modified, descending: true });
+        assert_eq!(newest.clicked(FileColumn::Modified), FileSort { column: FileColumn::Modified, descending: false }, "再点：最早的在上面");
+        assert_eq!(newest.clicked(FileColumn::Size), FileSort { column: FileColumn::Size, descending: true });
+        assert_eq!(newest.clicked(FileColumn::Name), name);
+        assert_eq!(name.clicked(FileColumn::Name), FileSort { column: FileColumn::Name, descending: true });
+        assert_eq!(name.clicked(FileColumn::Owner), FileSort { column: FileColumn::Owner, descending: false });
+        assert_eq!(name.clicked(FileColumn::Permissions), FileSort { column: FileColumn::Permissions, descending: false });
     }
 
     #[test]
@@ -428,13 +577,6 @@ mod tests {
         assert_eq!(join_path("/home/bob", "a.txt"), "/home/bob/a.txt");
         assert_eq!(join_path("/", "a.txt"), "/a.txt");
         assert_eq!(join_path("/home/bob/", "a.txt"), "/home/bob/a.txt");
-    }
-
-    #[test]
-    fn folders_first_then_names_ignoring_case() {
-        let sorted = sort_files(vec![entry("b.txt", false), entry("Zeta", true), entry("alpha", true), entry("A.txt", false)]);
-        let names: Vec<_> = sorted.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "Zeta", "A.txt", "b.txt"]);
     }
 
     #[test]
