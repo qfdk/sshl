@@ -6,6 +6,10 @@
 
 轻量级原生 macOS SSH 客户端：终端、SFTP 文件管理、编辑器和系统监控放在同一个窗口。纯 Rust：界面用 GPUI（GPU 渲染），终端模拟用 libghostty-vt（Ghostty 内核），后端 russh + russh-sftp。不用 WebView，冷启动约 0.3 秒。
 
+全程用语音写成：发给 AI 编程工具的每一条提示词，都是用 [Voilà Pro](https://voilapro.app/zh/?ref=github-sshl) 说出来的。
+
+**[下载 Mac 版](https://github.com/qfdk/sshl/releases/latest)**：免费开源，需要 Apple 芯片的 Mac，macOS 11 或更新版本。
+
 ![终端：上面一排是标签，下面是 SSH 会话](docs/screenshots/zh/terminal.png)
 
 | 终端里查找（⌘F） | 快速连接（⌘K） |
@@ -22,18 +26,16 @@
 
 ## 赞助
 
-<a href="https://voilapro.app/?ref=github-sshl"><img src="voila-banner.png" alt="Voilà Pro" width="500"/></a>
+<a href="https://voilapro.app/zh/?ref=github-sshl"><img src="voila-banner.png" alt="Voilà Pro" width="500"/></a>
 
-本项目由 [Voilà Pro](https://voilapro.app/?ref=github-sshl) 赞助支持 —— macOS 语音输入工具。按住快捷键说话，文字直接落到光标处，中英法混说也能识别。
-
-SSHL 本身全程靠语音完成：发给 AI 编程工具的每一条提示词，都是用 Voilà Pro 说出来的。
+[Voilà Pro](https://voilapro.app/zh/?ref=github-sshl) 是 SSHL 的作者做的 Mac 语音输入工具：按住快捷键说话，松手后文字就落到光标处，任何应用里都行，终端和 AI 编程工具里也行。用它自己的本地模型时全在 Mac 上离线识别、边说边出字，一句话里中文、英文、法语混着说也行。30 天免费试用，之后一次买断。
 
 ## 功能
 
 **终端**
 - libghostty-vt 解析、GPU 绘制，内置 JetBrainsMono Nerd Font，图标与 Powerline 字形开箱可用
 - 中文、emoji 宽字符对齐；中文输入法组字直接在光标处
-- 可以配合按住说话的听写工具：终端向 macOS 报告自己是可输入的文本区，[Voilà Pro](https://voilapro.app/?ref=github-sshl) 这类工具能把说的话直接输进终端
+- 可以配合按住说话的听写工具：终端向 macOS 报告自己是可输入的文本区，[Voilà Pro](https://voilapro.app/zh/?ref=github-sshl) 这类工具能把说的话直接输进终端
 - 字体、字号可调，可选系统字体或自定义 `fontFamily`
 - 配色可选：默认 Carbonfox，另有 Tokyo Night、Dracula、Catppuccin、Gruvbox、Nord、One Dark、Solarized、GitHub Light 等深浅主题，选了立即生效，屏幕上已有的内容也跟着换色
 - 界面深色模式：设置 › 外观里选跟随系统 / 浅色 / 深色
@@ -90,7 +92,7 @@ SSHL 本身全程靠语音完成：发给 AI 编程工具的每一条提示词�
 
 ### 下载安装
 
-从 [Releases](https://github.com/qfdk/sshl/releases) 下载 macOS 版本，解压后拖入「应用程序」，从那里打开。
+从 [Releases](https://github.com/qfdk/sshl/releases/latest) 下载最新版本，解压后拖入「应用程序」，从那里打开。需要 Apple 芯片（M1 及以后）的 Mac，macOS 11 或更新版本。
 
 应用已用 Developer ID 签名并通过 Apple 公证，双击即可打开。
 

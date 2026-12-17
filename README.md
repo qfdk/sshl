@@ -6,6 +6,10 @@ English | [简体中文](README.zh-CN.md)
 
 A lightweight native SSH client for macOS: terminal, SFTP file manager, editor and system monitor in one window. Pure Rust — the UI is built with GPUI (GPU-rendered), terminal emulation is libghostty-vt (the Ghostty core), and the backend is russh + russh-sftp. No WebView; cold start takes about 0.3 seconds.
 
+Built entirely by voice: every prompt to the AI coding tool was spoken through [Voilà Pro](https://voilapro.app/?ref=github-sshl).
+
+**[Download for Mac](https://github.com/qfdk/sshl/releases/latest)**: free and open source, for Macs with Apple silicon on macOS 11 or later.
+
 ![The terminal: an SSH session, with the tabs along the top](docs/screenshots/terminal.png)
 
 | Find in terminal (⌘F) | Quick connect (⌘K) |
@@ -22,11 +26,14 @@ A lightweight native SSH client for macOS: terminal, SFTP file manager, editor a
 
 ## Sponsor
 
-<a href="https://voilapro.app/?ref=github-sshl"><img src="voila-banner.png" alt="Voilà Pro" width="500"/></a>
+<a href="https://voilapro.app/?ref=github-sshl">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/voila-banner-dark.webp">
+    <img src="docs/voila-banner-light.webp" alt="Voilà Pro: say it in any mix of languages, and it's typed" width="600"/>
+  </picture>
+</a>
 
-This project is sponsored by [Voilà Pro](https://voilapro.app/?ref=github-sshl), a voice input tool for macOS. Hold a shortcut and speak, and the text lands at your cursor — mixed Chinese, English and French are recognized too.
-
-SSHL itself was built entirely by voice: every prompt to the AI coding tool was spoken through Voilà Pro.
+[Voilà Pro](https://voilapro.app/?ref=github-sshl) is voice dictation for Mac, from the developer of SSHL. Hold a shortcut, speak, and the text lands at your cursor in any app, terminals and AI coding tools included. Its own model runs entirely on your Mac, works offline and writes as you speak, and one sentence can mix Chinese, English and French. Free for 30 days, then a one-time purchase.
 
 ## Features
 
@@ -90,7 +97,7 @@ SSHL itself was built entirely by voice: every prompt to the AI coding tool was 
 
 ### Download
 
-Download the macOS build from [Releases](https://github.com/qfdk/sshl/releases), unzip it, drag it into Applications, and open it from there.
+Download the latest build from [Releases](https://github.com/qfdk/sshl/releases/latest), unzip it, drag it into Applications, and open it from there. SSHL needs a Mac with Apple silicon (M1 or later) and macOS 11 or later.
 
 The app is signed with a Developer ID and notarized by Apple, so it opens with a double-click.
 
