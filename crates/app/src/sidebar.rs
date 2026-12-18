@@ -270,8 +270,8 @@ impl Workspace {
 
     fn connection_item(&mut self, conn: &StoredConnection, group: &str, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = conn.id.clone();
-        let connected = self.session(&conn.id).is_some();
-        let active = connected && self.active.as_deref() == Some(conn.id.as_str());
+        let connected = self.has_tab(&conn.id);
+        let active = self.active_connection() == Some(conn.id.as_str());
         let dragging = self.dragging.as_deref() == Some(conn.id.as_str());
         let edge = match &self.drop_target {
             Some(DropTarget::Item { item, side, .. }) if *item == conn.id => Some(*side),
@@ -379,7 +379,7 @@ impl Workspace {
                 }
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.menu = Some(ConnectionMenu { connection_id: menu_id.clone(), position: event.position, on_tab: false });
+                this.menu = Some(ConnectionMenu { id: menu_id.clone(), position: event.position, on_tab: false });
                 cx.notify();
             }))
             .on_drag(DraggedConnection { id: drag_id, name: item_name }, {
@@ -428,11 +428,13 @@ impl Workspace {
 
     pub(crate) fn connection_menu_overlay(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
-        let id = menu.connection_id.clone();
+        // 标签菜单的 id 是标签 id，侧栏菜单的是连接 id
+        let id = menu.id.clone();
         let position = menu.position;
         let on_tab = menu.on_tab;
-        let conn = self.connection(&id).cloned();
-        let connected = self.session(&id).is_some();
+        let connection_id = if on_tab { self.session(&id).map(|s| s.connection_id.clone()) } else { Some(id.clone()) };
+        let conn = connection_id.and_then(|connection_id| self.connection(&connection_id).cloned());
+        let connected = !on_tab && self.has_tab(&id);
         let this = cx.entity().downgrade();
         let dismiss = {
             let this = this.clone();
@@ -450,9 +452,9 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| f(this, &id, window, cx));
             }
         };
-        let local = self.session(&id).is_some_and(|s| s.local);
+        let local = on_tab && self.session(&id).is_some_and(|s| s.local);
         let rename = || MenuEntry::Item(MenuItem::new(tr!("重命名"), action(|this, id, window, cx| this.start_rename(id, window, cx))));
-        let entries = if on_tab && local {
+        let entries = if local {
             // 本机标签：没有可重连的连接和主机地址
             vec![
                 rename(),
@@ -480,6 +482,7 @@ impl Workspace {
             ]
         } else {
             let conn = conn?;
+            // 「连接」每次都开一个新标签（开着的也是）
             let mut entries = vec![MenuEntry::Item(MenuItem::new(tr!("连接"), action(|this, id, window, cx| this.connect_to_saved(id, window, cx))))];
             let edit_this = this.clone();
             entries.push(MenuEntry::Item(
@@ -490,7 +493,7 @@ impl Workspace {
                 .disabled(connected),
             ));
             if connected {
-                entries.push(MenuEntry::Item(MenuItem::new(tr!("断开连接"), action(|this, id, window, cx| this.disconnect(id, window, cx)))));
+                entries.push(MenuEntry::Item(MenuItem::new(tr!("断开连接"), action(|this, id, window, cx| this.disconnect_connection(id, window, cx)))));
             }
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::Item(MenuItem::new(tr!("删除"), action(|this, id, window, cx| this.delete_connection(id, window, cx))).destructive().disabled(connected)));

@@ -191,9 +191,33 @@ pub fn tab_custom_title(input: &str, default: &str) -> Option<String> {
     (!title.is_empty() && title != default).then(|| title.to_string())
 }
 
-/// 新本机标签的序号：1、2、3…，取最小的没用过的。
-pub fn local_tab_number(existing: &[usize]) -> usize {
+/// 新标签的序号：1、2、3…，取最小的没用过的。本机标签在本机标签之间数（「本机」「本机 2」），
+/// 远程标签在同一个连接的标签之间数（「web」「web 2」）。
+pub fn tab_number(existing: &[usize]) -> usize {
     (1..).find(|n| !existing.contains(n)).unwrap()
+}
+
+/// 远程标签的默认名字：同一个连接的第一个标签就是连接名，再开的是「web 2」「web 3」…（名字是用户起的，不翻译）。
+pub fn numbered_tab_name(name: &str, number: usize) -> String {
+    if number <= 1 { name.to_string() } else { format!("{name} {number}") }
+}
+
+/// 新标签插在第几个：`after` 那个标签的右边（再连一次开着的服务器，新标签放在它已有的标签后面）；没给、或者它已经关了，放最后。
+pub fn insert_at<T: PartialEq>(ids: &[T], after: Option<&T>) -> usize {
+    after.and_then(|after| ids.iter().position(|id| id == after)).map_or(ids.len(), |at| at + 1)
+}
+
+/// 关掉 `closing` 这几个标签后一个标签都不剩的连接（按出现的先后）：它们在编辑器里开着的文件跟着关掉，要先问要不要保存。
+/// `tabs` 是开着的标签：（标签 id, 连接 id）。
+pub fn connections_left_without_tabs<T: PartialEq + Clone>(tabs: &[(T, T)], closing: &[T]) -> Vec<T> {
+    let mut gone: Vec<T> = Vec::new();
+    for (_, connection) in tabs {
+        let stays = tabs.iter().any(|(id, other)| other == connection && !closing.contains(id));
+        if !stays && !gone.contains(connection) {
+            gone.push(connection.clone());
+        }
+    }
+    gone
 }
 
 /// 本机标签的名字：「本机」「本机 2」「本机 3」…。会话里只存序号，名字在显示时取（换语言后跟着变）。
@@ -253,13 +277,39 @@ mod tests {
     }
 
     #[test]
-    fn local_tabs_take_the_smallest_free_number() {
-        assert_eq!(local_tab_number(&[]), 1);
-        assert_eq!(local_tab_number(&[1]), 2);
-        assert_eq!(local_tab_number(&[1, 3]), 2);
-        assert_eq!(local_tab_number(&[2]), 1);
+    fn new_tabs_take_the_smallest_free_number() {
+        assert_eq!(tab_number(&[]), 1);
+        assert_eq!(tab_number(&[1]), 2);
+        assert_eq!(tab_number(&[1, 3]), 2);
+        assert_eq!(tab_number(&[2]), 1);
         assert_eq!(local_tab_name(1), "本机");
         assert_eq!(local_tab_name(2), "本机 2");
+        assert_eq!(numbered_tab_name("web", 1), "web", "第一个标签就是连接名");
+        assert_eq!(numbered_tab_name("web", 2), "web 2");
+        assert_eq!(numbered_tab_name("生产库", 3), "生产库 3");
+    }
+
+    /// 再连一次开着的服务器：新标签放在它最后一个标签的右边（不是整排的最后）；它的标签在连上之前都关了（或者还没开过），放最后。
+    #[test]
+    fn a_new_tab_of_an_open_server_goes_right_after_its_tabs() {
+        let ids = ["a", "b", "c"];
+        assert_eq!(insert_at(&ids, Some(&"a")), 1);
+        assert_eq!(insert_at(&ids, Some(&"c")), 3);
+        assert_eq!(insert_at(&ids, Some(&"gone")), 3);
+        assert_eq!(insert_at(&ids, None), 3);
+        assert_eq!(insert_at::<&str>(&[], Some(&"a")), 0);
+    }
+
+    /// 关几个标签（「关闭其他标签」、侧栏断开一个开着几个标签的连接）：同一个连接还剩别的标签的，编辑器里的文件留着（不问）；
+    /// 一个都不剩的，文件跟着关掉，要先问要不要保存。
+    #[test]
+    fn only_connections_losing_their_last_tab_count_as_closed() {
+        let tabs = [("t1", "web"), ("t2", "web"), ("t3", "db"), ("t4", "local:4")];
+        assert_eq!(connections_left_without_tabs(&tabs, &["t1"]), Vec::<&str>::new(), "web 还剩 t2");
+        assert_eq!(connections_left_without_tabs(&tabs, &["t1", "t2"]), ["web"]);
+        assert_eq!(connections_left_without_tabs(&tabs, &["t2", "t3", "t4"]), ["db", "local:4"]);
+        assert_eq!(connections_left_without_tabs(&tabs, &["t1", "t2", "t3", "t4"]), ["web", "db", "local:4"], "按出现的先后，不重复");
+        assert_eq!(connections_left_without_tabs(&tabs, &[]), Vec::<&str>::new());
     }
 
     fn conn(id: &str, group: &str) -> StoredConnection {

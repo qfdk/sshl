@@ -1,4 +1,4 @@
-//! 快速连接（⌘K）：只搜保存的连接，↑↓ 选、↵ 连（已开着的就切过去），Esc 关。
+//! 快速连接（⌘K）：只搜保存的连接，↑↓ 选、↵ 连（每次开一个新标签，已开着的也是），Esc 关。
 //! 侧栏整个收起后不用展开也能连另一台。
 
 use std::collections::HashSet;
@@ -78,7 +78,7 @@ pub fn filter_connections(connections: &[StoredConnection], query: &str) -> Vec<
 // ---------------------------------------------------------------- 面板
 
 pub enum QuickConnectEvent {
-    /// 连这个保存的连接（已开着的由工作区切过去）。
+    /// 连这个保存的连接（工作区开一个新标签）。
     Connect(String),
     Close,
 }

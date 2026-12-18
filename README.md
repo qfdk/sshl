@@ -58,6 +58,7 @@ Built entirely by voice: every prompt to the AI coding tool was spoken through [
 - Mac editing keys, as in Ghostty: ⌘← / ⌘→ go to the start / end of the line, ⌘⌫ deletes to the start, ⌥← / ⌥→ move by word
 - Pasting several lines into a program that would run each line as it arrives (no bracketed paste) asks first
 - Switch tabs with ⌘1 … ⌘9, ⌘⇧[ / ⌘⇧] (or ⌃Tab / ⌃⇧Tab); double-click or right-click a tab to rename it. Full screen with 🌐F or ⌃⌘F
+- Several tabs on one server: connecting to a server that is already open (⌘K, or double-click in the sidebar) opens another tab next to its others. Each tab is its own SSH connection, so `sudo -i` in one, a flood of output or a large transfer doesn't touch the others
 - Switch between Terminal / Files / System with ⌘I / ⌘O / ⌘P
 - Snippets (⌘⇧P): save frequent commands and run them with Enter. A snippet can be shared by all servers or belong to one
 - Directory favorites (⌘⇧D): star the directories you use often and `cd` there with Enter (in the file manager it jumps directly). Each server has its own list, and so does the local terminal; favorites can be named
@@ -65,7 +66,7 @@ Built entirely by voice: every prompt to the AI coding tool was spoken through [
 
 **Connections**
 - Password or private key authentication (including key passphrases). With the key set to "Auto", SSHL logs in through `~/.ssh/config` and the SSH agent without asking. Hosts can be imported from `~/.ssh/config`
-- Quick connect (⌘K): type a few letters and press Enter; a connection that is already open is switched to instead
+- Quick connect (⌘K): type a few letters and press Enter
 - Groups, with drag-and-drop to reorder and move between groups in the sidebar. The sidebar can be hidden entirely (⌘B) so the terminal takes the full width
 - Each connection shows its server's OS logo (Ubuntu, Debian, CentOS, Alpine, macOS…), detected automatically when you log in; Settings → Appearance can switch to a plain server icon
 - A background pool of pre-warmed connections plus `TCP_NODELAY` make the first connection fast, and the first screen of output is never lost or reordered

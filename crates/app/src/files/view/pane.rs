@@ -258,7 +258,7 @@ impl FileManager {
         let list_rows = pane.rows.clone();
         let empty: Option<AnyElement> = if loading {
             None
-        } else if remote && let (Some(connection), Some(message)) = (self.remote_empty_connection.clone(), self.remote_empty) {
+        } else if remote && let (Some(tab), Some(message)) = (self.remote_empty_tab.clone(), self.remote_empty) {
             Some(
                 div()
                     .flex()
@@ -273,7 +273,7 @@ impl FileManager {
                             .text_size(px(12.))
                             .aria_label(tr!("重新连接"))
                             .child(tr!("重新连接"))
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(FileManagerEvent::Reconnect(connection.clone())))),
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(FileManagerEvent::Reconnect(tab.clone())))),
                     )
                     .into_any_element(),
             )

@@ -56,7 +56,8 @@ fn closes_when_pressed_outside<E: InteractiveElement>(
 
 /// 正在原地重命名的标签：名字换成输入框。
 pub(crate) struct TabRename {
-    pub(crate) connection_id: String,
+    /// 标签 id。
+    pub(crate) id: String,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -304,7 +305,7 @@ impl Workspace {
     fn main_tabs(&self, local: bool, bar: Option<CompactBar>, cx: &mut Context<Self>) -> AnyElement {
         let hints = self.hint_visible;
         let this = cx.entity().downgrade();
-        let tabs = main_tabs_for(local, self.active.as_deref().is_some_and(|id| self.editing(id, cx)));
+        let tabs = main_tabs_for(local, self.active_editing(cx));
         let control = match bar {
             None => {
                 let options: Vec<(MainTab, Option<Icon>, SharedString)> = tabs.iter().map(|&tab| (tab, None, main_tab_label(tab).into())).collect();
@@ -322,6 +323,7 @@ impl Workspace {
                         .id(("main-tabs", index))
                         .role(Role::Tab)
                         .aria_label(label)
+                        .aria_selected(active)
                         .h_full()
                         .px(px(10.))
                         .flex()
@@ -570,11 +572,12 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(index, session)| {
-                let id = session.connection_id.clone();
+                let id = session.id.clone();
                 let active = self.active.as_deref() == Some(id.as_str());
                 let name = self.tab_name(session);
                 // 标签上只有名字；主机地址悬停时才提示（名字本身就是地址的不重复）
-                let host: SharedString = self.connection(&id).map(|c| groups::distinct_host(&name, &c.host).to_string()).unwrap_or_default().into();
+                let host: SharedString =
+                    self.connection(&session.connection_id).map(|c| groups::distinct_host(&name, &c.host).to_string()).unwrap_or_default().into();
                 let mark = match &self.tab_drop {
                     Some((target, side)) if *target == id => Some(*side),
                     _ => None,
@@ -583,7 +586,7 @@ impl Workspace {
                 let disconnected = session.view.read(cx).is_disconnected();
                 let close_label = SharedString::from(format!("{} {name}", if session.local { tr!("关闭") } else { tr!("断开") }));
                 let (click_id, close_id, drag_id, move_id, drop_name) = (id.clone(), id.clone(), id.clone(), id.clone(), name.clone());
-                let rename = self.renaming.as_ref().filter(|r| r.connection_id == id);
+                let rename = self.renaming.as_ref().filter(|r| r.id == id);
                 let label = match rename {
                     Some(rename) => self.rename_field(rename, compact, window, cx),
                     // 名字一行写全，标签跟着变宽（标签栏放不下会换到下一行）
@@ -602,6 +605,8 @@ impl Workspace {
                     .id(SharedString::from(format!("tab-{id}")))
                     .role(Role::Tab)
                     .aria_label(name.clone())
+                    // 读屏和测试（`tests/ui/axstate.swift`）看得出当前是哪个标签
+                    .aria_selected(active)
                     .relative()
                     .flex()
                     .items_center()
@@ -683,7 +688,7 @@ impl Workspace {
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener({
                         let id = id.clone();
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.menu = Some(ConnectionMenu { connection_id: id.clone(), position: event.position, on_tab: true });
+                            this.menu = Some(ConnectionMenu { id: id.clone(), position: event.position, on_tab: true });
                             cx.notify();
                         }
                     }))
@@ -695,17 +700,17 @@ impl Workspace {
                             this.select_tab(&click_id, window, cx);
                         }
                     }))
-                    .on_drag(DraggedTab { connection_id: drag_id, name: drop_name }, {
+                    .on_drag(DraggedTab { id: drag_id, name: drop_name }, {
                         let this = cx.entity().downgrade();
                         move |dragged, _, _, cx| {
-                            let id = dragged.connection_id.clone();
+                            let id = dragged.id.clone();
                             let _ = this.update(cx, |this, _| this.dragging = Some(id));
                             let name = dragged.name.clone();
                             cx.new(|_| DragPreview(name))
                         }
                     })
                     .on_drag_move::<DraggedTab>(cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        if !event.bounds.contains(&event.event.position) || event.drag(cx).connection_id == move_id {
+                        if !event.bounds.contains(&event.event.position) || event.drag(cx).id == move_id {
                             return;
                         }
                         let side = if event.event.position.x < event.bounds.center().x { Side::Before } else { Side::After };
@@ -717,7 +722,7 @@ impl Workspace {
                     }))
                     .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
                         if let Some((target, side)) = this.tab_drop.take() {
-                            this.move_tab(&dragged.connection_id, &target, side, cx);
+                            this.move_tab(&dragged.id, &target, side, cx);
                         }
                     }))
                     .into_any_element()
@@ -784,7 +789,7 @@ impl Workspace {
 
     /// 双击标签 / 右键「重命名」：名字原地换成输入框，预填当前名字并全选。非当前标签先切过去（同点击标签）。
     pub(crate) fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.renaming.as_ref().is_some_and(|r| r.connection_id == id) {
+        if self.renaming.as_ref().is_some_and(|r| r.id == id) {
             return;
         }
         // 另一个标签还在改：先按确认收掉
@@ -804,7 +809,7 @@ impl Workspace {
             InputEvent::Blur => this.finish_rename_later(input, true, window, cx),
             _ => {}
         });
-        self.renaming = Some(TabRename { connection_id: id.to_string(), input, _subscription: subscription });
+        self.renaming = Some(TabRename { id: id.to_string(), input, _subscription: subscription });
         cx.notify();
     }
 
@@ -815,7 +820,7 @@ impl Workspace {
         let Some(rename) = self.renaming.take() else { return };
         if commit {
             let value = rename.input.read(cx).value();
-            if let Some(at) = self.sessions.iter().position(|s| s.connection_id == rename.connection_id) {
+            if let Some(at) = self.sessions.iter().position(|s| s.id == rename.id) {
                 let default = self.default_tab_name(&self.sessions[at]);
                 self.sessions[at].custom_title = groups::tab_custom_title(&value, &default).map(SharedString::from);
             }

@@ -74,7 +74,7 @@ pub struct FileSession {
 }
 
 pub enum FileManagerEvent {
-    /// 断开后的空状态里点了「重新连接」（连接 id）。
+    /// 断开后的空状态里点了「重新连接」（标签 id：同一台服务器可以开几个标签，重连的是正在看的这一个）。
     Reconnect(String),
     /// 双击了服务器上的文本文件：在编辑器里打开（`edit.rs`）。
     Edit(EditRequest),
@@ -230,7 +230,8 @@ pub struct FileManager {
     /// 最近按过的一侧：焦点不在列表上时 ⌘A 全选这一侧；都没碰过时已连接选远程，否则选本地。
     active_pane: Option<PaneKind>,
     remote_empty: Option<RemoteEmpty>,
-    remote_empty_connection: Option<String>,
+    /// 断开的远程栏属于哪个标签（标签 id）：空状态里的「重新连接」重连它。
+    remote_empty_tab: Option<String>,
     active: bool,
     syncing: bool,
     /// 同步途中又要同步（切到了别的会话的文件管理、点了徽标、刷新）：(会话, 是不是点徽标)，这一次完了接着同步。只留最新的一个。
@@ -320,7 +321,7 @@ impl FileManager {
             last_selected: None,
             active_pane: None,
             remote_empty: Some(RemoteEmpty::NotConnected),
-            remote_empty_connection: None,
+            remote_empty_tab: None,
             active: false,
             syncing: false,
             sync_again: None,
@@ -401,7 +402,7 @@ impl FileManager {
         self.remote.listing_requested = None;
         self.remote.selected.clear();
         self.remote_cache.clear();
-        self.remote_empty_connection = None;
+        self.remote_empty_tab = None;
         self.remote.input.update(cx, |input, cx| input.set_disabled(session.is_none(), cx));
         match session {
             Some(session) => {
@@ -432,9 +433,9 @@ impl FileManager {
         self.new_folder = None;
     }
 
-    /// 断开 / 失效后的远程空状态；带连接 id 时显示「重新连接」。
-    pub fn show_disconnected(&mut self, connection_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.remote_empty_connection = connection_id;
+    /// 断开 / 失效后的远程空状态；带标签 id 时显示「重新连接」。
+    pub fn show_disconnected(&mut self, tab: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_empty_tab = tab;
         self.remote_empty = Some(RemoteEmpty::Disconnected);
         self.remote.request += 1;
         self.remote.files.clear();
@@ -463,7 +464,8 @@ impl FileManager {
         self.forget_opened(connection_id);
     }
 
-    /// 原地重连上了：从这个连接打开的远程文件接到新会话上（断开期间保存的改动接着传回，再双击打开的还是手上那份副本）。
+    /// 这个连接有会话连上了（原地重连上了、同一台服务器的另一个标签还连着）：从这个连接打开、会话没了的远程文件接到它上面
+    /// （断开期间保存的改动接着传回，再双击打开的还是手上那份副本）。
     pub fn session_connected(&mut self, session: &FileSession) {
         self.reattach_opened(session);
     }

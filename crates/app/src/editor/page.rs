@@ -252,11 +252,12 @@ impl EditorPage {
         .detach();
     }
 
-    /// 原地重连上了：这个连接开着的文件接到新会话上，断开时按过保存的这就存。
+    /// 这个连接有会话连上了（原地重连上了、同一台服务器的另一个标签还连着）：会话没了的文件接到它上面，断开时按过保存的这就存。
+    /// 还连着的不动：同一台服务器可以开几个标签，各是一条连接、各有各的身份（那边 sudo -i 了是 root），从哪个标签打开的就经哪个存。
     pub fn session_connected(&mut self, session: &FileSession, window: &mut Window, cx: &mut Context<Self>) {
         let mut pending = Vec::new();
         for doc in &mut self.docs {
-            if doc.connection_id == session.connection_id {
+            if doc.connection_id == session.connection_id && doc.session.is_none() {
                 doc.session = Some(session.clone());
                 if std::mem::take(&mut doc.save_on_reconnect) {
                     pending.push(doc.id);
@@ -1481,6 +1482,23 @@ mod tests {
     /// 画着的高亮（当前那个是橙底）。
     fn highlighted(editor: &Entity<EditorPage>, cx: &mut VisualTestContext) -> Vec<Range<usize>> {
         cx.update(|_, cx| editor.read(cx).shown().unwrap().highlights.get_ranges(cx))
+    }
+
+    /// 同一台服务器开着两个标签（各一条 SSH 连接）：另一个标签连上 / 重连上了，不把从这个标签打开的文件抢过去
+    /// （存的时候用打开它的那个标签的身份，那边 sudo -i 了是 root）；这个标签的会话没了，才接到另一个连着的会话上接着能存。
+    #[gpui::test]
+    fn another_tab_of_the_same_server_takes_only_orphaned_files(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with(cx, "listen 80;\n");
+        let bound = |editor: &Entity<EditorPage>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| editor.read(cx).docs[0].session.as_ref().map(|session| session.session_id.clone()))
+        };
+        let other = FileSession { session_id: "s2".into(), connection_id: "a".into(), name: "a".into() };
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.session_connected(&other, window, cx)));
+        assert_eq!(bound(&editor, cx).as_deref(), Some("s1"), "s1 还连着：不抢");
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.forget_session("s1", cx)));
+        assert_eq!(bound(&editor, cx), None);
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.session_connected(&other, window, cx)));
+        assert_eq!(bound(&editor, cx).as_deref(), Some("s2"), "s1 没了：接到 s2 上");
     }
 
     /// 编辑区的字同终端不连字：`->`、`==`、`!=` 一个字一个字（以前 JetBrains Mono 把它们连成箭头、长等号，终端里却是分开的）。

@@ -29,7 +29,7 @@ APP = os.path.join(REPO, "target", "release", "sshl")
 SOCK = "/tmp/sshl-ui-test.sock"
 SSH_HOST = os.environ.get("SSHL_UI_SSH")
 K = dict(w=13, q=12, t=17, n=45, k=40, comma=43, one=18, two=19, rbracket=30, i=34, o=31, p=35, d=2, m=46, f=3,
-         b=11, tab=48, enter=36, esc=53, space=49, z=6, c=8, s=1)
+         b=11, tab=48, enter=36, esc=53, space=49, z=6, c=8, s=1, e=14)
 # The SSH editor cases write this file on the server (through the terminal) and open it in the editor.
 EDIT_FILE = "/tmp/sshl-ui-edit.txt"
 EDIT_NAME = os.path.basename(EDIT_FILE)
@@ -521,6 +521,66 @@ def r_edit_json():
     return False
 
 
+def r_connect_again():
+    """⌘K the server that is already open: a new tab (a second connection), "<name> 2". Returns its name, or None."""
+    second = f"{SSH_HOST} 2"
+    key("k", "cmd")
+    if not state()["quick"]:
+        return None
+    dh(f"type {SSH_HOST}")
+    key("enter")
+    for _ in range(40):
+        time.sleep(0.25)
+        if second in state()["tabs"]:
+            time.sleep(1.0)
+            return second
+    return None
+
+
+def r_connect_twice():
+    """The new tab goes right after the server's own tab (a local tab opened in between stays last) and is selected.
+    Closing it asks to disconnect it alone; the first one is still connected (⌘W on it asks too: a disconnected tab
+    would just close)."""
+    if not r_connect():
+        return False, "could not connect"
+    local_tab()
+    second = r_connect_again()
+    s1 = state()
+    key("w", "cmd")
+    s2 = state()
+    key("enter", wait=1.0)
+    s3 = state()
+    key("one", "cmd", wait=0.6)
+    key("w", "cmd")
+    s4 = state()
+    key("esc")
+    return expect(second and s1["tabs"] == [SSH_HOST, second, "本机"] and s1["active"] == second
+                  and s2["prompt"] and "断开" in s2["prompt_ok"]
+                  and s3["tabs"] == [SSH_HOST, "本机"] and not s3["prompt"]
+                  and s4["prompt"] and "断开" in s4["prompt_ok"], f"{s1} / {s2} / {s3} / {s4}")
+
+
+def e_second_tab_close_original():
+    """A file changed in the editor, a second tab on the same server, then the first tab closed: no save prompt (the
+    server is still open in the other tab), the file stays open and ⌘S saves it through the other tab's connection."""
+    if not r_edit():
+        return False, "could not open the file"
+    second = r_connect_again()
+    key("one", "cmd", wait=0.6)
+    key("i", "cmd", wait=0.6)
+    key("w", "cmd", wait=0.6)
+    s1 = state()
+    key("enter", wait=1.0)
+    s2 = state()
+    key("e", "cmd", wait=0.8)
+    s3 = state()
+    key("s", "cmd", wait=1.5)
+    s4 = state()
+    return expect(second and s1["prompt"] and not s1["save_prompt"] and "断开" in s1["prompt_ok"]
+                  and s2["tabs"] == [second] and s3["unsaved"] and s4["editing"] and not s4["unsaved"] and not s4["prompt"],
+                  f"{s1} / {s2} / {s3} / {s4}")
+
+
 def e_format():
     if not r_edit_json():
         return False, "could not open the file"
@@ -688,6 +748,8 @@ CASES = [
     ("⌘F 搜索条 Tab 打字 → 不漏，Esc 关", f_find_tab),
     ("SSH 已连接 ⌘W → 断开确认，Esc 不关，↵ 关", r_ssh_cmd_w),
     ("SSH 已断开 ⌘W → 直接关（里面没有进程）", r_disconnected_cmd_w),
+    ("SSH ⌘K 已开着的再连一次 → 紧挨着开「名字 2」，⌘W 只断开它", r_connect_twice),
+    ("SSH 编辑器改过，再连一次后关掉原标签 → 不问保存，⌘S 经新标签存上", e_second_tab_close_original),
     ("SSH 编辑器改过 ⌘W → 问保存，Esc 不关，⌘D 不保存就关", e_cmd_w_unsaved),
     ("SSH 编辑器 ⌘S → 存上", e_cmd_s),
     ("SSH 编辑器 ⌘F 查找条 Tab 打字 → 不漏，Esc 关", e_find_tab),

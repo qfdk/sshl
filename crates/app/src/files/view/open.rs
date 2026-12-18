@@ -298,10 +298,10 @@ impl FileManager {
         }
     }
 
-    /// 重连上了：从这个连接打开的文件接到新会话上。
+    /// 这个连接有会话连上了：会话没了的文件接到它上面。还连着的不动（同一台服务器的几个标签各是一条连接，从哪个打开的就经哪个传回）。
     pub(super) fn reattach_opened(&mut self, session: &FileSession) {
         for file in &mut self.opened {
-            if file.connection_id == session.connection_id {
+            if file.connection_id == session.connection_id && file.session.is_none() {
                 file.session = Some(session.clone());
             }
         }
@@ -428,6 +428,25 @@ mod tests {
 
                 files.forget_connection("web");
                 assert!(files.opened.is_empty(), "关了标签：不再传回");
+            })
+        });
+    }
+
+    /// 同一台服务器开着两个标签（各一条 SSH 连接）：另一个标签连上 / 重连上了，不把从这个标签打开的副本抢过去
+    /// （传回用的是打开它的那个标签的身份，那边 sudo -i 了是 root）；这个标签的会话没了，才接到另一个连着的会话上接着传回。
+    #[gpui::test]
+    fn another_tab_of_the_same_server_takes_only_orphaned_copies(cx: &mut gpui::TestAppContext) {
+        let (files, cx) = super::super::tests::file_manager(cx);
+        let on = |id: &str| FileSession { session_id: id.into(), connection_id: "web".into(), name: "web".into() };
+        let local = PathBuf::from("/tmp/sshl-test/b.conf");
+        cx.update(|_, cx| {
+            files.update(cx, |files, _| {
+                files.opened.push(OpenedFile::new(on("a"), "/srv/b.conf".into(), local.clone(), server(1), at(10)));
+                files.session_connected(&on("b"));
+                assert!(files.opened_on(&local, "a"), "a 还连着：不抢");
+                files.forget_session("a");
+                files.session_connected(&on("b"));
+                assert!(files.opened_on(&local, "b"), "a 没了：接到 b 上");
             })
         });
     }

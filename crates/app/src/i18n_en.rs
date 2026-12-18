@@ -616,6 +616,10 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("连接已断开，现在存不了。关闭「{}」会丢掉这些修改。", "The connection is down, so nothing can be saved now. Closing “{}” will discard these changes."),
     ("退出之前要保存吗？不保存的话，这些修改会丢掉。", "Save before quitting? If you don't, your changes will be lost."),
     ("有的连接已断开，现在存不了。退出会丢掉这些修改。", "Some connections are down, so these files can't be saved now. Quitting will discard the changes."),
+    ("其他 {} 个标签会关闭，连着的会话会断开。", "The other {0} {0?tab|tabs} will be closed and connected sessions disconnected."),
+    ("这个连接开着的 {} 个标签都会关闭。", "All {} open tabs of this connection will be closed."),
+    ("关闭之前要保存吗？不保存的话，这些修改会丢掉。", "Save before closing? If you don't, your changes will be lost."),
+    ("有的连接已断开，现在存不了。关闭会丢掉这些修改。", "Some connections are down, so these files can't be saved now. Closing will discard the changes."),
     // editor/page.rs
     ("「{}」在服务器上不见了", "“{}” is gone from the server"),
     ("「{}」还没保存", "“{}” has unsaved changes"),

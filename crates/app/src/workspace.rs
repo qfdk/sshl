@@ -79,17 +79,22 @@ pub(crate) fn main_tabs_for(local: bool, editing: bool) -> &'static [MainTab] {
 }
 
 pub struct Session {
-    /// 保存的连接 id；本机终端是 `local:<n>`。
+    /// 标签 id：本机终端 `local:<n>`，远程 `ssh:<n>`。同一个连接可以开几个标签（每次连接都开一个新的），各是一条 SSH 连接：
+    /// 各自的 shell、文件管理身份（sudo -i 之后是 root），一个掉线、重连、刷屏不拖累别的。
+    pub id: String,
+    /// 保存的连接 id；本机终端同标签 id。
     pub connection_id: String,
-    /// 会话建立时的名称（连接被删后标签仍用它）。本机标签不用它，名字按 `local_number` 在显示时取。
+    /// 会话建立时的名称（连接被删后标签仍用它）。本机标签不用它，名字按 `number` 在显示时取。
     pub name: SharedString,
     /// 标签的自定义名字（双击标签 / 右键「重命名」）；None 用默认名字。只跟着这个打开的标签，不存库、重启不留。
     pub custom_title: Option<SharedString>,
     pub view: Entity<TerminalView>,
     /// 本机终端（没有文件管理、填充密码；系统页看的是这台 Mac）。
     pub local: bool,
-    /// 本机标签的序号（「本机」「本机 2」…）；远程会话是 0。
-    pub local_number: usize,
+    /// 第几个：本机标签在本机标签之间数（「本机」「本机 2」…），远程标签在同一个连接的标签之间数（「web」「web 2」…）。
+    pub number: usize,
+    /// 上次切到它的先后（越大越近）：一个标签关了、掉线了，从它打开的文件接到这个连接最近看过的那个标签上。
+    used: u64,
     _subscription: Subscription,
     /// 顶栏的标签画了终端断没断开、在不在问密码（`tab_state`），顶栏是缓存的：这两样变了通知工作区。
     _tab_state: Subscription,
@@ -140,12 +145,14 @@ pub struct DraggedConnection {
 /// 拖动中的会话标签。
 #[derive(Clone)]
 pub struct DraggedTab {
-    pub connection_id: String,
+    /// 标签 id。
+    pub id: String,
     pub name: SharedString,
 }
 
 pub struct ConnectionMenu {
-    pub connection_id: String,
+    /// 标签菜单是标签 id，侧栏菜单是连接 id。
+    pub id: String,
     pub position: Point<Pixels>,
     /// 在标签上点的右键（菜单是标签那一套），否则是侧栏连接项。
     pub on_tab: bool,
@@ -163,7 +170,7 @@ pub struct Workspace {
     pub(crate) group_order: Vec<String>,
     /// 已打开的会话，按标签顺序（拖动会重排）。
     pub(crate) sessions: Vec<Session>,
-    /// 当前会话（按保存的连接 id；一个连接只开一个会话）。
+    /// 当前标签（标签 id）。
     pub(crate) active: Option<String>,
     pending: Option<Pending>,
     pub(crate) main_tab: MainTab,
@@ -172,7 +179,7 @@ pub struct Workspace {
     terminal_area: Option<Bounds<Pixels>>,
     pub(crate) menu: Option<ConnectionMenu>,
     pub(crate) drop_target: Option<DropTarget>,
-    /// 正在拖动的连接 / 标签（连接 id），拖动中半透明。
+    /// 正在拖动的连接 / 标签（连接 id / 标签 id），拖动中半透明。
     pub(crate) dragging: Option<String>,
     pub(crate) tab_drop: Option<(String, Side)>,
     /// 正在原地重命名的标签（`topbar.rs`）。
@@ -186,7 +193,7 @@ pub struct Workspace {
     fill_feedback_task: Option<Task<()>>,
     /// 终端界面右下角显示的传输进度（0–100，说明，是否还在传）。
     transfer_shown: Option<(u32, String, bool)>,
-    /// 后台探活中的会话：会话 id → 连接 id。用户在探活期间主动断开会移除它，借此区分「连接失效该重连」和「用户自己断开」。
+    /// 后台探活中的会话：会话 id → 标签 id。用户在探活期间主动断开会移除它，借此区分「连接失效该重连」和「用户自己断开」。
     revalidating: HashMap<String, String>,
     connection_dialog: Option<Entity<ConnectionDialog>>,
     import_dialog: Option<Entity<ImportDialog>>,
@@ -207,10 +214,12 @@ pub struct Workspace {
     /// 快速连接（⌘K）开着。
     quick_open: bool,
     pub(crate) focus: FocusHandle,
-    /// 当前会话的往返延迟（连接 id，None = 超时）；切会话时清掉，量到再显示。
+    /// 当前会话的往返延迟（标签 id，None = 超时）；切会话时清掉，量到再显示。
     pub(crate) latency: Option<(String, Option<std::time::Duration>)>,
-    /// 下一个本机标签的编号（标签 id 用，不显示）。
-    next_local: u64,
+    /// 下一个标签的编号（标签 id 用，不显示）。
+    next_tab: u64,
+    /// 切过几次标签：给 `Session::used` 记先后。
+    last_use: u64,
     /// 退出的确认框正开着：按住 ⌘Q 会连发，后面几次不能再叠一个框，更不能当成确认。
     quit_asking: bool,
     /// 红绿灯现在的位置（`traffic_light_position`）：紧凑标题栏开关、侧栏收起展开时跟着挪，没变不重设。
@@ -272,14 +281,19 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&file_manager, window, |this, _, event: &FileManagerEvent, window, cx| match event {
-                FileManagerEvent::Reconnect(connection_id) => this.connect_to_saved(connection_id, window, cx),
+                // 断开的远程栏里点了「重新连接」：重连的是正在看的这个标签（同一台服务器可能开着几个）
+                FileManagerEvent::Reconnect(id) => {
+                    if this.pending.is_none() {
+                        this.resume_tab(id, window, cx);
+                    }
+                }
                 FileManagerEvent::Edit(request) => this.editor.update(cx, |editor, cx| editor.open(request.clone(), window, cx)),
             }),
             cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| match event {
                 EditorEvent::Changed => this.editor_changed(window, cx),
                 // 双击打开的文件读好了（或者本来就开着）：还停在那个标签上就切到编辑器页
                 EditorEvent::Show(connection_id) => {
-                    if this.active.as_deref() == Some(connection_id.as_str()) {
+                    if this.active_connection() == Some(connection_id.as_str()) {
                         this.set_main_tab(MainTab::Editor, window, cx);
                         this.editor.update(cx, |editor, cx| editor.focus_current(window, cx));
                     }
@@ -354,7 +368,8 @@ impl Workspace {
             quick_open: false,
             focus: cx.focus_handle(),
             latency: None,
-            next_local: 1,
+            next_tab: 1,
+            last_use: 0,
             traffic_lights: traffic_light_position(settings::get(cx).compact_bar()),
             sidebar_part,
             top_bar_part,
@@ -395,24 +410,56 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn session(&self, connection_id: &str) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.connection_id == connection_id)
+    /// 按标签 id 找。
+    pub(crate) fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
     }
 
     pub(crate) fn active_session(&self) -> Option<&Session> {
         self.active.as_deref().and_then(|id| self.session(id))
     }
 
+    /// 当前标签的连接 id（本机标签是它自己的标签 id）。
+    pub(crate) fn active_connection(&self) -> Option<&str> {
+        self.active_session().map(|s| s.connection_id.as_str())
+    }
+
+    /// 这个连接开着的标签，按标签栏的顺序。
+    pub(crate) fn tabs_of<'a>(&'a self, connection_id: &'a str) -> impl Iterator<Item = &'a Session> + 'a {
+        self.sessions.iter().filter(move |s| s.connection_id == connection_id)
+    }
+
+    /// 这个连接开着标签（侧栏的绿点、编辑 / 删除置灰）。
+    pub(crate) fn has_tab(&self, connection_id: &str) -> bool {
+        self.tabs_of(connection_id).next().is_some()
+    }
+
+    /// 新标签的 id：`local:<n>` / `ssh:<n>`（编号不显示，关了的不再用）。
+    fn next_tab_id(&mut self, kind: &str) -> String {
+        let id = format!("{kind}:{}", self.next_tab);
+        self.next_tab += 1;
+        id
+    }
+
+    /// 放进标签栏：`after` 那个标签右边，没有（或已经关了）放最后。
+    fn insert_tab(&mut self, session: Session, after: Option<&str>) {
+        let ids: Vec<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        let at = groups::insert_at(&ids, after.as_ref());
+        self.sessions.insert(at, session);
+    }
+
     pub(crate) fn connection(&self, id: &str) -> Option<&StoredConnection> {
         self.connections.iter().find(|c| c.id == id)
     }
 
-    /// 标签的默认名字：保存的连接名（连接被删了用会话建立时的名字；本机标签是「本机」「本机 2」…）。
+    /// 标签的默认名字：保存的连接名（连接被删了用会话建立时的名字），同一个连接的第二个标签起带序号（「web 2」）；
+    /// 本机标签是「本机」「本机 2」…。
     pub(crate) fn default_tab_name(&self, session: &Session) -> SharedString {
         if session.local {
-            return groups::local_tab_name(session.local_number).into();
+            return groups::local_tab_name(session.number).into();
         }
-        self.connection(&session.connection_id).map(|c| SharedString::from(c.name.clone())).unwrap_or_else(|| session.name.clone())
+        let name = self.connection(&session.connection_id).map_or(session.name.as_ref(), |c| c.name.as_str());
+        groups::numbered_tab_name(name, session.number).into()
     }
 
     /// 标签上显示的名字：改过名的用自定义名，否则默认名字。确认框里说「断开 / 关闭『某某』」也用它。
@@ -423,25 +470,28 @@ impl Workspace {
 
     // ---------- 连接 ----------
 
-    /// 侧栏双击 / 标签点击 / 右键「连接」：已开着就切过去（后台探活，失效自动重连），否则新连。
-    pub(crate) fn connect_to_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 侧栏双击 / ⌘K / 右键「连接」：每次都开一个新标签，是一条新的 SSH 连接（用户 2026-12-18：「只要是新的连接都要给我建一个新标签」，
+    /// GitHub issue #2）。这台服务器已经开着的话放在它的标签后面，第二个起名字带序号（「web 2」）。回到开着的标签点标签栏。
+    pub(crate) fn connect_to_saved(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
         }
-        if let Some(session) = self.session(id) {
-            if session.view.read(cx).is_disconnected() {
-                self.reconnect_in_place(id, window, cx);
-            } else {
-                self.switch_to(id, window, cx);
-            }
-            return;
-        }
-        self.prepare_saved(id, window, cx, |this, conn, details, window, cx| {
-            if this.pending.is_some() || this.session(&conn.id).is_some() {
+        self.prepare_saved(connection_id, window, cx, |this, conn, details, window, cx| {
+            // 问密码的工夫又点了一次：只连一个
+            if this.pending.is_some() {
                 return;
             }
             this.start_connect(conn.id.clone(), conn.name.clone().into(), details, None, window, cx);
         });
+    }
+
+    /// 回到一个开着的标签：断开的原地重连，连着的乐观切换（后台探活，失效自动重连）。
+    fn resume_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session(id).is_some_and(|s| s.view.read(cx).is_disconnected()) {
+            self.reconnect_in_place(id, window, cx);
+        } else {
+            self.switch_to(id, window, cx);
+        }
     }
 
     /// 断开的标签里原地重连：屏幕内容留着，新连接接在下面。
@@ -449,8 +499,10 @@ impl Workspace {
         if self.active.as_deref() != Some(id) {
             self.activate(id, window, cx);
         }
-        self.prepare_saved(id, window, cx, |this, conn, details, window, cx| {
-            if let Some(view) = this.session(&conn.id).map(|s| s.view.clone()) {
+        let Some(connection_id) = self.session(id).map(|s| s.connection_id.clone()) else { return };
+        let id = id.to_string();
+        self.prepare_saved(&connection_id, window, cx, move |this, _, details, window, cx| {
+            if let Some(view) = this.session(&id).map(|s| s.view.clone()) {
                 view.update(cx, |view, cx| view.reconnect(details, window, cx));
             }
         });
@@ -459,11 +511,12 @@ impl Workspace {
     /// 标签右键「重新连接」：还连着的先在后端断开旧会话（终端的 reconnect 只换 shell 通道，不关旧连接），
     /// 再原地重连，屏幕内容和回滚历史留着。
     pub(crate) fn reconnect_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else { return };
         // 连接被删了就没有参数可重连，别先把旧会话断掉
-        if self.connection(id).is_none() {
+        if self.connection(&session.connection_id).is_none() {
             return;
         }
-        let old = self.session(id).and_then(|s| s.view.read(cx).session_id().map(str::to_string));
+        let old = session.view.read(cx).session_id().map(str::to_string);
         let Some(old) = old else { return self.reconnect_in_place(id, window, cx) };
         self.revalidating.remove(&old);
         // 断开、重连都等它的磁盘扫描停下以后（服务器上的 du 要经旧会话杀掉；重连换终端通道时旧连接跟着断）
@@ -544,36 +597,31 @@ impl Workspace {
             prompts::alert_later(window, cx, Options::new(tr!("打开本机终端失败")).message(error));
             return;
         }
-        let id = format!("local:{}", self.next_local);
-        self.next_local += 1;
-        let numbers: Vec<usize> = self.sessions.iter().filter(|s| s.local).map(|s| s.local_number).collect();
+        let id = self.next_tab_id("local");
+        let numbers: Vec<usize> = self.sessions.iter().filter(|s| s.local).map(|s| s.number).collect();
         let subscription = cx.subscribe_in(&view, window, Self::terminal_event);
         let tab_state = cached_part::notify_when_changed(&view, tab_state, cx);
-        self.sessions.push(Session {
+        let session = Session {
+            id: id.clone(),
             connection_id: id.clone(),
             name: SharedString::default(),
             custom_title: None,
             view,
             local: true,
-            local_number: groups::local_tab_number(&numbers),
+            number: groups::tab_number(&numbers),
+            used: 0,
             _subscription: subscription,
             _tab_state: tab_state,
-        });
+        };
+        self.sessions.push(session);
         self.activate(&id, window, cx);
     }
 
-    /// 切到一个已打开的标签：点标签、⌘1 … ⌘9、⌘⇧] / ⌘⇧[ 都走这里。
-    /// 走 connect_to_saved 而不是直接切：会话已失效时它会接着重连，和侧栏双击一致；
+    /// 切到一个已打开的标签：点标签、⌘1 … ⌘9、⌘⇧] / ⌘⇧[ 都走这里。连着的乐观切换、后台探活，会话已失效时接着原地重连；
     /// 已断开的标签只切过去看（终端里提示按 Enter 重连），不自动重连。
     pub(crate) fn select_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.as_deref() == Some(id) {
-            return;
-        }
-        let Some(session) = self.session(id) else { return };
-        if session.view.read(cx).is_disconnected() {
-            self.activate(id, window, cx);
-        } else {
-            self.connect_to_saved(id, window, cx);
+        if self.active.as_deref() != Some(id) {
+            self.switch_to(id, window, cx);
         }
     }
 
@@ -582,7 +630,7 @@ impl Workspace {
         if !self.dismiss_panels_for_shortcut(cx) {
             return;
         }
-        let ids: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).collect();
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
         if let Some(next) = groups::cycle_tab(&ids, self.active.as_ref(), step) {
             self.select_tab(&next, window, cx);
         }
@@ -596,7 +644,7 @@ impl Workspace {
         if !self.dismiss_panels_for_shortcut(cx) {
             return;
         }
-        let ids: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).collect();
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
         if let Some(id) = groups::nth_tab(&ids, action.0) {
             self.select_tab(&id, window, cx);
         }
@@ -606,22 +654,62 @@ impl Workspace {
 
     /// 标签右键「关闭其他标签」：一次确认，断开除它以外的所有会话，停在它上面。
     pub(crate) fn close_other_tabs(&mut self, keep: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let others: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).filter(|id| id != keep).collect();
+        let others: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).filter(|id| id != keep).collect();
         if others.is_empty() {
             return;
         }
-        let message = tr!("确定要关闭其他 {} 个标签吗？连着的会话会断开。", others.len());
-        let answer = prompts::confirm(window, cx, Options::new(tr!("关闭其他标签")).message(message).confirm(tr!("关闭")));
-        let keep = keep.to_string();
+        let confirm = Options::new(tr!("关闭其他标签"))
+            .message(tr!("确定要关闭其他 {} 个标签吗？连着的会话会断开。", others.len()))
+            .confirm(tr!("关闭"));
+        let consequence = tr!("其他 {} 个标签会关闭，连着的会话会断开。", others.len());
+        self.close_tabs(others, confirm, consequence, Some(keep.to_string()), window, cx);
+    }
+
+    /// 侧栏右键「断开连接」：这个连接开着的标签都关掉。只开着一个时同关这个标签；开着几个时一次确认。
+    pub(crate) fn disconnect_connection(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.tabs_of(connection_id).map(|s| s.id.clone()).collect();
+        match ids.as_slice() {
+            [] => {}
+            [id] => self.disconnect(id, window, cx),
+            _ => {
+                let name = self.connection(connection_id).map(|c| c.name.clone()).unwrap_or_default();
+                let consequence = tr!("这个连接开着的 {} 个标签都会关闭。", ids.len());
+                let confirm = Options::new(tr!("断开连接"))
+                    .message(format!("{}\n{}", tr!("确定要断开「{}」吗？", name), consequence))
+                    .confirm(tr!("断开"));
+                self.close_tabs(ids, confirm, consequence, None, window, cx);
+            }
+        }
+    }
+
+    /// 一次关掉几个标签（「关闭其他标签」、侧栏断开开着几个标签的连接），关完切到 `keep`。先确认（`confirm`）；关完哪个连接
+    /// 一个标签都不剩、编辑器里还有它改过没保存的文件时，换成问要不要保存（以前不问，改过的直接丢了）：`consequence` 说关掉的是什么，
+    /// 文件所在的连接断开了、存不了时按钮同 `confirm` 的。
+    fn close_tabs(&mut self, ids: Vec<String>, confirm: Options, consequence: String, keep: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs: Vec<(String, String)> = self.sessions.iter().map(|s| (s.id.clone(), s.connection_id.clone())).collect();
+        let unsaved: Vec<u64> = groups::connections_left_without_tabs(&tabs, &ids)
+            .iter()
+            .flat_map(|connection| self.editor.read(cx).unsaved(Some(connection)))
+            .collect();
+        let answer = if unsaved.is_empty() {
+            let answer = prompts::confirm(window, cx, confirm);
+            cx.spawn(async move |_, _| answer.await.unwrap_or(false))
+        } else {
+            let ask = format!("{}\n{}", tr!("关闭之前要保存吗？不保存的话，这些修改会丢掉。"), consequence);
+            let lost = format!("{}\n{}", tr!("有的连接已断开，现在存不了。关闭会丢掉这些修改。"), consequence);
+            self.ask_to_save(unsaved, ask, lost, confirm.confirm_label, window, cx)
+        };
         cx.spawn_in(window, async move |this, cx| {
-            if !answer.await.unwrap_or(false) {
+            if !answer.await {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                for id in &others {
+                for id in &ids {
                     this.disconnect_now(id, window, cx);
                 }
-                this.switch_to(&keep, window, cx);
+                if let Some(keep) = keep {
+                    this.switch_to(&keep, window, cx);
+                }
             });
         })
         .detach();
@@ -724,18 +812,25 @@ impl Workspace {
                 }
                 let subscription = cx.subscribe_in(&pending.view, window, Self::terminal_event);
                 let tab_state = cached_part::notify_when_changed(&pending.view, tab_state, cx);
-                self.sessions.push(Session {
-                    connection_id: pending.connection_id.clone(),
+                let id = self.next_tab_id("ssh");
+                // 这台服务器已经开着标签：新的放在它们后面，名字带序号（「web 2」）
+                let after = self.tabs_of(&pending.connection_id).last().map(|s| s.id.clone());
+                let numbers: Vec<usize> = self.tabs_of(&pending.connection_id).map(|s| s.number).collect();
+                let session = Session {
+                    id: id.clone(),
+                    connection_id: pending.connection_id,
                     name: pending.name,
                     custom_title: None,
                     view: pending.view,
                     local: false,
-                    local_number: 0,
+                    number: groups::tab_number(&numbers),
+                    used: 0,
                     _subscription: subscription,
                     _tab_state: tab_state,
-                });
-                self.activate(&pending.connection_id, window, cx);
-                self.detect_os(&pending.connection_id, cx);
+                };
+                self.insert_tab(session, after.as_deref());
+                self.activate(&id, window, cx);
+                self.detect_os(&id, cx);
             }
             TerminalEvent::Failed(error) if is_pending => {
                 self.reopen_new_connection(window, cx);
@@ -749,43 +844,43 @@ impl Workspace {
             // 已有标签原地重连失败（没信任主机也算；旧会话在开始重连时已经忘掉了，见 `SessionEnded`）：标签是灰点，
             // 当前标签的话文件管理显示已断开（带「重新连接」），系统页清掉机器——重连途中切回这个标签时它们只是空着
             TerminalEvent::Failed(_) | TerminalEvent::Declined => {
-                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    if self.active.as_deref() == Some(connection_id.as_str()) {
-                        self.show_disconnected(&connection_id, window, cx);
+                if let Some(id) = self.tab_of(view) {
+                    if self.active.as_deref() == Some(id.as_str()) {
+                        self.show_disconnected(&id, window, cx);
                     }
                     cx.notify();
                 }
             }
             // 本机 shell 退出（exit、^D）：标签直接关掉，同 Ghostty / Terminal
             TerminalEvent::Closed => {
-                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    self.disconnect_now(&connection_id, window, cx);
+                if let Some(id) = self.tab_of(view) {
+                    self.disconnect_now(&id, window, cx);
                 }
             }
             // 远端关了（exit、掉线）、原地重连换掉了旧会话：标签和屏幕留着，终端里提示按回车重连；文件管理、系统页忘掉旧会话
             TerminalEvent::SessionEnded(session_id) => {
-                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    self.session_ended(&connection_id, session_id, window, cx);
+                if let Some(id) = self.tab_of(view) {
+                    self.session_ended(&id, session_id, window, cx);
                 }
             }
             TerminalEvent::ReconnectRequested => {
-                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    self.reconnect_in_place(&connection_id, window, cx);
+                if let Some(id) = self.tab_of(view) {
+                    self.reconnect_in_place(&id, window, cx);
                 }
             }
             // 原地重连成功：当前标签的话，文件管理和延迟换到新会话
             TerminalEvent::Connected => {
-                if let Some(connection_id) = self.sessions.iter().find(|s| &s.view == view).map(|s| s.connection_id.clone()) {
-                    // 断开前从这个连接打开的远程文件接到新会话上：断开期间保存的改动这就传回去（不在看这个标签也一样）
-                    if let Some(session) = self.file_session(&connection_id, cx) {
+                if let Some(id) = self.tab_of(view) {
+                    // 断开前从这个连接打开、会话没了的远程文件接到新会话上：断开期间保存的改动这就传回去（不在看这个标签也一样）
+                    if let Some(session) = self.file_session(&id, cx) {
                         self.file_manager.update(cx, |files, _| files.session_connected(&session));
                         // 编辑器里开着的文件也接上：断开时按过的保存这就存
                         self.editor.update(cx, |editor, cx| editor.session_connected(&session, window, cx));
                     }
-                    if self.active.as_deref() == Some(connection_id.as_str()) {
-                        self.activate(&connection_id, window, cx);
+                    if self.active.as_deref() == Some(id.as_str()) {
+                        self.activate(&id, window, cx);
                     }
-                    self.detect_os(&connection_id, cx);
+                    self.detect_os(&id, cx);
                 }
                 cx.notify();
             }
@@ -798,15 +893,21 @@ impl Workspace {
         }
     }
 
+    /// 这个终端是哪个标签的。
+    fn tab_of(&self, view: &Entity<TerminalView>) -> Option<String> {
+        self.sessions.iter().find(|s| &s.view == view).map(|s| s.id.clone())
+    }
+
     /// 连上之后在后台认一下服务器是什么系统，侧栏的图标换成它的标志（Ubuntu、Debian…）。每次连上都认（重装过系统也跟得上），
     /// 和记着的一样就不写库；认不出（命令没跑成）就留着原来的。
-    fn detect_os(&mut self, connection_id: &str, cx: &mut Context<Self>) {
-        let Some(session_id) = self.session(connection_id).and_then(|s| s.view.read(cx).session_id().map(str::to_string)) else { return };
-        if self.connection(connection_id).is_none() {
+    fn detect_os(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else { return };
+        let Some(session_id) = session.view.read(cx).session_id().map(str::to_string) else { return };
+        let connection_id = session.connection_id.clone();
+        if self.connection(&connection_id).is_none() {
             return;
         }
         let detected = backend::spawn(async move { server_info::os(&backend::get().state, &Machine::Remote(session_id)).await });
-        let connection_id = connection_id.to_string();
         cx.spawn(async move |this, cx| {
             let os = match detected.await {
                 Some(Ok(Some(os))) => os,
@@ -829,17 +930,15 @@ impl Workspace {
 
     /// 量一次当前会话的往返延迟（标签栏右侧显示）。
     fn measure_latency(&mut self, cx: &mut Context<Self>) {
-        let Some((connection_id, session_id)) =
-            self.active_session().and_then(|s| Some((s.connection_id.clone(), s.view.read(cx).session_id()?.to_string())))
-        else {
+        let Some((id, session_id)) = self.active_session().and_then(|s| Some((s.id.clone(), s.view.read(cx).session_id()?.to_string()))) else {
             return;
         };
         let rtt = backend::spawn(async move { ssh::latency(&backend::get().state, &session_id).await });
         cx.spawn(async move |this, cx| {
             let rtt = rtt.await.flatten();
             let _ = this.update(cx, |this, cx| {
-                if this.active.as_deref() == Some(connection_id.as_str()) {
-                    this.latency = Some((connection_id, rtt));
+                if this.active.as_deref() == Some(id.as_str()) {
+                    this.latency = Some((id, rtt));
                     cx.notify();
                 }
             });
@@ -847,39 +946,46 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn activate(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.as_deref() != Some(connection_id) {
+    pub(crate) fn activate(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(id) {
             self.latency = None;
         }
-        self.active = Some(connection_id.to_string());
+        self.active = Some(id.to_string());
+        self.last_use += 1;
+        let used = self.last_use;
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            session.used = used;
+        }
         self.measure_latency(cx);
         self.fill_menu = None;
         self.top_panel = None;
         let files_dialog = self.file_manager.read(cx).dialog_open();
-        let file_session = self.file_session(connection_id, cx);
-        let disconnected = self.session(connection_id).is_some_and(|s| s.view.read(cx).is_disconnected());
-        let local = self.session(connection_id).is_some_and(|s| s.local);
-        self.editor.update(cx, |editor, cx| editor.set_connection(Some(connection_id.to_string()), cx));
+        let file_session = self.file_session(id, cx);
+        let disconnected = self.session(id).is_some_and(|s| s.view.read(cx).is_disconnected());
+        let local = self.session(id).is_some_and(|s| s.local);
+        let connection_id = self.session(id).map_or_else(|| id.to_string(), |s| s.connection_id.clone());
+        // 编辑器按连接分：同一台服务器的几个标签看到的是同一批文件
+        self.editor.update(cx, |editor, cx| editor.set_connection(Some(connection_id.clone()), cx));
         // 本机标签没有文件管理、没在编辑文件的标签没有编辑器：停在那一页时切回终端（停在系统页的接着看这台机器）
-        if !main_tabs_for(local, self.editing(connection_id, cx)).contains(&self.main_tab) {
+        if !main_tabs_for(local, self.editing(&connection_id, cx)).contains(&self.main_tab) {
             self.main_tab = MainTab::Terminal;
             self.file_manager.update(cx, |files, cx| files.set_active(false, window, cx));
             self.system_panel.update(cx, |panel, cx| panel.set_active(false, cx));
         }
-        let id = connection_id.to_string();
+        let tab = id.to_string();
         let machine = if local { Some(Machine::Local) } else { file_session.as_ref().map(|s| Machine::Remote(s.session_id.clone())) };
         // 系统页把登录用户的进程标出来：本机是 SSHL 自己的用户，远程是连接里的用户名
-        let me = if local { std::env::var("USER").ok() } else { self.connection(connection_id).map(|c| c.username.clone()) };
+        let me = if local { std::env::var("USER").ok() } else { self.connection(&connection_id).map(|c| c.username.clone()) };
         self.system_panel.update(cx, |panel, cx| panel.set_machine(machine, me, cx));
         self.file_manager.update(cx, |files, cx| {
             files.set_session(file_session, window, cx);
             if disconnected {
-                files.show_disconnected(Some(id), window, cx);
+                files.show_disconnected(Some(tab), window, cx);
             }
         });
         if self.main_tab == MainTab::Terminal
             && !self.dialog_holds_focus(cx)
-            && let Some(session) = self.session(connection_id) {
+            && let Some(session) = self.session(id) {
                 let focus = session.view.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             } else if self.main_tab == MainTab::Editor && !self.dialog_holds_focus(cx) {
@@ -896,9 +1002,14 @@ impl Workspace {
         self.editor.read(cx).has_docs(connection_id)
     }
 
+    /// 当前标签的连接在编辑器里开着文件。
+    pub(crate) fn active_editing(&self, cx: &App) -> bool {
+        self.active_connection().is_some_and(|connection_id| self.editing(connection_id, cx))
+    }
+
     /// 编辑器里开的文件多了、少了：顶栏跟着变；当前标签的最后一个关了，停在编辑器页的回文件管理。
     fn editor_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.main_tab == MainTab::Editor && !self.active.as_deref().is_some_and(|id| self.editing(id, cx)) {
+        if self.main_tab == MainTab::Editor && !self.active_editing(cx) {
             if self.active.is_some() {
                 self.set_main_tab(MainTab::Files, window, cx);
             } else {
@@ -909,40 +1020,41 @@ impl Workspace {
     }
 
     /// 文件管理用的会话：连着的远程标签才有。
-    fn file_session(&self, connection_id: &str, cx: &App) -> Option<FileSession> {
-        let session = self.session(connection_id)?;
+    fn file_session(&self, id: &str, cx: &App) -> Option<FileSession> {
+        let session = self.session(id)?;
         let session_id = session.view.read(cx).session_id()?.to_string();
         Some(FileSession { session_id, connection_id: session.connection_id.clone(), name: session.name.clone() })
     }
 
-    /// 切到已开的会话：乐观切换，探活放到后台（不挡在每次切换前面），失效且用户仍停在该会话上时自动重连。
-    fn switch_to(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session_id) = self.session(connection_id).and_then(|s| s.view.read(cx).session_id().map(str::to_string)) else {
+    /// 切到已开的标签：乐观切换，探活放到后台（不挡在每次切换前面），失效且用户仍停在该标签上时自动重连。
+    /// 本机标签、断开的标签只切过去。
+    fn switch_to(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.session(id).and_then(|s| s.view.read(cx).session_id().map(str::to_string)) else {
             // 断开的标签：切过去看（终端里有「按 Enter 重新连接」），不自动重连
-            if self.session(connection_id).is_some() && self.active.as_deref() != Some(connection_id) {
-                self.activate(connection_id, window, cx);
+            if self.session(id).is_some() && self.active.as_deref() != Some(id) {
+                self.activate(id, window, cx);
             }
             return;
         };
-        if self.active.as_deref() != Some(connection_id) {
-            self.activate(connection_id, window, cx);
+        if self.active.as_deref() != Some(id) {
+            self.activate(id, window, cx);
         }
         if self.revalidating.contains_key(&session_id) {
             return;
         }
-        self.revalidating.insert(session_id.clone(), connection_id.to_string());
+        self.revalidating.insert(session_id.clone(), id.to_string());
         let probe_id = session_id.clone();
         let probe = backend::spawn(async move { ssh::validate(&backend::get().state, &probe_id).await });
         cx.spawn_in(window, async move |this, cx| {
             let alive = probe.await.unwrap_or(false);
             let _ = this.update_in(cx, |this, window, cx| {
-                let Some(connection_id) = this.revalidating.remove(&session_id) else { return };
+                let Some(id) = this.revalidating.remove(&session_id) else { return };
                 if alive {
                     return;
                 }
                 // 后端探活失败时已关闭该会话；用户还停在这个标签上就原地重连（屏幕内容留着）
-                if this.active.as_deref() == Some(connection_id.as_str()) && this.session(&connection_id).is_some() {
-                    this.reconnect_in_place(&connection_id, window, cx);
+                if this.active.as_deref() == Some(id.as_str()) && this.session(&id).is_some() {
+                    this.reconnect_in_place(&id, window, cx);
                 }
                 cx.notify();
             });
@@ -950,18 +1062,21 @@ impl Workspace {
         .detach();
     }
 
-    /// 所有断开入口（标签 ×、侧栏、右键菜单、顶栏按钮、⌘W）都走这里，统一先确认。
-    pub(crate) fn disconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session(connection_id) else { return };
-        // 编辑器里有这个连接改过没保存的文件：先问要不要存（这个框同时确认了关标签）
-        let unsaved = self.editor.read(cx).unsaved(Some(connection_id));
-        if !unsaved.is_empty() {
-            return self.close_with_unsaved(connection_id.to_string(), unsaved, window, cx);
+    /// 关一个标签的入口（标签 ×、标签右键「关闭」、⌘W，侧栏「断开连接」只开着一个标签时）都走这里，统一先确认。
+    pub(crate) fn disconnect(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else { return };
+        // 这个连接的最后一个标签，编辑器里又有它改过没保存的文件：先问要不要存（这个框同时确认了关标签）。
+        // 同一台服务器还开着别的标签时文件留着（接到那边的会话上），不用问
+        if self.tabs_of(&session.connection_id).count() == 1 {
+            let unsaved = self.editor.read(cx).unsaved(Some(&session.connection_id));
+            if !unsaved.is_empty() {
+                return self.close_with_unsaved(id.to_string(), unsaved, window, cx);
+            }
         }
         // 本机标签一律先问（用户：「只要是关闭标签都要有一个确认框」）：关了就回不来，shell 的目录、环境、历史都没了。
         // 有程序在跑（vim、ssh、dev server）时说清会结束它
         if session.local {
-            let connection_id = connection_id.to_string();
+            let id = id.to_string();
             let message = match session.view.read(cx).local_busy() {
                 Some(program) => tr!("「{}」还在运行，关闭标签会结束它。", program),
                 None => tr!("关闭标签会结束这个终端。").to_string(),
@@ -969,7 +1084,7 @@ impl Workspace {
             let answer = prompts::confirm(window, cx, Options::new(tr!("关闭「{}」", self.tab_name(session))).message(message).confirm(tr!("关闭")));
             cx.spawn_in(window, async move |this, cx| {
                 if answer.await.unwrap_or(false) {
-                    let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
+                    let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&id, window, cx));
                 }
             })
             .detach();
@@ -977,12 +1092,12 @@ impl Workspace {
         }
         // 已经断开的标签：关掉就是了，不用确认
         if session.view.read(cx).is_disconnected() {
-            let connection_id = connection_id.to_string();
-            return self.disconnect_now(&connection_id, window, cx);
+            let id = id.to_string();
+            return self.disconnect_now(&id, window, cx);
         }
         let name = self.tab_name(session);
         let name = if name.is_empty() { SharedString::from(tr!("这个会话")) } else { name };
-        let on_files = self.main_tab == MainTab::Files && self.active.as_deref() == Some(connection_id);
+        let on_files = self.main_tab == MainTab::Files && self.active.as_deref() == Some(id);
         let transferring = self.file_manager.read(cx).active_transfers() > 0;
         let consequence = if transferring {
             tr!("正在进行的文件传输会中断。")
@@ -997,63 +1112,58 @@ impl Workspace {
             .collect::<Vec<_>>()
             .join("\n");
         let answer = prompts::confirm(window, cx, Options::new(tr!("断开连接")).message(message).confirm(tr!("断开")));
-        let connection_id = connection_id.to_string();
+        let id = id.to_string();
         cx.spawn_in(window, async move |this, cx| {
             if !answer.await.unwrap_or(false) {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&id, window, cx));
         })
         .detach();
     }
 
-    /// 关一个编辑器里还有没保存的文件的标签：连着的问「要保存吗」（保存 = 全存上了再关，有一个没存上就不关），
-    /// 断开了的存不了，只能丢掉修改关掉，或者不关。
-    fn close_with_unsaved(&mut self, connection_id: String, unsaved: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session(&connection_id) else { return };
+    /// 关一个编辑器里还有没保存的文件的标签（这个连接的最后一个标签）：见 `ask_to_save`。
+    fn close_with_unsaved(&mut self, id: String, unsaved: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(&id) else { return };
         let tab = self.tab_name(session);
-        let title = unsaved_title(&self.editor.read(cx).names(&unsaved));
-        if !self.editor.read(cx).connected(&unsaved) {
-            let mut options = Options::new(title).message(tr!("连接已断开，现在存不了。关闭「{}」会丢掉这些修改。", tab)).confirm(tr!("关闭"));
-            options.destructive = true;
-            let answer = prompts::confirm(window, cx, options);
-            cx.spawn_in(window, async move |this, cx| {
-                if answer.await.unwrap_or(false) {
-                    let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
-                }
-            })
-            .detach();
-            return;
-        }
-        let options = Options::new(title)
-            .message(tr!("关闭「{}」之前要保存吗？不保存的话，这些修改会丢掉。", tab))
-            .confirm(tr!("保存"))
-            .alternative(tr!("不保存"));
-        let answer = prompts::choose(window, cx, options);
+        let ask = tr!("关闭「{}」之前要保存吗？不保存的话，这些修改会丢掉。", tab);
+        let lost = tr!("连接已断开，现在存不了。关闭「{}」会丢掉这些修改。", tab);
+        let close = self.ask_to_save(unsaved, ask, lost, tr!("关闭").into(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let close = match answer.await.unwrap_or(prompts::Answer::Cancel) {
-                prompts::Answer::Cancel => false,
-                prompts::Answer::Alternative => true,
-                prompts::Answer::Confirm => {
-                    let Ok(saved) = this.update_in(cx, |this, window, cx| this.editor.update(cx, |editor, cx| editor.save_docs(unsaved, window, cx))) else { return };
-                    saved.await
-                }
-            };
-            if close {
-                let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&connection_id, window, cx));
+            if close.await {
+                let _ = this.update_in(cx, |this, window, cx| this.disconnect_now(&id, window, cx));
             }
         })
         .detach();
     }
 
-    fn disconnect_now(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.sessions.iter().position(|s| s.connection_id == connection_id) else { return };
+    /// 关标签、退出之前编辑器里还有没保存的文件：文件所在的连接都连着时问「保存 / 不保存 / 取消」（`ask`；保存 = 全存上了才接着做，
+    /// 有一个没存上就不做）；有的断开了存不了，只能丢掉修改接着做（`lost`，按钮写 `go`），或者不做。返回的任务给出要不要接着做。
+    fn ask_to_save(&mut self, unsaved: Vec<u64>, ask: String, lost: String, go: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let title = unsaved_title(&self.editor.read(cx).names(&unsaved));
+        if !self.editor.read(cx).connected(&unsaved) {
+            let mut options = Options::new(title).message(lost).confirm(go);
+            options.destructive = true;
+            let answer = prompts::confirm(window, cx, options);
+            return cx.spawn(async move |_, _| answer.await.unwrap_or(false));
+        }
+        let options = Options::new(title).message(ask).confirm(tr!("保存")).alternative(tr!("不保存"));
+        let answer = prompts::choose(window, cx, options);
+        cx.spawn_in(window, async move |this, cx| match answer.await.unwrap_or(prompts::Answer::Cancel) {
+            prompts::Answer::Cancel => false,
+            prompts::Answer::Alternative => true,
+            prompts::Answer::Confirm => match this.update_in(cx, |this, window, cx| this.editor.update(cx, |editor, cx| editor.save_docs(unsaved, window, cx))) {
+                Ok(saved) => saved.await,
+                Err(_) => false,
+            },
+        })
+    }
+
+    fn disconnect_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return };
         // 正在重命名的标签被关掉：输入框跟着收掉（不改名）。焦点在它里面的话，最后交给内容区，
         // 免得停在没了的输入框上（切到文件管理页的标签时 activate 不挪焦点）
-        let rename_focused = self
-            .renaming
-            .take_if(|r| r.connection_id == connection_id)
-            .is_some_and(|r| r.is_focused(window, cx));
+        let rename_focused = self.renaming.take_if(|r| r.id == id).is_some_and(|r| r.is_focused(window, cx));
         let session = self.sessions.remove(index);
         // 正在重连时关掉：连接请求一起取消，免得连上一个没人管的会话
         if !session.local {
@@ -1069,11 +1179,11 @@ impl Workspace {
             }
             None => session.view.read(cx).close(),
         }
-        let was_active = self.active.as_deref() == Some(connection_id);
+        let was_active = self.active.as_deref() == Some(id);
         // 关掉的是当前标签、还剩别的标签：切到相邻的那个，不要停在「点击左侧连接」的空页面上（标签明明还在）
-        let remaining: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).collect();
+        let remaining: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
         let next = if was_active { groups::tab_after_close(&remaining, index) } else { None };
-        self.session_gone(connection_id, was_active && next.is_none(), window, cx);
+        self.session_gone(&session.connection_id, was_active && next.is_none(), window, cx);
         if let Some(next) = next {
             self.switch_to(&next, window, cx);
         }
@@ -1083,23 +1193,31 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 标签关了（它的会话已经忘掉了，见 `disconnect_now`）：从它打开的远程文件不再传回；是当前会话就回到终端占位、
-    /// 文件管理显示空状态。
+    /// 标签关了（它的会话已经忘掉了，见 `disconnect_now`）。是这个连接的最后一个标签：编辑器里它的文件关掉（没保存的已经问过了），
+    /// 从它打开的远程文件不再传回；同一台服务器还开着别的标签：这些都留着，接到那边连着的会话上（`rehome_files`）。
+    /// 是当前标签（又没有相邻的可切）就回到终端占位、文件管理显示空状态。
     fn session_gone(&mut self, connection_id: &str, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let connection_id = connection_id.to_string();
+        let last = !self.has_tab(connection_id);
         self.editor.update(cx, |editor, cx| {
-            editor.forget_connection(&connection_id, cx);
+            if last {
+                editor.forget_connection(connection_id, cx);
+            }
             if was_active {
                 editor.set_connection(None, cx);
             }
         });
         self.file_manager.update(cx, |files, cx| {
-            files.forget_connection(&connection_id);
+            if last {
+                files.forget_connection(connection_id);
+            }
             if was_active {
                 files.set_session(None, window, cx);
-                files.show_disconnected(Some(connection_id), window, cx);
+                files.show_disconnected(None, window, cx);
             }
         });
+        if !last {
+            self.rehome_files(connection_id, window, cx);
+        }
         if was_active {
             self.active = None;
             if self.main_tab != MainTab::Terminal {
@@ -1126,23 +1244,37 @@ impl Workspace {
     }
 
     /// 标签里的 SSH 会话没了、标签还在（远端关闭、掉线、原地重连换成了新会话）：忘掉它（`forget_session`，
-    /// 会话已经断了，不用等扫描）。是当前标签就显示已断开。
-    fn session_ended(&mut self, connection_id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 会话已经断了，不用等扫描）。是当前标签就显示已断开。同一台服务器别的标签还连着的话，从这个会话打开的文件接过去。
+    fn session_ended(&mut self, id: &str, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         drop(self.forget_session(session_id, cx));
-        if self.active.as_deref() == Some(connection_id) {
-            self.show_disconnected(connection_id, window, cx);
+        if self.active.as_deref() == Some(id) {
+            self.show_disconnected(id, window, cx);
+        }
+        if let Some(connection_id) = self.session(id).map(|s| s.connection_id.clone()) {
+            self.rehome_files(&connection_id, window, cx);
         }
         cx.notify();
     }
 
+    /// 会话没了的文件（编辑器里开着的、交给本机程序打开的远程文件）接到这个连接的一个连着的标签上：最近看过的优先。
+    /// 保存照常能存，断开时按过的保存这就存。一个连着的都没有就等哪个重连上（`TerminalEvent::Connected`）。
+    /// 发出这次的标签此刻已经没有会话了（`SessionEnded` 发出时终端已是「已断开」或「正在重连」），不会选回它自己。
+    fn rehome_files(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut tabs: Vec<&Session> = self.tabs_of(connection_id).collect();
+        tabs.sort_by_key(|s| std::cmp::Reverse(s.used));
+        let Some(session) = tabs.iter().find_map(|s| self.file_session(&s.id, cx)) else { return };
+        self.file_manager.update(cx, |files, _| files.session_connected(&session));
+        self.editor.update(cx, |editor, cx| editor.session_connected(&session, window, cx));
+    }
+
     /// 当前标签没有连着的会话了（断开、正在重连、重连失败）：文件管理显示已断开（带「重新连接」），系统页清掉机器，
     /// 延迟和填充密码菜单收掉。
-    fn show_disconnected(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_disconnected(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.latency = None;
         self.fill_menu = None;
         self.file_manager.update(cx, |files, cx| {
             files.set_session(None, window, cx);
-            files.show_disconnected(Some(connection_id.to_string()), window, cx);
+            files.show_disconnected(Some(id.to_string()), window, cx);
         });
         self.system_panel.update(cx, |panel, cx| panel.set_machine(None, None, cx));
     }
@@ -1185,9 +1317,9 @@ impl Workspace {
     }
 
     pub(crate) fn move_tab(&mut self, dragged: &str, target: &str, side: Side, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.sessions.iter().map(|s| s.connection_id.clone()).collect();
+        let ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
         let order = groups::move_tab(&ids, &dragged.to_string(), &target.to_string(), side);
-        self.sessions.sort_by_key(|s| order.iter().position(|id| *id == s.connection_id));
+        self.sessions.sort_by_key(|s| order.iter().position(|id| *id == s.id));
         cx.notify();
     }
 
@@ -1321,7 +1453,7 @@ impl Workspace {
     // ---------- 填充密码 ----------
 
     pub(crate) fn fill_password_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection_id) = self.active.clone() else { return };
+        let Some(connection_id) = self.active_connection().map(str::to_string) else { return };
         let creds = config_store::cred_list(connection_id);
         if usize::from(creds.has_password) + creds.accounts.len() <= 1 {
             if creds.has_password {
@@ -1335,7 +1467,7 @@ impl Workspace {
     }
 
     pub(crate) fn open_fill_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection_id) = self.active.clone() else { return };
+        let Some(connection_id) = self.active_connection().map(str::to_string) else { return };
         let creds = config_store::cred_list(connection_id);
         self.fill_menu = Some(FillMenu {
             has_password: creds.has_password,
@@ -1385,7 +1517,7 @@ impl Workspace {
     }
 
     pub(crate) fn save_fill_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(connection_id), Some(menu)) = (self.active.clone(), &self.fill_menu) else { return };
+        let (Some(connection_id), Some(menu)) = (self.active_connection().map(str::to_string), &self.fill_menu) else { return };
         let account = menu.account.read(cx).value().trim().to_string();
         let password = menu.password.read(cx).value().to_string();
         if account.is_empty() || password.is_empty() {
@@ -1478,15 +1610,12 @@ impl Workspace {
 
     /// 命令片段、目录收藏归属的连接 id 和名字：本机标签共用一个（[`LOCAL_SCOPE`]）。
     fn snippet_scope(&self) -> Option<(String, SharedString)> {
-        let id = self.active.clone()?;
-        if self.session(&id).is_some_and(|s| s.local) {
+        let session = self.active_session()?;
+        if session.local {
             return Some((LOCAL_SCOPE.into(), tr!("本机").into()));
         }
-        let name = self
-            .connection(&id)
-            .map(|c| SharedString::from(c.name.clone()))
-            .or_else(|| self.session(&id).map(|s| s.name.clone()))
-            .unwrap_or_default();
+        let id = session.connection_id.clone();
+        let name = self.connection(&id).map(|c| SharedString::from(c.name.clone())).unwrap_or_else(|| session.name.clone());
         Some((id, name))
     }
 
@@ -1609,7 +1738,7 @@ impl Workspace {
         // 焦点落空，键盘什么都按不动
         self.finish_rename(true, window, cx);
         // 编辑器页上：关的是正在看的文件（同编辑器里的 ⌘W），不是整个标签
-        if self.main_tab == MainTab::Editor && self.active.as_deref().is_some_and(|id| self.editing(id, cx)) {
+        if self.main_tab == MainTab::Editor && self.active_editing(cx) {
             self.editor.update(cx, |editor, cx| editor.close_current(window, cx));
             return;
         }
@@ -1652,37 +1781,11 @@ impl Workspace {
     /// 退出时编辑器里还有没保存的文件：问要不要存（保存 = 全存上了再退，有一个没存上就不退）。有的连接断开了存不了：
     /// 只能丢掉修改退出，或者不退。
     fn quit_with_unsaved(&mut self, unsaved: Vec<u64>, tabs: String, window: &mut Window, cx: &mut Context<Self>) {
-        let title = unsaved_title(&self.editor.read(cx).names(&unsaved));
-        let connected = self.editor.read(cx).connected(&unsaved);
-        let answer = if connected {
-            let options = Options::new(title)
-                .message(format!("{}\n{}", tr!("退出之前要保存吗？不保存的话，这些修改会丢掉。"), tabs))
-                .confirm(tr!("保存"))
-                .alternative(tr!("不保存"));
-            prompts::choose(window, cx, options)
-        } else {
-            let mut options = Options::new(title)
-                .message(format!("{}\n{}", tr!("有的连接已断开，现在存不了。退出会丢掉这些修改。"), tabs))
-                .confirm(tr!("退出"));
-            options.destructive = true;
-            let confirmed = prompts::confirm(window, cx, options);
-            let (tx, rx) = futures::channel::oneshot::channel();
-            cx.spawn(async move |_, _| {
-                let answer = if confirmed.await.unwrap_or(false) { prompts::Answer::Alternative } else { prompts::Answer::Cancel };
-                let _ = tx.send(answer);
-            })
-            .detach();
-            rx
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let quit = match answer.await.unwrap_or(prompts::Answer::Cancel) {
-                prompts::Answer::Cancel => false,
-                prompts::Answer::Alternative => true,
-                prompts::Answer::Confirm => match this.update_in(cx, |this, window, cx| this.editor.update(cx, |editor, cx| editor.save_docs(unsaved, window, cx))) {
-                    Ok(saved) => saved.await,
-                    Err(_) => false,
-                },
-            };
+        let ask = format!("{}\n{}", tr!("退出之前要保存吗？不保存的话，这些修改会丢掉。"), tabs);
+        let lost = format!("{}\n{}", tr!("有的连接已断开，现在存不了。退出会丢掉这些修改。"), tabs);
+        let answer = self.ask_to_save(unsaved, ask, lost, tr!("退出").into(), window, cx);
+        cx.spawn(async move |this, cx| {
+            let quit = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.quit_asking = false;
                 if quit {
@@ -1707,8 +1810,7 @@ impl Workspace {
             return;
         }
         // 本机标签没有文件管理（⌘O 不动），没开着文件的没有编辑器（⌘E 不动）
-        let editing = self.active.as_deref().is_some_and(|id| self.editing(id, cx));
-        if !main_tabs_for(self.active_session().is_some_and(|s| s.local), editing).contains(&tab) {
+        if !main_tabs_for(self.active_session().is_some_and(|s| s.local), self.active_editing(cx)).contains(&tab) {
             return;
         }
         self.main_tab = tab;

@@ -321,6 +321,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                 .id((id.clone(), index))
                 .role(Role::Tab)
                 .aria_label(label.clone())
+                .aria_selected(active)
                 .h(px(28.))
                 .px(px(12.))
                 .flex()
