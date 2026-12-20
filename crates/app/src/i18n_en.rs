@@ -64,6 +64,7 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("剩 {} 小时 {} 分", "{} h {} min left"),
     ("正在上传 {} {}%", "Uploading {} {}%"),
     ("正在下载 {} {}%", "Downloading {} {}%"),
+    ("正在下载 {}%", "Downloading {}%"),
     ("{}/{} 个文件", "{}/{} files"),
     ("还有 {} 个", "{} more"),
     // files/sudo.rs
@@ -186,6 +187,10 @@ pub const TABLE: sshl_core::i18n::Table = &[
     ("覆盖", "Replace"),
     ("跳过", "Skip"),
     ("已跳过 {}", "Skipped {}"),
+    ("已跳过 {} 个文件", "Skipped {0} {0?file|files}"),
+    ("正在下载 {} 个文件{}", "Downloading {0} {0?file|files}{1}"),
+    ("{} 个文件没有下载下来", "{0} {0?file|files} could not be downloaded"),
+    ("另外还有 {} 个文件", "and {0} more {0?file|files}"),
     ("已取消{}", "{} cancelled"),
     ("已停止{}", "{} stopped"),
     ("{}失败", "{} failed"),

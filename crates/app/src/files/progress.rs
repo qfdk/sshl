@@ -94,10 +94,14 @@ pub fn format_eta(secs: u64) -> String {
 }
 
 /// 进度文字：`正在上传 big.bin 45% · 12.3 MB/s · 剩 8 秒 · 还有 2 个`。目录多一段文件计数；速度刚开始不报。
+/// 并着下的一批文件没有哪一个名字可报（`remote_path` 是空的）：`正在下载 45% · 30/100 个文件 · …`。
 pub fn describe_progress(upload: bool, data: &TransferProgress, speed: Option<f64>, queued: usize) -> TransferStatus {
     let progress = if data.total > 0 { ((data.transferred as f64 / data.total as f64) * 100.0).round().min(100.0) as u32 } else { 0 };
-    let name = data.remote_path.split('/').rfind(|s| !s.is_empty()).unwrap_or("");
-    let mut parts = vec![if upload { tr!("正在上传 {} {}%", name, progress) } else { tr!("正在下载 {} {}%", name, progress) }];
+    let mut parts = vec![match (upload, data.remote_path.split('/').rfind(|s| !s.is_empty())) {
+        (true, name) => tr!("正在上传 {} {}%", name.unwrap_or(""), progress),
+        (false, Some(name)) => tr!("正在下载 {} {}%", name, progress),
+        (false, None) => tr!("正在下载 {}%", progress),
+    }];
     if let Some(total) = data.files_total.filter(|&t| t > 0) {
         parts.push(tr!("{}/{} 个文件", data.files_done.unwrap_or(0), total));
     }
@@ -134,6 +138,13 @@ mod tests {
     fn directories_add_the_file_count_and_speed_waits_for_data() {
         let status = describe_progress(false, &p("/home/q/logs/", 300 * 1024, 1200 * 1024, Some((3, 10))), None, 0);
         assert_eq!(status, TransferStatus::show(25, "正在下载 logs 25% · 3/10 个文件"));
+    }
+
+    /// 多选的一批文件并着下：没有哪一个名字可报，说进度和第几个。
+    #[test]
+    fn a_batch_of_files_shows_how_many_are_done() {
+        let status = describe_progress(false, &p("", 300 * 1024, 1200 * 1024, Some((30, 100))), Some((1 << 20) as f64), 2);
+        assert_eq!(status, TransferStatus::show(25, "正在下载 25% · 30/100 个文件 · 1.0 MB/s · 剩 1 秒 · 还有 2 个"));
     }
 
     #[test]

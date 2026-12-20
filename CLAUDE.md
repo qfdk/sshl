@@ -28,10 +28,11 @@ crates/finder-button/ open-in-sshl：访达工具栏按钮（只依赖 objc2，�
 assets/               内置字体、Lucide 图标（线宽 2.5）、服务端软件、AI 工具和系统的标志（icons/brands，Simple Icons 16.36.0，Redis 用 12.0.0 的经典标志，OpenAI 来自 gilbarbara/logos；大多 CC0，个别另有许可，逐个记在 icons/brands/LICENSE；几个系统的官方彩色版在 icons/brands/color/，许可另见那里的 LICENSE）、应用图标、Info.plist 模板；bin/sshl（命令行）、finder-button/（访达按钮的 Info.plist、图标、中文名）、entitlements.plist（Apple Events 授权，两层都用）
 vendor/russh/         russh 0.45 + 四个补丁：手动接收窗口、OpenSSH 换密钥不断开、GCM 解密少拷一份、通道数据不锁内存（见 vendor/README.md）
 vendor/russh-cryptovec/ russh-cryptovec 0.7.3 + 补丁：清零用 memset_s、不 mlock 的通道数据缓冲区
+vendor/russh-sftp/    russh-sftp 2.4.0 + 补丁：句柄按字节来回（原来同时开不到第 129 个文件）、能并着发的定位读、服务器通告的上限、底下按请求收发的会话（见 vendor/README.md）
 .cargo/config.toml    aarch64 打开 aes / polyval / chacha20 的硬件实现（RustCrypto 默认纯软件）
 vendor/gpui-pre/      gpui-pre 0.3.12 + 两个补丁：缓存视图照抄时重放无障碍信息、一帧里画过的字形不再查第二遍（见 vendor/README.md）
 scripts/              bundle.sh（构建 SSHL.app）、deploy.sh（本地安装）、release.sh（签名 + 公证的发布包）、sign.sh（三处共用的签名）、finder-button-icon.swift（访达按钮的图标）
-tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 sshd 容器
+tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 sshd 容器；fixtures-centos7.Dockerfile：老 OpenSSH（7.4，不通告上限）的容器
 ```
 
 ## Build & Run
@@ -47,7 +48,7 @@ cargo test -p sshl                 # 界面纯逻辑测试（分组、帧、键�
 cargo test -p sshl-formatters      # 各种格式化器的输出（种类、报错的来回在 cargo test -p sshl-format）
 cargo test -p sshl-format-go       # Go、shell 脚本的格式化（经真的 sshl-format-go 跑）
 python3 tests/ui/shortcuts.py     # 快捷键 × 状态矩阵（真实按键投给后台的测试实例，不抢焦点；要先 build --release --features devhook，SSHL_UI_SSH=<已存的连接> 加跑 SSH 的）
-cargo clippy --workspace --all-targets   # 自己的 crate 保持零警告（vendor/russh 的 3 条不改：一条没用的 import、两条弃用的 std::u32::MAX / u8::MAX，补丁保持最小）
+cargo clippy --workspace --all-targets   # 自己的 crate 保持零警告（vendor/russh 的 3 条不改：一条没用的 import、两条弃用的 std::u32::MAX / u8::MAX；vendor/russh-sftp 的 1 条不改：弃用的 fetch_update；补丁保持最小）
 scripts/bundle.sh                  # release 构建 + 组装 target/release/bundle/SSHL.app（ad-hoc 签名）
 scripts/deploy.sh                  # 装到 /Applications（Developer ID 重签 + 自定义图标），先跑 bundle.sh；先在 target/release/deploy 里签好名，才退出正在运行的 SSHL、换上
 NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签名 + 公证 + 装订，产物 target/release/SSHL-v<版本>-macos.zip（每一步都过了才有，送公证的是另一个名字）
@@ -437,11 +438,37 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   文件夹上传 / 下载只传目录和普通文件：指向文件的链接传它指向的内容；指向目录的链接（可能绕回上层）、坏链接、命名管道、套接字、设备跳过
   （以前当文件传：报 EISDIR 整个失败，打开管道一直卡住）。单个文件的上传 / 下载（含 sudo 上传、拖到终端、打开远程文件和传回）也先看类型
   （`local_regular_file_len` / `download_file_to`，远程按 stat 给的类型），不是普通文件直接报错、不去打开：停止开关打断不了卡在打开命名管道上的等待，整个队列会卡死。
-  文件管理的传输走一个队列（`files/view/transfer.rs` 的 `enqueue`）：一次传一个，后加的排在后面；进度显示速度、剩余时间、还有几个，
+  文件管理的传输走一个队列（`files/view/transfer.rs` 的 `enqueue`）：一次传一个（多选的一批文件下载算一个、并着下，见「下载很多小文件」），后加的排在后面；进度显示速度、剩余时间、还有几个，
   底栏和终端右下角的进度卡片都有停止（清空队列 + 停下正在传的）。目标已有同名的先问覆盖还是跳过（文件夹是合并），
   还有排队的时可勾「后面再遇到同名的也这样处理」（`prompts::confirm_with_check`），只管框弹出来时已经排着的（任务按加进队列的先后编号，`remember_conflict`），之后加进来的照样问。
   会话没了（关标签、断开、标签的「重新连接」，`forget_session`）：它排着的传输不传了，正在传的停下；叫停之后传输报的错一律算「已停止」，不弹「传输失败」。
   传输可停止：`sftp::cancellable(flag, fut)` 用任务局部变量传停止开关，读写循环每块检查，停止走出错路径（`AppError::Cancelled`），临时文件照样清掉。
+  停止开关只在发起传输的那个任务里看得到：传输里的并发都用 join_all / buffered 放在同一个任务里，别 `tokio::spawn` 出去。
+  出错、停止时在途的请求等它们回来、各自关了句柄再返回（`transfer_with_budget`、`scan_remote`），别把在途的丢掉：russh-sftp 等到 CLOSE 的回复
+  才给已开句柄的计数减一，丢掉的要么服务器上没关、要么这边的计数没减，同时传 256 个时停几次就漏满服务器的上限，之后这条连接什么都打不开
+  （测试 `stopping_a_batch_again_and_again_leaves_no_file_open`，用真的 sftp-server、句柄上限压到几十个）。
+- **下载很多小文件**（用户 2026-12-20：「下载一些多数小文件的时候，感觉有些慢」；`crates/core/src/sftp.rs`）：耗时几乎全是等往返，不是带宽，
+  所以四处都是在省往返、多并发，别改回一问一答：
+  （1）一个小文件两个往返：打开，再一轮把各块的 READ 和「末尾再读一次」同时发出去（`first_flight`）。读没读完只认服务器答的 EOF——
+  不信列目录时的大小，也不把读到的比要的少当成到头（文件会变，有的服务器一次给不满）；回复按偏移接，接不上就从读到的地方照旧一块块读。
+  没通告读长度的服务器按 32KB 一块要（协议只说服务器应该读得了这么多；OpenSSH 8.5 以前不通告、一次最多给 64KB：CentOS 7、Ubuntu 20.04，
+  CentOS 7 的 OpenSSH 7.4 上实测过，见 `tests/fixtures-centos7.Dockerfile`）。读进内存再落盘（`write_local`：
+  同时落盘的最多 8 个，macOS 给图形应用 256 个文件描述符）。关文件的请求先发出去、回复交给后台（`close_in_background`）：CLOSE 排在下一个 OPEN 前面，
+  服务器上同时开着的句柄不超过同时在传的个数。
+  （2）同时传几个跟着服务器走（`download_concurrency`）：通告了句柄上限的（OpenSSH 8.5 起的 limits 扩展，一般 1019）用它的一半、最多 256，没通告的 64。
+  用一半是因为 russh-sftp 等到 CLOSE 的回复才给已开句柄的计数减一。上传还是 32 路（`DIR_FILE_CONCURRENCY`）。
+  （3）列一个目录两个往返（`read_dir_ahead`：READDIR 几个一起发、没列完就翻倍，关目录的回复不等；原来四个，大目录每 100 项再多一个）。
+  只用在下载的遍历上，文件管理自己的列表没动。遍历时也看停止开关（以前要等整棵树列完才停）。
+  （4）文件管理里多选的文件合成一批并着下（`transfer.rs` 的 `next_jobs` / `run_downloads` → `sftp::file_download_files`）：队列里连着的「下载一个文件」、
+  同一个会话、落在同一个本地目录的算一批；目标重名的（不分大小写，`README` / `readme` 在 Mac 上是同一个文件）留给下一批。同名的先一个个问完才开始下，
+  传完只刷新一次；哪个文件下不了（没权限、没了、不是普通文件、本地写不进去）别的照下，末了一个框列出来，点了停止、连接没了才整批结束。
+  一批里先 STAT 看类型再打开（命名管道一打开整条 SFTP 会话就卡住），所以是三个往返。单独下一个文件还走原来那条路（带文件名的进度）。
+  多选上传还是一个一个传（用户只说了下载）。
+  实测（release，本机 sshd 前面加一段只加延迟的转发，往返 50ms）：3000 个小文件、300 个目录的文件夹 19.7s → 2.7s，多选 100 个文件 22.7s → 0.19s；
+  往返 200ms 时 69s → 7.6s、83s → 0.64s；没有延迟时文件夹 1.3s → 1.2s（卡在 CPU 上，这段没变）。
+  真机（局域网里的 Linux，往返不到 1ms）在文件管理里多选两万个 1KB 的文件，2 秒下完。
+  基准：`SSHL_SFTP_BENCH=1 cargo test -p sshl-core --release --lib bench_small_files -- --ignored --nocapture`（`SSHL_BENCH_RTT=50` 只跑一档）。
+  这些要靠 vendor 里打了补丁的 russh-sftp（句柄按字节来回、能并着发的定位读，见 vendor/README.md）。
 - **文件列表排序**（用户 2026-12-16：点上面的列名按名称、按时间排，正着反着都要）：两栏的列名（名称、大小、修改日期、所有者、权限）都能点，
   点了按这一列排、再点同一列反过来，正在排的那一列蓝字 + 箭头（`pane.rs` 的 `column_header`，同系统页的表头）。换一列时大小、修改日期从大、从新排起（同访达），
   别的从小到大（`FileSort::clicked`）。两栏各记一份在设置里（`localFileSort` / `remoteFileSort`），换目录、换服务器、重开都照这样排；点了就地重排、回到顶部，不重新列目录。
@@ -804,6 +831,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   演示服务器的镜像和重拍步骤在 `docs/screenshots/demo/`，每套七张：terminal / find / quick-connect / files / editor / system / disk，disk 用深色外观拍、兼当深色外观的那张）。
 - **Rust 后端规则**：core 不依赖界面；新增界面需求优先在 app 里做，确实要改 core 的行为（SFTP、sudo、known_hosts）
   要带测试。core 的集成测试用 `tests/fixtures-sudo.Dockerfile` 起的容器（frank 的登录 shell 是 fish，`fish_login_shell_against_real_linux`）。
+  老服务器（OpenSSH 7.4：不通告上限）用 `tests/fixtures-centos7.Dockerfile`，里面只有 alice、没有 sudo：`SSHL_SFTP_IT` 指过去，
+  `real_sftp` 里不靠 sudo、别的用户、句柄上限的那些跑得了（下载看 `directory_round_trip_keeps_tree_and_bytes`）。
+  不用容器也能测的走 `crates/core/src/test_sshd.rs`：`local_sshd` 起一个本机自带的 /usr/sbin/sshd（换密钥、小文件下载的基准用），
+  `slow_link` 在它前面加一段只加延迟的转发（数往返用）；`sftp.rs` 的 `local_server` 测试直接经管道跑 /usr/libexec/sftp-server（句柄上限照 `ulimit -n` 设）。
 - **发到服务器上的命令**（`shell_command.rs`）：exec 请求由服务器上登录用户自己的 shell 解析，它可能是 fish、csh：fish 在单引号里认 `\'` `\\`，
   按 POSIX 写的引号会提前结束（文件名 `x\';id;#` 删除时会跑 `id`）；csh 在引号没配上时接着跑下一行。所以命令一律写成 POSIX sh 脚本，
   exec 时经 `shell_command::remote` 包成 `exec sh -c <词>`（`exec_capture_watching` 一处统一包，带换行的脚本编码成一行由 sh 还原；

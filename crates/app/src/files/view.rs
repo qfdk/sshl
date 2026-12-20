@@ -828,8 +828,8 @@ fn shift_range(files: &[FileEntry], anchor: &str, index: usize) -> HashSet<Strin
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext, Context, Entity, IntoElement, KeyBinding, KeyContext, Keymap, Keystroke, Modifiers, Render, TestAppContext,
-        VisualTestContext, Window, div, point, px,
+        AppContext, Context, Entity, IntoElement, KeyBinding, KeyContext, Keymap, Keystroke, Modifiers, ParentElement, Render, Styled,
+        TestAppContext, VisualTestContext, Window, div, point, px,
     };
     use gpui_base::input::InputEvent;
 
@@ -855,6 +855,30 @@ mod tests {
         });
         let (holder, cx) = cx.add_window_view(|window, cx| Holder(cx.new(|cx| FileManager::new(window, cx))));
         let files = cx.update(|_, cx| holder.read(cx).0.clone());
+        (files, cx)
+    }
+
+    /// 只画提示框的窗口（确认框要画出来才收得到按键）。
+    struct Prompts(Entity<crate::prompts::PromptHost>);
+
+    impl Render for Prompts {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// 同 `file_manager`，窗口里画着提示框：同名时问的、传输失败的框可以用按键回答。
+    pub(super) fn file_manager_with_prompts(cx: &mut TestAppContext) -> (Entity<FileManager>, &mut VisualTestContext) {
+        let host = cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(crate::settings::Settings::default());
+            crate::prompts::init(cx)
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|_| Prompts(host));
+            gpui_base::Root::new(page, window, cx)
+        });
+        let files = cx.update(|window, cx| cx.new(|cx| FileManager::new(window, cx)));
         (files, cx)
     }
 

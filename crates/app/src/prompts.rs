@@ -172,6 +172,13 @@ pub fn is_open(cx: &App) -> bool {
     !host(cx).read(cx).queue.is_empty()
 }
 
+/// 测试里看开着的、排着的各是什么框：（标题，说明，复选框）。
+#[cfg(test)]
+pub fn showing(cx: &App) -> Vec<(String, Option<String>, Option<String>)> {
+    let text = |text: &Option<SharedString>| text.as_ref().map(|text| text.to_string());
+    host(cx).read(cx).queue.iter().map(|request| (request.options.title.to_string(), text(&request.options.message), text(&request.options.checkbox))).collect()
+}
+
 pub fn alert_later(window: &mut Window, cx: &mut App, options: Options) {
     let (tx, _rx) = oneshot::channel();
     let options = Options { confirm_label: tr!("知道了").into(), ..options };
