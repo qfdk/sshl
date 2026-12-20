@@ -449,17 +449,40 @@ pub fn init(cx: &mut App) {
     let base = cx.key_bindings().borrow().bindings().cloned().collect();
     cx.set_global(BaseBindings(base));
     apply(cx);
-    // 切了输入法 / 键盘布局：默认快捷键按新布局重新换算，菜单栏上的也跟着变
+    // 系统报键盘输入源变了（切键盘布局、切输入法、点开菜单栏的菜单都报）：默认快捷键按新布局重新换算，菜单栏上的也跟着变
     cx.on_keyboard_layout_change(|cx| {
-        apply(cx);
-        crate::set_menus(cx);
+        let now = with_layout(cx, |layout| resolve(&settings::get(cx).key_bindings, layout));
+        if follow_layout(cx, now, crate::menu_bar_open()) {
+            crate::set_menus(cx);
+        }
     })
     .detach();
+}
+
+/// 系统报键盘输入源变了。`now` 是按现在的布局算出来的快捷键：和生效的不一样、菜单栏上又没有菜单开着，才重建键位表。
+/// 返回重建了没有（重建了调用方要重建菜单栏）。
+///
+/// 这个通知切输入法时也发；点开菜单栏的菜单时，系统还把键盘布局从输入法用的那个临时换成系统的英文布局，菜单关了再换回来，
+/// 各发一次（macOS 27.2.1 实测：鼠须管用的 ABC 换成 U.S.，那一刻菜单栏已经有高亮项）。以前每次都重建键位表和菜单栏：
+/// 菜单一展开整个菜单栏就被换掉、菜单跟着关，中文输入法下点菜单「闪一下就没有了」（V2EX 用户 2026-12-20 报）。
+/// - 快捷键没变（ABC 和 U.S. 算出来一样）：不动。切输入法也因此不再重建键位表、重画整个窗口。
+/// - 菜单开着：不动。系统的英文布局是法语、德语这类的，临时换过去时快捷键算出来不一样（实测法语布局：只有上一条的话
+///   菜单照样被关）；菜单关了系统把布局换回来、再发一次，那时和生效的又一样了。
+fn follow_layout(cx: &mut App, now: Active, menu_open: bool) -> bool {
+    if menu_open || now == *active(cx) {
+        return false;
+    }
+    install(cx, now);
+    true
 }
 
 /// 按现在的设置重建整张键位表。菜单栏上的快捷键是建菜单时定的，调用方自己重建菜单。
 pub fn apply(cx: &mut App) {
     let active = with_layout(cx, |layout| resolve(&settings::get(cx).key_bindings, layout));
+    install(cx, active);
+}
+
+fn install(cx: &mut App, active: Active) {
     let base = cx.global::<BaseBindings>().0.clone();
     cx.clear_key_bindings();
     cx.bind_keys(base);
@@ -542,6 +565,31 @@ mod tests {
         let mut overrides = Overrides::new();
         overrides.insert("select-tab-1".into(), vec!["cmd-1".into()]);
         assert_eq!(keys_for(tab_one, &overrides, &french), ["cmd-1"]);
+    }
+
+    /// 系统的「键盘输入源变了」切输入法时也发，点开菜单栏的菜单时还会把键盘布局临时换成英文的那个、关了再换回来。
+    /// 以前每次都重建键位表和菜单栏：菜单一展开整个菜单栏就被换掉，中文输入法下点菜单「闪一下就没有了」（V2EX 用户 2026-12-20 报）。
+    #[gpui::test]
+    fn the_keymap_follows_the_layout_only_when_shortcuts_change_and_no_menu_is_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(settings::Settings::default());
+            init(cx);
+            let version = |cx: &App| cx.key_bindings().borrow().version();
+            let built = version(cx);
+            // 鼠须管用的 ABC ↔ 系统的 U.S.：算出来的快捷键一样，什么都不动
+            let same = active(cx).clone();
+            assert!(!follow_layout(cx, same, false), "只换了输入法：不重建");
+            assert!(version(cx) == built, "键位表没动");
+            // 英文布局是法语的人用中文输入法：点开菜单时系统临时换到法语布局，快捷键算出来不一样，菜单开着时也不跟
+            let azerty = resolve(&Overrides::new(), &french);
+            assert!(!follow_layout(cx, azerty.clone(), true), "菜单开着：不重建");
+            assert!(version(cx) == built, "键位表没动");
+            assert_eq!(active(cx)["select-tab-1"], ["cmd-1"]);
+            // 自己切到法语布局：跟过去
+            assert!(follow_layout(cx, azerty, false), "真换了布局：重建");
+            assert!(version(cx) != built);
+            assert_eq!(active(cx)["select-tab-1"], ["cmd-&"]);
+        });
     }
 
     #[test]

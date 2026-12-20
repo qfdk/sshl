@@ -239,6 +239,21 @@ fn main() {
     });
 }
 
+/// 菜单栏上有没有菜单开着（含苹果菜单）：这时不能重建菜单栏，换掉它开着的菜单就关了（见 `keymap::follow_layout`）。
+pub fn menu_bar_open() -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![app, mainMenu];
+        if menu.is_null() {
+            return false;
+        }
+        let open: *mut AnyObject = msg_send![menu, highlightedItem];
+        !open.is_null()
+    }
+}
+
 /// 菜单栏。文字在建的时候就定了，所以换语言后要重建一次（`settings::replace`）。
 pub fn set_menus(cx: &mut App) {
     cx.set_menus(vec![

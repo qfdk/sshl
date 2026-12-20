@@ -435,6 +435,16 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   新加快捷键：能改的进 `COMMANDS`（带 id、分组、默认键、上下文），别再在模块里写死 ⌘ 组合。
   整张键位表由 `keymap::apply` 一次建好：gpui-base `init` 时绑的那些（启动时存一份）→ 能改的 → 写死的（同一层后绑的优先），设置的快捷键变了
   （`settings::replace` 里比较）或系统换了键盘布局（`on_keyboard_layout_change`）就清空重建，并重建菜单栏（菜单上的快捷键是建菜单时定的）。
+  系统的这个通知（`NSTextInputContextKeyboardSelectionDidChangeNotification`）不只在换布局时发：切输入法、应用切到前台 / 后台都发；
+  点开菜单栏的菜单时，系统还把键盘布局从输入法用的那个临时换成系统的英文布局（鼠须管的 ABC → U.S.），菜单关了再换回来，各发一次。
+  所以只在「按新布局算出来的快捷键和生效的不一样、菜单栏上又没有菜单开着」时才重建（`keymap::follow_layout`，菜单开没开看
+  `[[NSApp mainMenu] highlightedItem]`，`main.rs` 的 `menu_bar_open`）。以前每次通知都重建：`setMainMenu:` 把正开着的菜单关掉，
+  中文输入法下点菜单栏「闪一下就没有了」（V2EX 用户 2026-12-20 报；实测菜单只开了 2ms）。两个条件都要：系统的英文布局是法语、德语这类
+  （换过去快捷键算出来不一样）时，只比快捷键的话菜单照样被关（临时启用法语布局实测过）。
+  真机测法（要把测试实例切到前台几秒，快捷键矩阵是后台跑的、测不到）：当前输入法选中文的，按 pid 把开发版设成前台，经辅助功能接口对菜单栏的项做 AXPress
+  （或真的点一下），听应用的 AXMenuOpened / AXMenuClosed 通知，看菜单开了多久；修好的一直开着，到自己发 Esc 才关。
+  别为了测别的布局去调系统的 `TISEnableInputSource` / `TISDisableInputSource`：实测停用临时启用的布局之后，第三方输入法（鼠须管）从输入源里整个没了
+  （偏好设置里还记着已启用、已选中，`TISRegisterInputSource` 指着它的 .app 重新登记一次才回来）。
   键盘布局：默认快捷键按当前布局换算（gpui 的 key equivalents，同 macOS 原生应用：法语 AZERTY 上 ⌘1 是 ⌘&，不用再按 ⇧）；
   用户录的存的是按下时 gpui 报出来的键，原样绑定、不再换算。录的时候用 `cx.intercept_keystrokes` 抢在快捷键之前截住（⌘Q / ⌘W 也录得进来）：
   要带 ⌘ / ⌃ / ⌥（F 键可以单按），Esc 取消（不关对话框），⌫ 去掉；撞了别的命令（终端和文件管理是并排的两页，同一个键各用各的，别的都算撞）先问，
