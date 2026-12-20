@@ -161,14 +161,14 @@ fn main() {
         fullscreen::no_system_menu_item();
         set_menus(cx);
 
-        // 主窗口直接按主屏可用区域创建
-        // 主窗口开在鼠标所在的屏幕上，铺满那块屏幕的可用区域（只让出菜单栏和 Dock），不进原生全屏
+        // 主窗口开在鼠标所在的屏幕上：用户摆过的照上次的大小和位置，没摆过的铺满那块屏幕的可用区域
+        // （只让出菜单栏和 Dock），不进原生全屏。见 screen.rs
         let display = screen::display_under_mouse(cx).or_else(|| cx.primary_display());
         #[cfg(any(debug_assertions, feature = "devhook"))]
         let display = devhook::display_override(cx).or(display);
         let bounds = display
             .as_ref()
-            .map(|display| display.visible_bounds())
+            .map(|display| screen::opening_bounds(settings::get(cx).window_frame, display.visible_bounds()))
             .unwrap_or_else(|| Bounds::centered(None, gpui::size(px(1280.), px(800.)), cx));
         #[cfg(any(debug_assertions, feature = "devhook"))]
         let bounds = devhook::size_override().map_or(bounds, |size| Bounds::centered(display.as_ref().map(|display| display.id()), size, cx));
@@ -180,7 +180,7 @@ fn main() {
                 appears_transparent: true,
                 traffic_light_position: Some(workspace::traffic_light_position(settings::get(cx).compact_bar())),
             }),
-            window_min_size: Some(gpui::size(px(900.), px(600.))),
+            window_min_size: Some(screen::MIN_SIZE),
             // 标题栏是自己画的（标签、按钮都在红绿灯那一条里），拖窗口只走 workspace::drag_region。
             // 不设的话 AppKit 在标题栏高度内自己拖窗口：拖标签排序时整个窗口跟着走，GPUI 拦不住
             app_owns_titlebar_drag: true,

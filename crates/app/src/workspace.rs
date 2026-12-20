@@ -231,6 +231,8 @@ pub struct Workspace {
     pub(crate) top_bar_height: Rc<Cell<Pixels>>,
     /// 关过窗口（`close_window`）、还没回来：下次窗口被激活就算重新打开 SSHL（`reopened`）。
     closed: bool,
+    /// 窗口挪了、改了大小就记进设置，下次打开照这样摆（`screen.rs`）。
+    _frame_memory: Entity<crate::screen::FrameMemory>,
     _latency_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -375,6 +377,7 @@ impl Workspace {
             top_bar_part,
             top_bar_height: Rc::default(),
             closed: false,
+            _frame_memory: cx.new(|cx| crate::screen::FrameMemory::new(window, cx)),
             _latency_task: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(LATENCY_INTERVAL).await;

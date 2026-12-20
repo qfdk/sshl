@@ -8,6 +8,7 @@ use sshl_core::i18n::{self, Lang};
 
 use crate::files::FileSort;
 use crate::keymap::Overrides;
+use crate::screen::Frame;
 use crate::theme::{Appearance, term};
 
 pub const DEFAULT_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
@@ -84,6 +85,8 @@ pub struct Settings {
     pub skipped_update: String,
     /// 改过的快捷键（命令 id → 快捷键，空 = 不要快捷键）；没改过的不存，用默认的（`keymap::COMMANDS`）。
     pub key_bindings: Overrides,
+    /// 用户摆过的窗口大小和位置（`screen.rs`）：下次打开照这样摆。没摆过（或又拉满了）是空的，打开时铺满屏幕。
+    pub window_frame: Option<Frame>,
 }
 
 impl Default for Settings {
@@ -108,6 +111,7 @@ impl Default for Settings {
             auto_check_updates: true,
             skipped_update: String::new(),
             key_bindings: Overrides::new(),
+            window_frame: None,
         }
     }
 }
@@ -227,7 +231,11 @@ fn load() -> Settings {
 }
 
 /// 写盘（不动内存里的设置）。外面用 `update` / `persist`，它们同时记下磁盘上是哪一份。
+/// 测试里不写：测试进程的主目录就是开发机的，写了会把真的 settings.json 换成测试里的。
 fn save(settings: &Settings) {
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -520,6 +528,23 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains(r#""keyBindings":{"quick-connect":["ctrl-alt-k"],"show-system":[]}"#), "{json}");
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+    }
+
+    /// 窗口摆在哪：旧设置里没有这一项 = 没摆过；记了的读得回来；手改坏了的只有这一项回默认。
+    #[test]
+    fn the_window_frame_round_trips_and_old_settings_have_none() {
+        let old: Settings = serde_json::from_str(r#"{"fontSize":14}"#).unwrap();
+        assert_eq!(old.window_frame, None, "旧设置里没有这一项：打开时铺满屏幕");
+        let s = Settings { window_frame: Some(Frame { x: 120., y: 80.5, width: 1100., height: 700. }), ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""windowFrame":{"x":120.0,"y":80.5,"width":1100.0,"height":700.0}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+        let broken = parse(r#"{"windowFrame":{"x":"left","width":1100},"terminalTheme":"nord"}"#);
+        assert_eq!((broken.window_frame, broken.terminal_theme.as_str()), (None, "nord"), "这一项读不了就当没摆过，别的照读");
+        // 窗口挪了、改了大小时只写这一项：设置对话框里预览着没保存的不跟着写进去
+        let previewing = Settings { terminal_theme: "nord".into(), ..Settings::default() };
+        let after = Settings { window_frame: s.window_frame, ..previewing.clone() };
+        assert_eq!(with_changes(&Settings::default(), &previewing, &after), s);
     }
 
     /// 设置对话框开着、预览着没保存的配色 / 语言 / 紧凑标题栏时按 ⌘B（或在更新提示里点「以后再说」）：
