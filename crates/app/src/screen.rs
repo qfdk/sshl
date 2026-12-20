@@ -48,8 +48,11 @@ pub fn opening_bounds(saved: Option<Frame>, visible: Bounds<Pixels>) -> Bounds<P
 
 /// 窗口现在这样摆着，要记成什么：和屏幕的可用区域一样大（没动过、又拉满了、双击标题栏放大了）就不记，
 /// 下次照旧铺满打开时所在的那块屏幕；别的记下来。
+///
+/// 差不到 2pt 算一样大：有程序坞的屏幕上，经辅助功能接口改大小的窗口（Rectangle 这类窗口管理工具走的就是这个接口）
+/// 底边停在程序坞上方 1pt，比可用区域矮 1pt（真机实测 2048×981 对 2048×982；没有程序坞的屏幕上正好）。
 fn frame_to_keep(bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<Frame> {
-    let same = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 1.;
+    let same = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 2.;
     if same(bounds.size.width, visible.size.width) && same(bounds.size.height, visible.size.height) {
         return None;
     }
@@ -254,6 +257,14 @@ mod tests {
         let visible = laptop();
         assert_eq!(frame_to_keep(visible, visible), None, "没动过");
         assert_eq!(frame_to_keep(bounds(0., 38., 1511.5, 874.), visible), None, "差不到一个点");
+        // 真机上量的：有程序坞的屏幕可用区域 2048×982，经辅助功能接口拉满的窗口是 2048×981
+        let beside_the_dock = bounds(0., 30., 2048., 982.);
+        assert_eq!(frame_to_keep(bounds(0., 30., 2048., 981.), beside_the_dock), None, "窗口管理工具拉满的，底边离程序坞 1pt");
+        assert_eq!(
+            frame_to_keep(bounds(0., 30., 2048., 980.), beside_the_dock),
+            Some(Frame { x: 0., y: 30., width: 2048., height: 980. }),
+            "再矮就是自己摆的"
+        );
         assert_eq!(
             frame_to_keep(bounds(120., 80., 1100., 700.), visible),
             Some(Frame { x: 120., y: 80., width: 1100., height: 700. })
