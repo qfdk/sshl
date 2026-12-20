@@ -36,6 +36,7 @@ impl_try_into_bytes!(HardlinkExtension);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FsyncExtension {
+    #[serde(with = "crate::protocol::handle_bytes")]
     pub handle: String,
 }
 

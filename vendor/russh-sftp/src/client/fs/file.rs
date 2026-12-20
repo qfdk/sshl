@@ -96,6 +96,31 @@ impl File {
         self.session.fsync(self.handle.as_str()).await.map(|_| ())
     }
 
+    /// Reads up to `len` bytes at `offset`; `None` is end of file. Unlike reading through
+    /// [`AsyncRead`] this neither uses nor moves the file's position, and it takes `&self`:
+    /// several reads of one file can be in flight at once. Each is a request of its own, sent
+    /// when its future is first polled, so futures polled together reach the server together.
+    /// `len` is capped at what the server reads in one request, as it is for [`AsyncRead`].
+    pub async fn read_at(&self, offset: u64, len: u32) -> SftpResult<Option<Vec<u8>>> {
+        let max_read_len = self
+            .features
+            .limits
+            .and_then(|l| l.read_len)
+            .unwrap_or_else(|| {
+                self.features
+                    .max_packet_len
+                    .saturating_sub(READ_OVERHEAD_LENGTH) as u64
+            });
+        let len = u64::min(len as u64, max_read_len) as u32;
+
+        match self.session.read(self.handle.as_str(), offset, len).await {
+            Ok(data) if data.data.is_empty() => Ok(None),
+            Ok(data) => Ok(Some(data.data)),
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Closes the file waiting for all pending writes and the close itself
     /// to be confirmed by the remote party.
     /// Equivalent to [`shutdown`](tokio::io::AsyncWriteExt::shutdown)

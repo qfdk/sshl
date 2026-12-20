@@ -26,4 +26,6 @@ pub mod ssh_config;
 pub mod state;
 pub mod system_fonts;
 pub mod terminal_user;
+#[cfg(test)]
+mod test_sshd;
 pub mod warm;

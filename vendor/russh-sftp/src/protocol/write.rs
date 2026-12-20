@@ -4,6 +4,7 @@ use super::{impl_packet_for, impl_request_id, Packet, RequestId};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Write {
     pub id: u32,
+    #[serde(with = "super::handle::opaque")]
     pub handle: String,
     pub offset: u64,
     #[serde(with = "serde_bytes")]

@@ -77,6 +77,19 @@ impl SftpSession {
         })
     }
 
+    /// What the server said it accepts (`limits@openssh.com`): the longest read and write, how
+    /// many handles may be open at once. `None` when it has no such extension.
+    pub fn limits(&self) -> Option<Limits> {
+        self.features.limits
+    }
+
+    /// The request-level session underneath, for callers that put several requests on the wire
+    /// before the first reply is back: each of its methods sends its request when the returned
+    /// future is first polled, so futures polled together reach the server together, in that order.
+    pub fn raw(&self) -> &Arc<RawSftpSession> {
+        &self.session
+    }
+
     /// Set the maximum response time in seconds.
     /// Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {

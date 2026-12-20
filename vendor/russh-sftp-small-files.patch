@@ -1,0 +1,170 @@
+--- a/src/client/fs/file.rs
++++ b/src/client/fs/file.rs
+@@ -96,6 +96,31 @@
+         self.session.fsync(self.handle.as_str()).await.map(|_| ())
+     }
+ 
++    /// Reads up to `len` bytes at `offset`; `None` is end of file. Unlike reading through
++    /// [`AsyncRead`] this neither uses nor moves the file's position, and it takes `&self`:
++    /// several reads of one file can be in flight at once. Each is a request of its own, sent
++    /// when its future is first polled, so futures polled together reach the server together.
++    /// `len` is capped at what the server reads in one request, as it is for [`AsyncRead`].
++    pub async fn read_at(&self, offset: u64, len: u32) -> SftpResult<Option<Vec<u8>>> {
++        let max_read_len = self
++            .features
++            .limits
++            .and_then(|l| l.read_len)
++            .unwrap_or_else(|| {
++                self.features
++                    .max_packet_len
++                    .saturating_sub(READ_OVERHEAD_LENGTH) as u64
++            });
++        let len = u64::min(len as u64, max_read_len) as u32;
++
++        match self.session.read(self.handle.as_str(), offset, len).await {
++            Ok(data) if data.data.is_empty() => Ok(None),
++            Ok(data) => Ok(Some(data.data)),
++            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(None),
++            Err(e) => Err(e),
++        }
++    }
++
+     /// Closes the file waiting for all pending writes and the close itself
+     /// to be confirmed by the remote party.
+     /// Equivalent to [`shutdown`](tokio::io::AsyncWriteExt::shutdown)
+--- a/src/client/session.rs
++++ b/src/client/session.rs
+@@ -77,6 +77,19 @@
+         })
+     }
+ 
++    /// What the server said it accepts (`limits@openssh.com`): the longest read and write, how
++    /// many handles may be open at once. `None` when it has no such extension.
++    pub fn limits(&self) -> Option<Limits> {
++        self.features.limits
++    }
++
++    /// The request-level session underneath, for callers that put several requests on the wire
++    /// before the first reply is back: each of its methods sends its request when the returned
++    /// future is first polled, so futures polled together reach the server together, in that order.
++    pub fn raw(&self) -> &Arc<RawSftpSession> {
++        &self.session
++    }
++
+     /// Set the maximum response time in seconds.
+     /// Default: 10 seconds
+     pub fn set_timeout(&self, secs: u64) {
+--- a/src/extensions.rs
++++ b/src/extensions.rs
+@@ -36,6 +36,7 @@
+ 
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct FsyncExtension {
++    #[serde(with = "crate::protocol::handle_bytes")]
+     pub handle: String,
+ }
+ 
+--- a/src/protocol/close.rs
++++ b/src/protocol/close.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct Close {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+ }
+ 
+--- a/src/protocol/fsetstat.rs
++++ b/src/protocol/fsetstat.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct FSetStat {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+     pub attrs: FileAttributes,
+ }
+--- a/src/protocol/fstat.rs
++++ b/src/protocol/fstat.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct Fstat {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+ }
+ 
+--- a/src/protocol/handle.rs
++++ b/src/protocol/handle.rs
+@@ -4,7 +4,30 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct Handle {
+     pub id: u32,
++    #[serde(with = "opaque")]
+     pub handle: String,
++}
++
++/// A handle is opaque bytes, not text. OpenSSH's is a 4-byte counter, so the 129th handle open
++/// at once is `00 00 00 80`, which is not UTF-8: read as text like the other strings, each byte
++/// from 0x80 up became U+FFFD, and what went back to the server was no handle of its own (it
++/// answers `Failure`). The handle stays a `String`, but holds one `char` per byte (U+0000 to
++/// U+00FF) and goes back out as those same bytes. A server built on this crate has to keep the
++/// handles it makes up within those chars.
++pub(crate) mod opaque {
++    use serde::{Deserialize, Deserializer, Serializer};
++
++    pub fn serialize<S: Serializer>(handle: &str, serializer: S) -> Result<S::Ok, S::Error> {
++        match handle.chars().map(u8::try_from).collect::<Result<Vec<u8>, _>>() {
++            Ok(bytes) => serializer.serialize_bytes(&bytes),
++            Err(_) => serializer.serialize_str(handle),
++        }
++    }
++
++    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
++        let bytes = serde_bytes::ByteBuf::deserialize(deserializer)?;
++        Ok(bytes.iter().map(|&byte| char::from(byte)).collect())
++    }
+ }
+ 
+ impl_request_id!(Handle);
+--- a/src/protocol/mod.rs
++++ b/src/protocol/mod.rs
+@@ -31,6 +31,8 @@
+ 
+ use crate::{de, error::Error, ser};
+ 
++pub(crate) use self::handle::opaque as handle_bytes;
++
+ pub use self::{
+     attrs::Attrs,
+     close::Close,
+--- a/src/protocol/read.rs
++++ b/src/protocol/read.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct Read {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+     pub offset: u64,
+     pub len: u32,
+--- a/src/protocol/readdir.rs
++++ b/src/protocol/readdir.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct ReadDir {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+ }
+ 
+--- a/src/protocol/write.rs
++++ b/src/protocol/write.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Serialize, Deserialize)]
+ pub struct Write {
+     pub id: u32,
++    #[serde(with = "super::handle::opaque")]
+     pub handle: String,
+     pub offset: u64,
+     #[serde(with = "serde_bytes")]

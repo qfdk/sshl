@@ -2,7 +2,7 @@
 
 crates.io 上的 russh **0.45.0** 原样拷贝，再依次打 `russh-manual-window.patch`、`russh-rekey-strict-kex.patch`、
 `russh-gcm-no-copy.patch`、`russh-unlocked-channel-data.patch`（都是 `patch -p1 -d russh`）。
-由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入；russh-keys / russh-sftp 仍来自 crates.io，russh-cryptovec 也 vendor 了（见下面）。
+由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入；russh-keys 仍来自 crates.io，russh-cryptovec、russh-sftp 也 vendor 了（见下面）。
 
 ## 为什么要补丁
 
@@ -61,6 +61,45 @@ crates.io 上的 russh-cryptovec **0.7.3**（`Cargo.toml`、`Cargo.toml.orig`、
 - `CryptoVec::from_slice_unlocked`：不 mlock 的版本（`locked` 记着，扩容、释放时不 mlock / munlock），给 russh 补丁四用。
 - 上游的 `large_resize_panics` 申请 1 TB 来测「分配失败会 panic」：Linux 上分配直接失败，macOS 却给出这么多虚拟内存，
   测试收尾时把这 1 TB 写一遍零，整台 Mac 内存耗尽（2026-12-13 跑出来过）。改成申请 4 EiB（比任何机器的地址空间都大）。
+
+# vendor/russh-sftp
+
+crates.io 上的 russh-sftp **2.4.0**（`src/`、`Cargo.toml`、`Cargo.toml.orig`、`LICENSE`、`README.md`；示例和基准没拷，`Cargo.toml` 里对应的
+`[[example]]` / `[[bench]]` 目标删掉；上游的源码是 CRLF 行尾，这里一律转成了 LF）+ `russh-sftp-small-files.patch`
+（`patch -p1 -d russh-sftp`），由根目录 `Cargo.toml` 的 `[patch.crates-io]` 接入。
+
+## 为什么要补丁
+
+下载很多小文件时耗时几乎全是等往返（一个文件：打开、读、再读一次才知道到头、关），要快只能同时多传几个、每个文件少等几个往返。
+2.4.0 在这两头各有一处挡着：
+
+- **句柄被当成文本**。协议里句柄是一串不透明的字节，2.4.0 按 UTF-8 文本读（`String::from_utf8_lossy`）。OpenSSH 的句柄是 4 字节的序号，
+  同时开着第 129 个时是 `00 00 00 80`，不是合法的 UTF-8，被换成 U+FFFD，发回去的就不是服务器给的那个句柄，服务器答 `Failure`。
+  所以同时开着的文件（和目录）到不了 129 个。上游 4.0.0 把句柄改成了字节，但那一版别的接口改动很大，读也还是一问一答。
+- **读只能一问一答**。`File` 的读（`AsyncRead`）要 `&mut self`，一次只有一个 READ 在途，文件再小也要读两次（第二次才答 EOF）。
+
+## 补丁内容
+
+1. 句柄按字节原样来回（`protocol/handle.rs` 的 `opaque`）：`Handle.handle` 和带句柄的请求（read、write、close、readdir、fstat、fsetstat、
+   fsync 扩展）都经它读写。类型还是 `String`，一个字节一个 `char`（U+0000–U+00FF），发出去时还原成原来的字节。
+   用这个库写的服务端（SSHL 只在测试里有）自己造的句柄得在这些字符以内。
+2. `File::read_at(&self, offset, len)`：在指定位置读一次，不动文件位置，只要 `&self`，所以几个 READ 可以同时在途；到头了回 `None`。
+3. `SftpSession::limits()`：服务器通告的上限（OpenSSH 8.5 起的 `limits@openssh.com`：句柄数、一次读写的长度），没通告为 `None`。
+4. `SftpSession::raw()`：底下那层按请求收发的会话（`RawSftpSession`），给一次发出好几个请求的调用方用（列目录时并着发 READDIR）。
+
+用它们的地方都在 `crates/core/src/sftp.rs`：`download_concurrency`（同时下几个）、`first_flight`（一轮读回整个小文件）、
+`read_dir_ahead`（列目录）。并发的逻辑不放进 vendor：这个库不依赖 `futures`，补丁保持最小。
+
+测试也在 `crates/core/src/sftp.rs`，用真的 `/usr/libexec/sftp-server`：`more_than_128_files_can_be_open_at_once`（同时开 200 个文件，
+去掉补丁一就失败）、`a_folder_of_small_files_downloads_intact`、`a_large_folder_is_listed_completely_and_its_handle_is_closed`。
+
+上游自带一条编译警告（`client/rawsession.rs` 用了弃用的 `fetch_update`），同 vendor/russh 的那三条一样不改。
+
+## 升级 russh-sftp 时
+
+4.0.0 起句柄已经是字节（补丁一不用了）；看 `File` 有没有能并着发的定位读、`SftpSession` 给不给 limits 和底下的会话，没有的照意图移植，
+再跑上面三个测试和 `SSHL_SFTP_BENCH=1 cargo test -p sshl-core --release --lib bench_small_files -- --ignored --nocapture`。
+重新拉的源码先把行尾转成 LF 再打补丁。
 
 # vendor/gpui-pre
 

@@ -56,14 +56,56 @@ const DOWNLOAD_IN_FLIGHT_BYTES: u64 = DOWNLOAD_SEGMENTS as u64 * TRANSFER_CHUNK 
 /// 只会让 1–2MB 的文件白等往返，所以保持 4 块（≈1MB）。
 const SEGMENTED_DOWNLOAD_MIN: u64 = 4 * TRANSFER_CHUNK as u64;
 
-/// 目录传输同时在传的文件数上限。小文件的耗时几乎全是 open / 读写 / close 的往返（各一个 RTT），
+/// 目录上传同时在传的文件数上限。小文件的耗时几乎全是 open / 读写 / close 的往返（各一个 RTT），
 /// 串行时几千个小文件就是几千轮往返；数据量另由 *_IN_FLIGHT_BYTES 限，这里限的是同时开着的句柄数
 /// （远端远低于 OpenSSH 的 1019，本地远低于 macOS 默认 256 个 fd）。50ms RTT、3000 个小文件实测：
-/// 16 路上传 / 下载 33s / 36s，32 路 17s / 19s。
+/// 16 路上传 / 下载 33s / 36s，32 路 17s / 19s。下载另算，见 [`download_concurrency`]。
 const DIR_FILE_CONCURRENCY: usize = 32;
 
-/// 目录传输时同一层内建目录 / 列目录的并发度。每个 MKDIR 一个 RTT，每次列目录至少三个
-/// （opendir、readdir、close），请求和回复都很小。
+/// 一批小文件下载同时在传的个数（列目录也按它并着列）。耗时几乎全是往返，个数翻倍、时间差不多减半（50ms RTT、
+/// 3000 个小文件，release，bench_small_files：每个文件三个往返时 32 路 19.7s、64 路 11.9s、128 路 7.6s；
+/// 两个往返时 128 路 4.9s、256 路 3.3s）。限的是服务器上同时开着的句柄：服务器通告了上限
+/// （OpenSSH 8.5 起的 limits 扩展，一般 1019）时最多用它的一半——russh-sftp 等到 CLOSE 的回复才给计数减一，
+/// 下一个文件的 OPEN 发出去时上一个的句柄还算着，最多同时算两倍，超了它在本地就拒绝 open；再留几个给
+/// 同一条会话上的列目录、编辑器。没通告的（老 OpenSSH、别家的服务器）不知道能开多少，用 64：CLOSE 排在下一个
+/// OPEN 前面发（见 close_in_background），服务器上同时开着的不超过这个数，和以前 32 路时最坏的情况一样。
+/// 本地不按它占文件描述符：小文件读完了才落盘（见 [`write_local`]）。
+const DOWNLOAD_CONCURRENCY: usize = 256;
+const DOWNLOAD_CONCURRENCY_UNKNOWN_SERVER: usize = 64;
+/// 服务器通告的句柄上限里留给别的操作的个数。
+const HANDLES_KEPT_FREE: u64 = 8;
+
+fn download_concurrency(sftp: &SftpSession) -> usize {
+    concurrency_within(sftp.limits().and_then(|limits| limits.open_handles))
+}
+
+fn concurrency_within(open_handles: Option<u64>) -> usize {
+    match open_handles {
+        Some(handles) => (handles.saturating_sub(HANDLES_KEPT_FREE) / 2).clamp(1, DOWNLOAD_CONCURRENCY as u64) as usize,
+        None => DOWNLOAD_CONCURRENCY_UNKNOWN_SERVER,
+    }
+}
+
+/// 没通告读长度上限的服务器，一次 READ 要这么多：协议只说服务器应该读得了 32768 字节（draft-ietf-secsh-filexfer-02 第 3 节），
+/// OpenSSH 自己的 sftp 客户端也按这么大一块要。OpenSSH 8.5 以前的 sftp-server（CentOS 7、RHEL 8、Ubuntu 20.04、Debian 10）
+/// 不管要多少最多给 64KB，照 255KB 要的话第二块就接不上了。
+const UNADVERTISED_READ_LEN: u64 = 32 * 1024;
+
+/// 小文件第一轮读（[`first_flight`]）最多并着要这么多块：没通告上限的服务器上，不到 SEGMENTED_DOWNLOAD_MIN 的文件正好都在这个数以内。
+/// 服务器通告的读长度小得离谱（一块几个字节）时也只并着要开头这些，后面照旧一块块读，不照它说的一次发几十万个请求。
+const FLIGHT_BLOCKS: u64 = SEGMENTED_DOWNLOAD_MIN.div_ceil(UNADVERTISED_READ_LEN);
+
+/// 小文件第一轮读每个 READ 要多少：服务器一次给得出的量，这样各块正好首尾相接。
+fn read_step(sftp: &SftpSession) -> u64 {
+    step_within(sftp.limits().and_then(|limits| limits.read_len))
+}
+
+fn step_within(read_len: Option<u64>) -> u64 {
+    read_len.unwrap_or(UNADVERTISED_READ_LEN).clamp(1, TRANSFER_CHUNK as u64)
+}
+
+/// 目录上传时同一层内建目录、列链接指向的并发度。每个 MKDIR 一个 RTT，请求和回复都很小。
+/// 下载时列远端目录另按 [`download_concurrency`]。
 const DIR_OP_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]
@@ -1023,15 +1065,22 @@ fn check_cancelled() -> AppResult<()> {
 /// 会话累计下载约一千个文件后，open / 列目录全部报 "handle limit reached"，只能重连。
 /// 写失败过的句柄，shutdown 先逐个取排队的写确认、遇到失败的就报错返回（已取出的出队），这一次不发 CLOSE；
 /// 写确认至多 max_concurrent_writes 个，所以多试几次，最后一次一定轮到 CLOSE。
+/// CLOSE 在这里就发出去（先推一步，回复才交给后台去等）：它排在调用方接下来发的请求前面，服务器先关这个、再开下一个，
+/// 同时开着的句柄不超过同时在传的文件数。整个交给后台任务的话，下一个文件的 OPEN 常常抢在前面，服务器上最多开着两倍：
+/// OpenSSH 同时开到第 129 个句柄时（见 vendor/README.md 的 russh-sftp 补丁一），别家的服务器开到它自己的上限时就出错。
 fn close_in_background(mut file: russh_sftp::client::fs::File) {
+    use futures::FutureExt;
     let attempts = russh_sftp::client::Config::default().max_concurrent_writes + 1;
-    tokio::spawn(async move {
+    let mut closing = Box::pin(async move {
         for _ in 0..attempts {
             if file.shutdown().await.is_ok() {
                 break;
             }
         }
     });
+    if (&mut closing).now_or_never().is_none() {
+        tokio::spawn(closing);
+    }
 }
 
 /// 下载的临时文件：与目标同目录的隐藏文件 `.<名字>.<随机>.sshl-part`，写完（各写句柄都已 flush）commit 时才
@@ -1048,8 +1097,15 @@ impl PartFile {
     /// `mode`：服务器上那个文件的权限位。新文件照它建（同 OpenSSH 的 sftp get：0600 的私钥、.env 下下来也只有自己能读，
     /// 可执行的还能执行），自己总能写，照样受 umask 管；不知道（None）按默认的 0666。覆盖已有文件时 commit 换成它原来的权限。
     async fn create(target: &Path, mode: Option<u32>) -> AppResult<(Self, tokio::fs::File)> {
+        let target = target.to_path_buf();
+        let (part, file) = local_io(move || Self::create_blocking(&target, mode)).await?;
+        Ok((part, tokio::fs::File::from_std(file)))
+    }
+
+    fn create_blocking(target: &Path, mode: Option<u32>) -> AppResult<(Self, std::fs::File)> {
         let mode = mode.map_or(0o666, |mode| mode & 0o777 | 0o200);
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
         let name = target.file_name()
             .ok_or_else(|| AppError::Other(crate::tr!("无效的下载路径: {}", target.display())))?;
         let name = std::ffi::OsStr::from_bytes(&name.as_bytes()[..part_name_len(name.as_bytes())]);
@@ -1058,7 +1114,7 @@ impl PartFile {
             part.push(name);
             part.push(format!(".{:08x}.sshl-part", rand::random::<u32>()));
             let path = target.with_file_name(part);
-            match tokio::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path).await {
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path) {
                 Ok(file) => return Ok((Self { path, committed: false }, file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -1068,27 +1124,99 @@ impl PartFile {
 
     /// 下完换成最终名。覆盖已有文件时沿用它的权限位（可执行脚本不丢 +x）；目标是符号链接时照旧写进链接指向的文件，
     /// 不把链接本身换成普通文件——指向的文件可能在别的目录 / 卷上，rename 不过去，只能拷进去（这一步非原子，同改动前）。
-    async fn commit(mut self, target: &Path) -> AppResult<()> {
-        match tokio::fs::symlink_metadata(target).await {
+    async fn commit(self, target: &Path) -> AppResult<()> {
+        let target = target.to_path_buf();
+        local_io(move || self.commit_blocking(&target)).await
+    }
+
+    fn commit_blocking(mut self, target: &Path) -> AppResult<()> {
+        match std::fs::symlink_metadata(target) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                use tokio::io::AsyncWriteExt;
-                let mut src = tokio::fs::File::open(&self.path).await?;
+                let mut src = std::fs::File::open(&self.path)?;
                 // 不用 fs::copy：它会把临时文件的权限也拷到目标上
-                let mut dst = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).open(target).await?;
-                tokio::io::copy(&mut src, &mut dst).await?;
-                dst.flush().await?;
+                let mut dst = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(target)?;
+                std::io::copy(&mut src, &mut dst)?;
                 // 临时文件交给 Drop 删
                 return Ok(());
             }
             Ok(meta) => {
-                let _ = tokio::fs::set_permissions(&self.path, meta.permissions()).await;
+                let _ = std::fs::set_permissions(&self.path, meta.permissions());
             }
             Err(_) => {}
         }
-        tokio::fs::rename(&self.path, target).await?;
+        std::fs::rename(&self.path, target)?;
         self.committed = true;
         Ok(())
     }
+}
+
+/// 本地文件操作放到阻塞线程上做（同 tokio::fs，只是几步合成一次）。
+async fn local_io<T: Send + 'static>(work: impl FnOnce() -> AppResult<T> + Send + 'static) -> AppResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| AppError::Other(format!("local file task: {e}")))?
+}
+
+/// 同时在落盘的小文件个数：建临时文件、写、换名在一个阻塞任务里做完，文件描述符只在这期间开着。
+/// 一批回复同时到（一个 TCP 包里几十个文件的内容）时不各起一个线程、各占一个描述符：macOS 给图形应用的上限是 256 个。
+static LOCAL_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// 把已经读进内存的小文件写到 `target`：先写临时文件再换成最终名（见 PartFile）。
+async fn write_local(target: &Path, mode: Option<u32>, chunks: Vec<Vec<u8>>) -> AppResult<()> {
+    let _writing = LOCAL_WRITES.acquire().await.map_err(|e| AppError::Other(format!("local file task: {e}")))?;
+    let target = target.to_path_buf();
+    local_io(move || {
+        use std::io::Write;
+        let (part, mut file) = PartFile::create_blocking(&target, mode)?;
+        for chunk in &chunks {
+            file.write_all(chunk)?;
+        }
+        drop(file);
+        part.commit_blocking(&target)
+    })
+    .await
+}
+
+/// 小文件的第一轮读：读到的各块（首尾相接，从 0 开始）、一共多少字节、是不是已经读到头。
+struct Flight {
+    chunks: Vec<Vec<u8>>,
+    len: u64,
+    eof: bool,
+}
+
+/// 小文件打开以后的第一轮：照列目录时的大小 `expected`，把各块的 READ 和「末尾再读一次」同时发出去，一个往返全回来。
+/// 一问一答的话，再小的文件也要读两次（第二次才答 EOF），白等一个往返；几块的文件一块等一个往返。
+/// 是不是读完了只认服务器答的 EOF，不信 `expected`、也不把「读到的比要的少」当成到头：文件可能在列目录之后变长、
+/// 被换成更大的，有的服务器一次给不满。每个 READ 要 `step` 字节（见 [`read_step`]）。回复按偏移接：哪一块接不上
+/// 前面读到的末尾（前一块没给满、文件变短了或变长了），它和后面的都不要，`eof` 为 false，调用方从 `len` 接着一块块读。
+/// `read_at(偏移, 长度)`：读到的字节，到头了为 None。
+async fn first_flight<R, Fut, E>(step: u64, expected: u64, read_at: R) -> Result<Flight, E>
+where
+    R: Fn(u64, u32) -> Fut,
+    Fut: Future<Output = Result<Option<Vec<u8>>, E>>,
+{
+    let step = step.clamp(1, u32::MAX as u64);
+    let blocks = expected.div_ceil(step);
+    let mut offsets: Vec<u64> = (0..blocks.min(FLIGHT_BLOCKS)).map(|i| i * step).collect();
+    if blocks <= FLIGHT_BLOCKS {
+        offsets.push(expected);
+    }
+    let replies = futures::future::join_all(offsets.iter().map(|&offset| read_at(offset, step as u32))).await;
+    let mut flight = Flight { chunks: Vec::new(), len: 0, eof: false };
+    for (offset, reply) in offsets.into_iter().zip(replies) {
+        if offset != flight.len {
+            break;
+        }
+        match reply? {
+            Some(data) => {
+                flight.len += data.len() as u64;
+                flight.chunks.push(data);
+            }
+            None => {
+                flight.eof = true;
+                break;
+            }
+        }
+    }
+    Ok(flight)
 }
 
 impl Drop for PartFile {
@@ -1099,22 +1227,39 @@ impl Drop for PartFile {
     }
 }
 
-/// 单句柄流式下载到 `local_path`（小文件），返回累计字节数。先写临时文件，下完才换成最终名（见 PartFile）。
-/// `mode` 是服务器上这个文件的权限位（见 [`PartFile::create`]）。
+/// 单句柄下载到 `local_path`（小文件），返回累计字节数。两个往返：打开，再一轮把整个文件读回来（见 [`first_flight`]），
+/// 读进内存后落盘（先写临时文件再换成最终名，见 PartFile）。`expected` 是列目录 / stat 时的大小，`mode` 是服务器上
+/// 这个文件的权限位（见 [`PartFile::create`]）。第一轮没读到头（文件变了、服务器一次给不满、大小不知道）就接着一块块读，
+/// 边读边写：不管文件实际多大，内存里最多是第一轮那几块。
 async fn download_small(
     sftp: &SftpSession,
     remote_path: &str,
     local_path: &Path,
     mode: Option<u32>,
-    on_progress: impl FnMut(u64),
+    expected: u64,
+    mut on_progress: impl FnMut(u64),
 ) -> AppResult<u64> {
+    use tokio::io::AsyncSeekExt;
     let mut remote = sftp.open(remote_path).await
         .map_err(|e| AppError::Sftp(format!("open remote {remote_path}: {e}")))?;
     let result = async {
+        let flight = first_flight(read_step(sftp), expected, |offset, len| remote.read_at(offset, len)).await
+            .map_err(|e| AppError::Sftp(format!("read {remote_path}: {e}")))?;
+        check_cancelled()?;
+        on_progress(flight.len);
+        if flight.eof {
+            write_local(local_path, mode, flight.chunks).await?;
+            return Ok(flight.len);
+        }
         let (part, mut local) = PartFile::create(local_path, mode).await?;
-        let transferred = stream_to_local(&mut remote, &mut local, remote_path, on_progress).await?;
+        for chunk in &flight.chunks {
+            local.write_all(chunk).await?;
+        }
+        remote.seek(std::io::SeekFrom::Start(flight.len)).await
+            .map_err(|e| AppError::Sftp(format!("seek {remote_path}: {e}")))?;
+        let rest = stream_to_local(&mut remote, &mut local, remote_path, |read| on_progress(flight.len + read)).await?;
         part.commit(local_path).await?;
-        Ok(transferred)
+        Ok(flight.len + rest)
     }.await;
     close_in_background(remote);
     result
@@ -1267,11 +1412,12 @@ async fn download_large(
     Ok(transferred)
 }
 
-/// 目录下载的文件：小文件按在途字节预算并发（单句柄一问一答，每个文件在途至多一个块）；
+/// 一批要下载的文件：小文件至多 `concurrency` 个同时传，按在途字节预算并发（整个文件一轮读回来，在途的就是它的大小）；
 /// ≥ SEGMENTED_DOWNLOAD_MIN 的大文件在小文件之后逐个分段下载（自带 DOWNLOAD_SEGMENTS 路 READ）。
 /// 两批不重叠，在途 READ 始终 ≤ DOWNLOAD_IN_FLIGHT_BYTES，与单文件分段下载持平。
 async fn download_dir_files<T, FS, FutS, FL, FutL>(
     files: Vec<(T, u64)>,
+    concurrency: usize,
     small: FS,
     large: FL,
 ) -> AppResult<()>
@@ -1283,8 +1429,7 @@ where
 {
     let (large_files, small_files): (Vec<_>, Vec<_>) =
         files.into_iter().partition(|(_, size)| *size >= SEGMENTED_DOWNLOAD_MIN);
-    let small_files = small_files.into_iter().map(|(item, size)| (item, size.min(TRANSFER_CHUNK as u64))).collect();
-    transfer_with_budget(small_files, DIR_FILE_CONCURRENCY, DOWNLOAD_IN_FLIGHT_BYTES, small).await?;
+    transfer_with_budget(small_files, concurrency, DOWNLOAD_IN_FLIGHT_BYTES, small).await?;
     for (item, size) in large_files {
         large(item, size).await?;
     }
@@ -1392,7 +1537,7 @@ async fn download_file_to(
     let transferred = if total >= SEGMENTED_DOWNLOAD_MIN {
         download_large(sftp, &remote_path, Path::new(&local_path), meta.permissions, total, &on_progress).await?
     } else {
-        download_small(sftp, &remote_path, Path::new(&local_path), meta.permissions, &on_progress).await?
+        download_small(sftp, &remote_path, Path::new(&local_path), meta.permissions, total, &on_progress).await?
     };
     // 收尾事件：保证进度条最终走到 100%（节流可能漏掉最后一段）。
     emit_download_progress(events, DownloadProgress {
@@ -1495,18 +1640,72 @@ fn plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
+/// 列目录时最多并着发这么多个 READDIR（见 [`read_dir_batches`]）。
+const READDIR_AHEAD: usize = 32;
+
+/// 把一个目录列完：`readdir()` 要下一批目录项，没有了为 None。服务器一批只给一部分（OpenSSH 一批最多 100 项），
+/// 一问一答的话每批等一个往返，末了还要再等一个才知道没有了：一万个文件的目录是 101 个往返。
+/// 这里几个 READDIR 一起发，从 2 个起（一般的目录正好：一个拿到全部、一个拿到「没有了」），没列完就翻倍，
+/// 到 READDIR_AHEAD 为止；多要的只是多收几句「没有了」。同一个句柄上的请求，协议要求服务器照收到的先后处理、
+/// 结果同一问一答时一样（draft-ietf-secsh-filexfer-02 第 6.1 节）；回复这里照发的先后接。
+async fn read_dir_batches<T, R, Fut, E>(readdir: R) -> Result<Vec<T>, E>
+where
+    R: Fn() -> Fut,
+    Fut: Future<Output = Result<Option<Vec<T>>, E>>,
+{
+    let mut entries = Vec::new();
+    let mut ahead = 2;
+    loop {
+        for batch in futures::future::join_all((0..ahead).map(|_| readdir())).await {
+            match batch? {
+                Some(batch) => entries.extend(batch),
+                None => return Ok(entries),
+            }
+        }
+        ahead = (ahead * 2).min(READDIR_AHEAD);
+    }
+}
+
+/// 一个远端目录里的全部项（名字, 属性），不含 `.` 和 `..`。同 russh-sftp 的 read_dir，少等几个往返：
+/// READDIR 几个一起发（见 [`read_dir_batches`]），关目录句柄的回复不等（请求照样先发出去，见 close_in_background）。
+/// 一般的目录两个往返（原来四个），一万个文件的八个（原来一百零三个）。
+async fn read_dir_ahead(sftp: &SftpSession, dir: &str) -> Result<Vec<(String, Metadata)>, russh_sftp::client::error::Error> {
+    use futures::FutureExt;
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    let raw = sftp.raw();
+    let handle = raw.opendir(dir).await?.handle;
+    let listed = read_dir_batches(|| async {
+        match raw.readdir(handle.as_str()).await {
+            // 空的一批也当成没有了：照协议不会有，真有的话一直要下去没完
+            Ok(batch) if batch.files.is_empty() => Ok(None),
+            Ok(batch) => Ok(Some(batch.files)),
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await;
+    let raw = raw.clone();
+    let mut closing = Box::pin(async move {
+        let _ = raw.close(handle).await;
+    });
+    if (&mut closing).now_or_never().is_none() {
+        tokio::spawn(closing);
+    }
+    Ok(listed?.into_iter().filter(|file| file.filename != "." && file.filename != "..").map(|file| (file.filename, file.attrs)).collect())
+}
+
 /// 列一个远端目录：(名称, 是否目录, 字节数, 权限位)，供 scan_remote 用。同上传（[`scan_local`]）只要目录和普通文件：
 /// 指向文件的符号链接按它指向的文件算（大小、权限都是那个文件的）；指向目录的链接（`lib64 -> lib`、`current -> releases/…`，
 /// 跟进去可能绕回上层）、坏链接、命名管道、套接字、设备不列——以前当成文件去下：读目录报错、打不开坏链接，整个下载失败；
 /// 打开命名管道时 sftp-server 一直等写的人，整条 SFTP 会话卡住。
 async fn list_remote_dir(sftp: &SftpSession, dir: String) -> AppResult<Vec<(String, bool, u64, Option<u32>)>> {
     const TYPE: u32 = 0o170000;
-    let entries = sftp.read_dir(&dir).await
+    let entries = read_dir_ahead(sftp, &dir).await
         .map_err(|e| AppError::Sftp(format!("read_dir {dir}: {e}")))?;
-    let listed: Vec<(String, String, Metadata)> = entries.into_iter().map(|e| {
-        let name = e.file_name();
+    let listed: Vec<(String, String, Metadata)> = entries.into_iter().map(|(name, meta)| {
         let full = join_remote(&dir, &name);
-        (name, full, e.metadata())
+        (name, full, meta)
     }).collect();
     let links: Vec<bool> = listed.iter().map(|(_, _, meta)| meta.permissions.is_some_and(|mode| mode & TYPE == 0o120000)).collect();
     let resolved = follow_symlinks(listed, |full| async move { sftp.metadata(full).await.ok() }).await;
@@ -1523,9 +1722,9 @@ async fn list_remote_dir(sftp: &SftpSession, dir: String) -> AppResult<Vec<(Stri
 }
 
 /// 下载前遍历远端目录。`list` 列出一个远端目录的 (名称, 是否目录, 字节数)。
-/// 逐层遍历，同层各目录并发列（每次至少三个 RTT），结果仍按列表顺序处理，与逐个遍历的顺序一致。
-/// 某个目录列失败后不再开始新的，等在列的都结束再返回错误：直接丢弃会漏关它们开着的远端目录句柄。
-async fn scan_remote<L, Fut>(remote: String, local: PathBuf, list: L) -> AppResult<DirPlan<String, PathBuf>>
+/// 逐层遍历，同层各目录并发列（至多 `concurrency` 个，每次两个 RTT），结果仍按列表顺序处理，与逐个遍历的顺序一致。
+/// 某个目录列失败（或点了停止）后不再开始新的，等在列的都结束再返回错误：直接丢弃会漏关它们开着的远端目录句柄。
+async fn scan_remote<L, Fut>(remote: String, local: PathBuf, concurrency: usize, list: L) -> AppResult<DirPlan<String, PathBuf>>
 where
     L: Fn(String) -> Fut,
     Fut: Future<Output = AppResult<Vec<(String, bool, u64)>>>,
@@ -1543,13 +1742,17 @@ where
                 if failed.load(Ordering::Relaxed) {
                     return Ok(Vec::new());
                 }
-                let listing = list(dir).await;
+                // 目录很多的树光遍历就要一阵子：点了停止，从下一个目录起就不列了
+                let listing = match check_cancelled() {
+                    Ok(()) => list(dir).await,
+                    Err(stopped) => Err(stopped),
+                };
                 if listing.is_err() {
                     failed.store(true, Ordering::Relaxed);
                 }
                 listing
             })
-            .buffered(DIR_OP_CONCURRENCY)
+            .buffered(concurrency.max(1))
             .collect()
             .await;
         let listings = listings.into_iter().collect::<AppResult<Vec<_>>>()?;
@@ -1733,10 +1936,11 @@ async fn download_tree(
     emit: impl Fn(DirCounts),
 ) -> AppResult<()> {
     let sftp_ref = sftp;
+    let concurrency = download_concurrency(sftp);
     // 各文件在服务器上的权限位（列目录时就有）：本地文件照它建，见 PartFile::create
     let modes = Mutex::new(HashMap::new());
     let modes_ref = &modes;
-    let plan = scan_remote(remote_path.to_string(), PathBuf::from(local_path), |dir| async move {
+    let plan = scan_remote(remote_path.to_string(), PathBuf::from(local_path), concurrency, |dir| async move {
         let entries = list_remote_dir(sftp_ref, dir.clone()).await?;
         let mut modes = modes_ref.lock().unwrap();
         Ok(entries.into_iter().map(|(name, is_dir, size, mode)| {
@@ -1757,13 +1961,14 @@ async fn download_tree(
     });
     let progress_ref = &progress;
     download_dir_files(
-        plan.files.into_iter().map(|(remote, local, size)| ((remote, local), size)).collect(),
-        |(remote, local): (String, PathBuf)| async move {
-            download_small(sftp_ref, &remote, &local, modes_ref.get(&remote).copied(), progress_ref.file()).await?;
+        plan.files.into_iter().map(|(remote, local, size)| ((remote, local, size), size)).collect(),
+        concurrency,
+        |(remote, local, size): (String, PathBuf, u64)| async move {
+            download_small(sftp_ref, &remote, &local, modes_ref.get(&remote).copied(), size, progress_ref.file()).await?;
             progress_ref.file_done();
             Ok(())
         },
-        |(remote, local): (String, PathBuf), size| async move {
+        |(remote, local, _): (String, PathBuf, u64), size| async move {
             download_large(sftp_ref, &remote, &local, modes_ref.get(&remote).copied(), size, progress_ref.file()).await?;
             progress_ref.file_done();
             Ok(())
@@ -1771,6 +1976,123 @@ async fn download_tree(
     ).await?;
     progress.finish();
     Ok(())
+}
+
+/// 一批下载里没下成的一个文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedDownload {
+    pub remote_path: String,
+    /// 为什么（给用户看的，说得出是哪个文件）。
+    pub reason: String,
+}
+
+/// 一批文件各下到各自的地方（文件管理里多选的文件）：`files` 是（远程路径, 本地路径）。同文件夹下载一样并着下——
+/// 一个一个下的话每个文件四个往返排着队等：往返 50 毫秒时 100 个小文件实测 22.7 秒，并着下 0.19 秒。
+/// 哪个文件下不了（没权限、没了、不是普通文件、本地写不进去）记下来接着下别的，末了一起交回去，不为一个文件丢下其余的；
+/// 点了停止、连接没了才整个结束。进度同文件夹下载（字节数、几个文件里的第几个），只是没有哪一个路径可报：`remote_path` 是空的。
+pub async fn file_download_files(
+    events: &Events,
+    state: &AppState,
+    session_id: String,
+    files: Vec<(String, String)>,
+) -> AppResult<Vec<FailedDownload>> {
+    let session = state.get(&session_id).await
+        .ok_or_else(|| AppError::SessionNotFound(session_id.clone()))?;
+    let sftp = sftp_for(&session).await?;
+    let files = files.into_iter().map(|(remote, local)| (remote, PathBuf::from(local))).collect();
+    download_files(&sftp, || sftp.is_dead(), files, |c| {
+        emit_download_progress(events, DownloadProgress {
+            session_id: session_id.clone(),
+            remote_path: String::new(),
+            transferred: c.transferred,
+            total: c.total,
+            files_done: Some(c.files_done),
+            files_total: Some(c.files_total),
+        });
+    }).await
+}
+
+/// 一批下载开始前各文件先 STAT 一次（类型、大小、权限位），最多这么多个同时在途：STAT 不占句柄，请求和回复各一百来个字节。
+const STAT_AHEAD: usize = 512;
+
+/// 见 [`file_download_files`]。`dead()`：这条 SFTP 会话是不是已经不能用了（之后的请求全都立刻报错，不必一个个记下来）。
+async fn download_files(
+    sftp: &SftpSession,
+    dead: impl Fn() -> bool,
+    files: Vec<(String, PathBuf)>,
+    emit: impl Fn(DirCounts),
+) -> AppResult<Vec<FailedDownload>> {
+    struct Found {
+        remote: String,
+        local: PathBuf,
+        mode: Option<u32>,
+        size: u64,
+    }
+    let failed = Mutex::new(Vec::new());
+    // 这个文件下不了：是它自己的事就记下来（别的照下），停止了、连接没了就整批结束
+    let give_up = |remote: &str, local: &Path, error: AppError| -> AppResult<()> {
+        if matches!(error, AppError::Cancelled) || dead() {
+            return Err(error);
+        }
+        let reason = match &error {
+            // 服务器那头的错都带着远程路径；本地写不进去的只有系统的一句话，补上是哪个文件
+            AppError::Io(e) => format!("{}: {e}", local.display()),
+            other => other.to_string(),
+        };
+        failed.lock().unwrap().push(FailedDownload { remote_path: remote.to_string(), reason });
+        Ok(())
+    };
+    let give_up = &give_up;
+
+    // 只下普通文件，先看类型再打开（同 download_file_to）；大小、权限位这时候一起拿到
+    let stats: Vec<_> = stream::iter(files)
+        .map(|(remote, local)| async move {
+            let meta = match check_cancelled() {
+                Ok(()) => sftp.metadata(&remote).await.map_err(|e| AppError::Sftp(format!("stat {remote}: {e}"))),
+                Err(stopped) => Err(stopped),
+            };
+            (remote, local, meta)
+        })
+        .buffered(STAT_AHEAD)
+        .collect()
+        .await;
+    let mut found = Vec::with_capacity(stats.len());
+    for (remote, local, meta) in stats {
+        match meta {
+            Ok(meta) if meta.permissions.is_some_and(|mode| mode & 0o170000 != 0o100000) => give_up(&remote, &local, AppError::not_regular_file(&remote))?,
+            Ok(meta) => found.push(Found { remote, local, mode: meta.permissions, size: meta.size.unwrap_or(0) }),
+            Err(error) => give_up(&remote, &local, error)?,
+        }
+    }
+
+    let mut folders: Vec<&Path> = found.iter().filter_map(|file| file.local.parent()).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    for folder in folders {
+        tokio::fs::create_dir_all(folder).await.ok();
+    }
+
+    let (total, files_total) = (found.iter().map(|file| file.size).sum(), found.len() as u64);
+    let progress = DirProgress::new(PROGRESS_INTERVAL, |transferred, files_done| {
+        emit(DirCounts { transferred, total, files_done, files_total });
+    });
+    let progress_ref = &progress;
+    download_dir_files(
+        found.into_iter().map(|file| { let size = file.size; (file, size) }).collect(),
+        download_concurrency(sftp),
+        |file: Found| async move {
+            let done = download_small(sftp, &file.remote, &file.local, file.mode, file.size, progress_ref.file()).await;
+            progress_ref.file_done();
+            done.map(|_| ()).or_else(|error| give_up(&file.remote, &file.local, error))
+        },
+        |file: Found, size| async move {
+            let done = download_large(sftp, &file.remote, &file.local, file.mode, size, progress_ref.file()).await;
+            progress_ref.file_done();
+            done.map(|_| ()).or_else(|error| give_up(&file.remote, &file.local, error))
+        },
+    ).await?;
+    progress.finish();
+    Ok(failed.into_inner().unwrap())
 }
 
 /// 磁盘页：目录里直接放着的、不是目录的东西（名字, 大小）。符号链接不跟随（同 du、本机的扫描）：只算链接自己，
@@ -2047,11 +2369,12 @@ mod tests {
     }
 
     use super::{
-        create_dir_levels, download_dir_files, download_segmented, follow_symlinks, join_remote, parse_id_map,
-        scan_local, scan_remote, segment_ranges, shell_quote, stream_to_local, stream_to_remote,
+        concurrency_within, create_dir_levels, download_dir_files, download_segmented, first_flight, follow_symlinks, join_remote, parse_id_map,
+        read_dir_batches, scan_local, scan_remote, segment_ranges, shell_quote, step_within, stream_to_local, stream_to_remote,
         pick_sudo_password, saved_password_for, split_remote, sudo_extract_command, sudo_failure, transfer_with_budget, DirProgress,
-        DIR_FILE_CONCURRENCY, DIR_OP_CONCURRENCY, DOWNLOAD_IN_FLIGHT_BYTES, DOWNLOAD_SEGMENTS, SEGMENTED_DOWNLOAD_MIN, SFTP_REQUEST_TIMEOUT_SECS,
-        SFTP_STALL, TRANSFER_CHUNK, UPLOAD_IN_FLIGHT_BYTES,
+        DIR_FILE_CONCURRENCY, DIR_OP_CONCURRENCY, DOWNLOAD_CONCURRENCY, DOWNLOAD_CONCURRENCY_UNKNOWN_SERVER, DOWNLOAD_IN_FLIGHT_BYTES,
+        DOWNLOAD_SEGMENTS, FLIGHT_BLOCKS, HANDLES_KEPT_FREE, READDIR_AHEAD, SEGMENTED_DOWNLOAD_MIN, SFTP_REQUEST_TIMEOUT_SECS, SFTP_STALL,
+        TRANSFER_CHUNK, UNADVERTISED_READ_LEN, UPLOAD_IN_FLIGHT_BYTES,
     };
     use super::{staging_from_prepare, su_needs_password, sudo_prepare_command, sudo_write_command, Via};
 
@@ -3109,15 +3432,226 @@ mod tests {
 
     #[tokio::test]
     async fn directory_download_small_files_share_the_in_flight_budget() {
-        // 单句柄下载每个文件在途至多一个块：小于一块的文件按自身大小计，接近一块的按一块计。
-        let peak_for = |size: u64| async move {
+        // 小文件整个一轮读回来，在途的就是它的大小：很小的只受同时传的个数限，接近 SEGMENTED_DOWNLOAD_MIN 的按预算只放得下几个。
+        let peak_for = |size: u64, concurrency: usize| async move {
             let probe = Concurrency::default();
-            let files: Vec<(usize, u64)> = (0..40).map(|i| (i, size)).collect();
-            download_dir_files(files, |_| async { probe.hold().await; Ok(()) }, |_, _| async { Ok(()) }).await.unwrap();
+            let files: Vec<(usize, u64)> = (0..300).map(|i| (i, size)).collect();
+            download_dir_files(files, concurrency, |_| async { probe.hold().await; Ok(()) }, |_, _| async { Ok(()) }).await.unwrap();
             probe.peak()
         };
-        assert_eq!(peak_for(1000).await, DIR_FILE_CONCURRENCY);
-        assert_eq!(peak_for(SEGMENTED_DOWNLOAD_MIN - 1).await as u64, DOWNLOAD_IN_FLIGHT_BYTES / TRANSFER_CHUNK as u64);
+        assert_eq!(peak_for(1000, DOWNLOAD_CONCURRENCY).await, DOWNLOAD_CONCURRENCY);
+        assert_eq!(peak_for(1000, 7).await, 7, "服务器句柄少的时候照给的个数");
+        assert_eq!(peak_for(SEGMENTED_DOWNLOAD_MIN - 1, DOWNLOAD_CONCURRENCY).await as u64, DOWNLOAD_IN_FLIGHT_BYTES / SEGMENTED_DOWNLOAD_MIN);
+        assert_eq!(peak_for(TRANSFER_CHUNK as u64, DOWNLOAD_CONCURRENCY).await as u64, DOWNLOAD_IN_FLIGHT_BYTES / TRANSFER_CHUNK as u64);
+    }
+
+    /// 假的远端文件：`data` 是此刻的内容，一次 READ 最多给 `cap` 字节；记下每次读的偏移。`fail_at` 起的读报错。
+    struct FakeRemote {
+        data: Vec<u8>,
+        cap: usize,
+        fail_at: Option<u64>,
+        asked: Mutex<Vec<u64>>,
+        in_flight: Concurrency,
+    }
+
+    impl FakeRemote {
+        fn new(len: usize, cap: usize) -> Self {
+            Self { data: pattern(len), cap, fail_at: None, asked: Mutex::new(Vec::new()), in_flight: Concurrency::default() }
+        }
+
+        async fn read_at(&self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, String> {
+            self.asked.lock().unwrap().push(offset);
+            self.in_flight.hold().await;
+            if self.fail_at.is_some_and(|at| offset >= at) {
+                return Err(format!("failure at {offset}"));
+            }
+            let start = (offset as usize).min(self.data.len());
+            let end = (start + (len as usize).min(self.cap)).min(self.data.len());
+            Ok((start < end).then(|| self.data[start..end].to_vec()))
+        }
+
+        /// 第一轮读完以后，照调用方的做法从 `len` 接着一块块读到头，拼出整个文件；返回（内容, 第一轮是不是就读到头了）。
+        async fn whole(&self, step: u64, expected: u64) -> (Vec<u8>, bool) {
+            let flight = first_flight(step, expected, |offset, len| self.read_at(offset, len)).await.unwrap();
+            let mut got: Vec<u8> = flight.chunks.concat();
+            assert_eq!(got.len() as u64, flight.len);
+            assert!(self.data.starts_with(&got), "第一轮读到的不是文件开头的那一段");
+            if !flight.eof {
+                while let Some(more) = self.read_at(got.len() as u64, step as u32).await.unwrap() {
+                    got.extend(more);
+                }
+            }
+            (got, flight.eof)
+        }
+    }
+
+    /// 小文件的第一轮读：大小和列目录时一样，各块和末尾那一问一起发出去，一个往返就读到头，不管文件多大（空的、不到一块、
+    /// 正好几块、几块多一点）。
+    #[tokio::test]
+    async fn the_first_flight_reads_an_unchanged_file_in_one_round_trip() {
+        let step = 1000u64;
+        for len in [0usize, 1, 999, 1000, 1001, 2000, 3005] {
+            let remote = FakeRemote::new(len, usize::MAX);
+            let (got, eof) = remote.whole(step, len as u64).await;
+            assert!(got == remote.data, "{len} 字节的文件读错了");
+            assert!(eof, "{len} 字节的文件第一轮没读到头");
+            let asked = remote.asked.lock().unwrap().clone();
+            let mut want: Vec<u64> = (0..(len as u64).div_ceil(step)).map(|i| i * step).collect();
+            want.push(len as u64);
+            assert_eq!(asked, want, "{len} 字节的文件");
+            assert_eq!(remote.in_flight.peak(), want.len(), "{len} 字节：这些读要同时在途，不是一个等一个");
+        }
+    }
+
+    /// 列目录之后文件变了（变长、变短、清空、换成更大的）、服务器一次给不满、大小不知道：第一轮读到的只是开头那一段，
+    /// 说没读到头，接着一块块读下去，拼出来的还是此刻完整的文件——不照列目录时的大小截断，也不把「给得比要的少」当成到头。
+    #[tokio::test]
+    async fn the_first_flight_never_trusts_the_listed_size() {
+        let step = 1000u64;
+        // (此刻的大小, 列目录时的大小, 服务器一次最多给多少)
+        let cases = [
+            (1200usize, 1000u64, usize::MAX), // 日志又写了几行
+            (1010, 1000, usize::MAX),         // 正好一块的文件多了一点：末尾那一问读到了多出来的
+            (5000, 100, usize::MAX),          // 换成了大得多的
+            (5000, 0, usize::MAX),            // 大小不知道
+            (400, 3000, usize::MAX),          // 变短了
+            (1000, 3000, usize::MAX),         // 短到正好一块
+            (0, 3000, usize::MAX),            // 清空了
+            (3005, 3005, 300),                // 服务器一次只给 300 字节
+            (900, 900, 300),
+            (300, 300, 300),                  // 一次给得完的照样一轮读完
+        ];
+        for (len, expected, cap) in cases {
+            let remote = FakeRemote::new(len, cap);
+            let (got, _) = remote.whole(step, expected).await;
+            assert!(got == remote.data, "此刻 {len} 字节、列目录时 {expected} 字节、一次最多给 {cap} 字节：读出来 {} 字节", got.len());
+        }
+        // 只有服务器明说到头了才算读完
+        for (len, expected, cap, eof) in [(1200, 1000, usize::MAX, false), (0, 3000, usize::MAX, true), (1000, 3000, usize::MAX, true), (3005, 3005, 300, false), (300, 300, 300, true)] {
+            let remote = FakeRemote::new(len, cap);
+            assert_eq!(remote.whole(step, expected).await.1, eof, "此刻 {len} 字节、列目录时 {expected} 字节、一次最多给 {cap} 字节");
+        }
+    }
+
+    /// 读出错：接得上的那一块出错就是出错；前面已经接不上了（文件变短），后面那几问的错不算——接着读的时候真有错会再碰到。
+    #[tokio::test]
+    async fn the_first_flight_reports_a_read_error_in_the_part_it_uses() {
+        let mut remote = FakeRemote::new(3000, usize::MAX);
+        remote.fail_at = Some(2000);
+        let failed = first_flight(1000, 3000, |offset, len| remote.read_at(offset, len)).await;
+        assert_eq!(failed.err().as_deref(), Some("failure at 2000"));
+
+        let mut remote = FakeRemote::new(400, usize::MAX);
+        remote.fail_at = Some(1000);
+        let flight = first_flight(1000, 3000, |offset, len| remote.read_at(offset, len)).await.unwrap();
+        assert_eq!((flight.len, flight.eof), (400, false));
+    }
+
+    /// 第一轮并着要的块数有上限：服务器通告的读长度小得离谱时不照它一次发几十万个请求，开头这些之后一块块读。
+    /// 没通告上限的服务器按协议保证的 32KB 一块要，不到分段下载门槛的文件都在这个数以内。
+    #[tokio::test]
+    async fn the_first_flight_sends_a_bounded_number_of_reads() {
+        let remote = FakeRemote::new(5_000, usize::MAX);
+        let (got, eof) = remote.whole(1, 5_000).await;
+        assert!(got == remote.data);
+        assert!(!eof);
+        assert_eq!(remote.in_flight.peak() as u64, FLIGHT_BLOCKS);
+
+        assert_eq!(step_within(None), UNADVERTISED_READ_LEN);
+        assert_eq!(step_within(Some(261_120)), TRANSFER_CHUNK as u64, "OpenSSH 8.5 起通告的");
+        assert_eq!(step_within(Some(1 << 30)), TRANSFER_CHUNK as u64);
+        assert_eq!(step_within(Some(4096)), 4096);
+        let largest_small = SEGMENTED_DOWNLOAD_MIN - 1;
+        assert!(largest_small.div_ceil(UNADVERTISED_READ_LEN) <= FLIGHT_BLOCKS);
+        let remote = FakeRemote::new(largest_small as usize, 64 * 1024);
+        assert!(remote.whole(step_within(None), largest_small).await.1, "老的 OpenSSH（一次最多 64KB）上最大的小文件也一轮读完");
+    }
+
+    /// 假的远端目录：每个 READDIR 给下一批（`Err` 是这一问出错），给完了答「没有了」。记下 READDIR 是几个一起发的。
+    struct FakeDir {
+        batches: Mutex<std::collections::VecDeque<Result<Vec<u32>, String>>>,
+        in_flight: AtomicUsize,
+        waves: Mutex<Vec<usize>>,
+    }
+
+    impl FakeDir {
+        fn new(batches: Vec<Result<Vec<u32>, String>>) -> Self {
+            Self { batches: Mutex::new(batches.into()), in_flight: AtomicUsize::new(0), waves: Mutex::new(Vec::new()) }
+        }
+
+        /// `count` 项，一批 `per_batch` 项。
+        fn of(count: u32, per_batch: usize) -> Self {
+            let all: Vec<u32> = (0..count).collect();
+            Self::new(all.chunks(per_batch).map(|batch| Ok(batch.to_vec())).collect())
+        }
+
+        async fn readdir(&self) -> Result<Option<Vec<u32>>, String> {
+            // 请求在第一次轮询时就发出去了：服务器按收到的先后，这一问拿到的就是下一批
+            let batch = self.batches.lock().unwrap().pop_front();
+            if self.in_flight.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.waves.lock().unwrap().push(0);
+            }
+            *self.waves.lock().unwrap().last_mut().unwrap() += 1;
+            tokio::task::yield_now().await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            batch.transpose()
+        }
+
+        fn waves(&self) -> Vec<usize> {
+            self.waves.lock().unwrap().clone()
+        }
+    }
+
+    /// 列目录：一般的目录（一批就给完）两个 READDIR 一起发，一个往返列完；大目录成倍地多发，一万个文件 7 个往返（一问一答要 101 个）。
+    /// 目录项一个不多、一个不少，先后照服务器给的。
+    #[tokio::test]
+    async fn a_directory_is_listed_in_a_few_round_trips() {
+        let empty = FakeDir::of(0, 100);
+        assert_eq!(read_dir_batches(|| empty.readdir()).await.unwrap(), Vec::<u32>::new());
+        assert_eq!(empty.waves(), [2]);
+
+        let usual = FakeDir::of(12, 100);
+        assert_eq!(read_dir_batches(|| usual.readdir()).await.unwrap(), (0..12).collect::<Vec<_>>());
+        assert_eq!(usual.waves(), [2], "一个拿到全部、一个拿到「没有了」");
+
+        let large = FakeDir::of(10_000, 100);
+        assert_eq!(read_dir_batches(|| large.readdir()).await.unwrap(), (0..10_000).collect::<Vec<_>>());
+        assert_eq!(large.waves(), [2, 4, 8, 16, 32, 32, 32]);
+        assert!(large.waves().iter().all(|wave| *wave <= READDIR_AHEAD));
+    }
+
+    /// 列到一半出错就是出错；服务器答了「没有了」目录就列完了，同一轮里排在它后面多要的那几问答什么都不算。
+    #[tokio::test]
+    async fn a_listing_fails_on_an_error_before_the_end_only() {
+        let failing = FakeDir::new(vec![Ok(vec![1]), Ok(vec![2]), Err("Permission denied".into()), Ok(vec![3])]);
+        assert_eq!(read_dir_batches(|| failing.readdir()).await, Err("Permission denied".to_string()));
+
+        // 第二轮的四问：第一问拿到最后一批，第二问是「没有了」，后两问出错
+        let done = FakeDir::new(vec![Ok(vec![1]), Ok(vec![2]), Ok(vec![3])]);
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let after = || async {
+            match done.readdir().await {
+                Ok(None) if ended.swap(true, Ordering::SeqCst) => Err("Failure".to_string()),
+                other => other,
+            }
+        };
+        assert_eq!(read_dir_batches(after).await.unwrap(), [1, 2, 3]);
+        assert_eq!(done.waves(), [2, 4]);
+    }
+
+    /// 同时下几个：服务器通告了句柄上限就不超过它的一半（CLOSE 的回复没到时上一个的句柄还算着），再留几个给别的操作；
+    /// 没通告的用保守的个数。
+    #[test]
+    fn download_concurrency_stays_within_the_servers_handles() {
+        assert_eq!(concurrency_within(Some(1019)), DOWNLOAD_CONCURRENCY, "OpenSSH 8.5 起通告 1019");
+        assert_eq!(concurrency_within(Some(64)), 28);
+        assert_eq!(concurrency_within(Some(9)), 1);
+        assert_eq!(concurrency_within(Some(1)), 1, "再少也得能传");
+        assert_eq!(concurrency_within(None), DOWNLOAD_CONCURRENCY_UNKNOWN_SERVER);
+        for handles in 1..2000 {
+            let files = concurrency_within(Some(handles)) as u64;
+            assert!(files == 1 || 2 * files + HANDLES_KEPT_FREE <= handles, "{handles} 个句柄时同时传 {files} 个");
+        }
     }
 
     #[tokio::test]
@@ -3130,6 +3664,7 @@ mod tests {
 
         download_dir_files(
             files,
+            DOWNLOAD_CONCURRENCY,
             |name| {
                 let (in_flight, seen) = (in_flight.clone(), small_seen.clone());
                 async move {
@@ -3162,6 +3697,7 @@ mod tests {
 
         let failed = download_dir_files(
             vec![("big", min)],
+            DOWNLOAD_CONCURRENCY,
             |_| async { Ok(()) },
             |name, _| async move { Err(AppError::Sftp(format!("{name} failed"))) },
         ).await;
@@ -3403,7 +3939,7 @@ mod tests {
             }
         };
 
-        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), list).await.unwrap();
+        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list).await.unwrap();
         assert_eq!(plan.dirs, [vec![PathBuf::from("/l")], vec![PathBuf::from("/l/sub")], vec![PathBuf::from("/l/sub/deeper")]]);
         assert_eq!(
             plan.files,
@@ -3414,7 +3950,7 @@ mod tests {
         );
         assert_eq!(plan.total_bytes(), 8);
 
-        let missing = scan_remote("/nope".to_string(), PathBuf::from("/l"), list).await;
+        let missing = scan_remote("/nope".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list).await;
         assert!(matches!(missing, Err(AppError::Sftp(msg)) if msg.contains("/nope")));
     }
 
@@ -3426,7 +3962,7 @@ mod tests {
                 let list = |dir: String| async move {
                     Ok(if dir == "/r" { vec![("ok.txt".to_string(), false, 1), (bad.to_string(), is_dir, 1)] } else { Vec::new() })
                 };
-                let result = scan_remote("/r".to_string(), PathBuf::from("/l"), list).await;
+                let result = scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list).await;
                 assert!(matches!(result, Err(AppError::Sftp(_))), "{bad:?} 应该被拒绝");
             }
         }
@@ -3434,7 +3970,7 @@ mod tests {
         let list = |dir: String| async move {
             Ok(if dir == "/r" { vec![("..hidden".to_string(), false, 1), ("a\\b c".to_string(), false, 1), ("...".to_string(), true, 0)] } else { Vec::new() })
         };
-        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), list).await.unwrap();
+        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list).await.unwrap();
         assert_eq!(plan.files.len(), 2);
         assert_eq!(plan.dirs[1], [PathBuf::from("/l/...")]);
     }
@@ -3475,7 +4011,7 @@ mod tests {
         let probe = Concurrency::default();
         let listed = Mutex::new(Vec::<String>::new());
         let (tree, probe_ref, listed_ref) = (&tree, &probe, &listed);
-        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), |dir: String| async move {
+        let plan = scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, |dir: String| async move {
             // 列子目录时父目录一定已经列完（子目录名就是从父目录的列表里来的）。
             if dir != "/r" {
                 assert!(listed_ref.lock().unwrap().iter().any(|d| d == parent_of(&dir)), "{dir} listed before its parent");
@@ -3655,13 +4191,32 @@ mod tests {
             finished_ref.lock().unwrap().push(dir);
             Ok(Vec::new())
         };
-        let result = scan_remote("/r".to_string(), PathBuf::from("/l"), list).await;
+        let result = scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list).await;
         assert!(matches!(result, Err(AppError::Sftp(msg)) if msg.contains("/r/d00")));
         let (started, finished) = (started.into_inner().unwrap(), finished.into_inner().unwrap());
         // 减去立即返回的 /r 和 /r/d00
         assert!(started.len() > 2);
         assert_eq!(finished.len(), started.len() - 2, "every started listing must run to completion");
         assert!(started.len() - 1 <= DIR_OP_CONCURRENCY, "no new listings may start after the failure");
+    }
+
+    /// 文件夹下载还在遍历目录时点了停止：从下一个目录起不再列，以「已停止」结束，不等整棵树列完。
+    #[tokio::test]
+    async fn scan_remote_stops_listing_when_the_transfer_is_stopped() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listed = AtomicUsize::new(0);
+        let (stop_ref, listed_ref) = (&stop, &listed);
+        // 一层一个目录、一千层深的树；列到第十个目录时点了停止
+        let list = |_: String| async move {
+            let nth = listed_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            if nth == 10 {
+                stop_ref.store(true, Ordering::Relaxed);
+            }
+            Ok(if nth < 1000 { vec![("deeper".to_string(), true, 0)] } else { Vec::new() })
+        };
+        let result = super::cancellable(stop.clone(), scan_remote("/r".to_string(), PathBuf::from("/l"), DIR_OP_CONCURRENCY, list)).await;
+        assert!(matches!(result, Err(AppError::Cancelled)), "{:?}", result.map(|plan| plan.files.len()));
+        assert_eq!(listed.load(Ordering::SeqCst), 10, "停止以后一个目录都没再列");
     }
 
     /// 目录里的全部条目名（含隐藏的临时文件），排好序。
@@ -3674,14 +4229,25 @@ mod tests {
     }
 
     /// 下载中途失败 / 被取消时不留残片：用进程内的 SFTP 服务端跑真实的下载函数（download_small / download_large / download_tree）。
+    /// 往磁盘上写几百个文件的测试拿着卷锁跑（`disk_scan::volume_lock`）：同时在跑的、看系统改动记录的那几个测试
+    /// 在卷上有大批改动时会丢记录（实测：不拿锁时全量测试六遍里失败两遍）。锁在异步块外面拿，不跨 await。
+    fn writing_many_files<T>(test: impl std::future::Future<Output = T>) -> T {
+        let _volume = crate::disk_scan::volume_lock::writing();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test)
+    }
+
     mod atomic_download {
-        use super::super::{download_large, download_small, download_tree, PartFile, DOWNLOAD_SEGMENTS, SEGMENTED_DOWNLOAD_MIN, TRANSFER_CHUNK};
+        use super::super::{
+            cancellable, download_dir_files, download_files, download_large, download_small, download_tree, list_remote_dir, AppError, DirCounts, FailedDownload,
+            PartFile, DOWNLOAD_SEGMENTS, SEGMENTED_DOWNLOAD_MIN, TRANSFER_CHUNK, UNADVERTISED_READ_LEN,
+        };
         use super::{dir_names, pattern};
         use russh_sftp::client::SftpSession;
-        use russh_sftp::protocol::{Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode};
+        use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode};
         use std::collections::{HashMap, HashSet};
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
         use tokio::sync::Notify;
 
         #[derive(Clone, Copy)]
@@ -3693,9 +4259,22 @@ mod tests {
         }
 
         /// 进程内的 SFTP 服务端（russh-sftp 的 server 端，经内存管道接到客户端）。文件放在内存里，只有一层目录。
+        /// 不通告上限（limits 扩展），同 OpenSSH 8.5 以前的服务器。
         struct MemSftp {
             files: HashMap<String, (Vec<u8>, Option<ReadFault>)>,
             listed: HashSet<String>,
+            /// 一次 READ 最多给这么多字节，要得再多也一样。
+            read_cap: usize,
+            open: Arc<OpenFiles>,
+        }
+
+        /// 服务器上此刻开着几个文件，最多的时候几个；目录句柄另数。
+        #[derive(Default)]
+        struct OpenFiles {
+            now: AtomicUsize,
+            peak: AtomicUsize,
+            dirs_now: AtomicUsize,
+            dirs_peak: AtomicUsize,
         }
 
         impl russh_sftp::server::Handler for MemSftp {
@@ -3709,10 +4288,17 @@ mod tests {
                 if !self.files.contains_key(&filename) {
                     return Err(StatusCode::NoSuchFile);
                 }
+                let now = self.open.now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.open.peak.fetch_max(now, Ordering::SeqCst);
                 Ok(Handle { id, handle: filename })
             }
 
             async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+                if self.files.contains_key(&handle) {
+                    self.open.now.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    self.open.dirs_now.fetch_sub(1, Ordering::SeqCst);
+                }
                 self.listed.remove(&handle);
                 Ok(Status { id, status_code: StatusCode::Ok, error_message: "Ok".into(), language_tag: "en-US".into() })
             }
@@ -3728,11 +4314,21 @@ mod tests {
                 if start == data.len() {
                     return Err(StatusCode::Eof);
                 }
-                let end = (start + len as usize).min(data.len());
+                let end = (start + (len as usize).min(self.read_cap)).min(data.len());
                 Ok(Data { id, data: data[start..end].to_vec() })
             }
 
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+                let (data, _) = self.files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+                let mut attrs = FileAttributes::empty();
+                attrs.size = Some(data.len() as u64);
+                attrs.permissions = Some(0o100644);
+                Ok(Attrs { id, attrs })
+            }
+
             async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+                let now = self.open.dirs_now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.open.dirs_peak.fetch_max(now, Ordering::SeqCst);
                 Ok(Handle { id, handle: path })
             }
 
@@ -3753,10 +4349,15 @@ mod tests {
         }
 
         async fn serve(files: Vec<(&str, Vec<u8>, Option<ReadFault>)>) -> SftpSession {
+            serve_with(files, usize::MAX).await.0
+        }
+
+        async fn serve_with(files: Vec<(&str, Vec<u8>, Option<ReadFault>)>, read_cap: usize) -> (SftpSession, Arc<OpenFiles>) {
             let (client, server) = tokio::io::duplex(1 << 20);
             let files = files.into_iter().map(|(path, data, fault)| (path.to_string(), (data, fault))).collect();
-            russh_sftp::server::run(server, MemSftp { files, listed: HashSet::new() }).await;
-            SftpSession::new(client).await.unwrap()
+            let open = Arc::new(OpenFiles::default());
+            russh_sftp::server::run(server, MemSftp { files, listed: HashSet::new(), read_cap, open: open.clone() }).await;
+            (SftpSession::new(client).await.unwrap(), open)
         }
 
         fn local_dir() -> PathBuf {
@@ -3834,10 +4435,15 @@ mod tests {
             let dir = local_dir();
             std::fs::write(dir.join("existing"), b"keep me").unwrap();
             for target in ["fresh", "existing"] {
-                let written = AtomicU64::new(0);
-                let err = download_small(&sftp, "/small", &dir.join(target), None, |t| written.store(t, Ordering::SeqCst)).await.unwrap_err();
+                // 第一轮读里就出错：本地什么都还没建
+                let err = download_small(&sftp, "/small", &dir.join(target), None, 3 * chunk, |_| {}).await.unwrap_err();
                 assert!(err.to_string().contains("read /small"), "{err}");
-                assert_eq!(written.into_inner(), 2 * chunk, "前提：出错前已经写了一部分");
+                assert_eq!(dir_names(&dir), ["existing"], "小文件第一轮读失败后：{target}");
+                // 列目录时还只有 100 字节的文件：第一轮没读到头，接着一块块读、边读边写，读到后面出错
+                let written = AtomicU64::new(0);
+                let err = download_small(&sftp, "/small", &dir.join(target), None, 100, |t| written.store(t, Ordering::SeqCst)).await.unwrap_err();
+                assert!(err.to_string().contains("read /small"), "{err}");
+                assert!(written.into_inner() >= chunk, "前提：出错前已经写了一部分");
                 assert_eq!(dir_names(&dir), ["existing"], "小文件下载失败后：{target}");
                 assert!(std::fs::read(dir.join("existing")).unwrap() == b"keep me", "原有的同名文件被改了");
 
@@ -3860,14 +4466,21 @@ mod tests {
             std::fs::write(dir.join("existing"), b"keep me").unwrap();
             for target in ["fresh", "existing"] {
                 let target_path = dir.join(target);
-                // 卡住后整个会话不再回复，每次都要新的服务端
+                // 卡住后整个会话不再回复，每次都要新的服务端。列目录时还只有 100 字节：第一轮没读到头，接着一块块读、边读边写，卡在后面
                 let sftp = serve(vec![("/small", pattern(3 * TRANSFER_CHUNK), Some(ReadFault::Hang(chunk)))]).await;
                 let reached = Notify::new();
                 tokio::select! {
-                    r = download_small(&sftp, "/small", &target_path, None, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
+                    r = download_small(&sftp, "/small", &target_path, None, 100, |t| if t >= chunk { reached.notify_one() }) => panic!("应当卡住：{r:?}"),
                     () = reached.notified() => {}
                 }
                 assert_eq!(dir_names(&dir), ["existing"], "小文件下载取消后：{target}");
+                assert!(std::fs::read(dir.join("existing")).unwrap() == b"keep me", "原有的同名文件被改了");
+
+                // 卡在第一轮读里
+                let sftp = serve(vec![("/small", pattern(3 * TRANSFER_CHUNK), Some(ReadFault::Hang(chunk)))]).await;
+                let stuck = tokio::time::timeout(std::time::Duration::from_millis(200), download_small(&sftp, "/small", &target_path, None, 3 * chunk, |_| {})).await;
+                assert!(stuck.is_err(), "应当卡住：{stuck:?}");
+                assert_eq!(dir_names(&dir), ["existing"], "小文件第一轮读取消后：{target}");
                 assert!(std::fs::read(dir.join("existing")).unwrap() == b"keep me", "原有的同名文件被改了");
 
                 // 最后一段读完第一块后卡住：卡住前一定已经写了数据
@@ -3893,12 +4506,176 @@ mod tests {
             let longer = vec![b'x'; large.len() + 1000];
             std::fs::write(dir.join("small"), &longer).unwrap();
             std::fs::write(dir.join("large"), &longer).unwrap();
-            assert_eq!(download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap(), small.len() as u64);
+            // 两条路：一轮读完的（大小和列目录时一样），和没读到头接着一块块读的（大小不知道）
+            for expected in [small.len() as u64, 0] {
+                std::fs::write(dir.join("small"), &longer).unwrap();
+                assert_eq!(download_small(&sftp, "/small", &dir.join("small"), None, expected, |_| {}).await.unwrap(), small.len() as u64);
+                assert!(std::fs::read(dir.join("small")).unwrap() == small, "照 {expected} 字节读的");
+            }
             assert_eq!(download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap(), large.len() as u64);
             assert_eq!(dir_names(&dir), ["large", "small"]);
-            assert!(std::fs::read(dir.join("small")).unwrap() == small);
             assert!(std::fs::read(dir.join("large")).unwrap() == large);
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 小文件照列目录时的大小一轮读回来；列目录之后它变了（变长、变短、清空）、大小不知道、服务器一次给不满（老 OpenSSH 最多 64KB，
+        /// 有的只给 32KB 甚至更少）时，下下来的还是此刻完整的文件：不照旧大小截断，原来更长的本地文件也不留尾巴。
+        #[tokio::test]
+        async fn a_small_file_downloads_whole_whatever_size_it_was_listed_with() {
+            let block = UNADVERTISED_READ_LEN as usize;
+            for read_cap in [usize::MAX, 2 * block, block, 1000] {
+                for len in [0, 1, 100, block - 1, block, block + 1, 3 * block + 5, TRANSFER_CHUNK + 7] {
+                    let data = pattern(len);
+                    let (sftp, _) = serve_with(vec![("/f", data.clone(), None)], read_cap).await;
+                    let dir = local_dir();
+                    let (len, block) = (len as u64, block as u64);
+                    for expected in [len, 0, 1, 99, len + 1, len / 2, len.saturating_sub(1), 2 * len + block, 10 * block] {
+                        std::fs::write(dir.join("f"), vec![b'x'; data.len() + 1000]).unwrap();
+                        let progress = AtomicU64::new(0);
+                        let got = download_small(&sftp, "/f", &dir.join("f"), None, expected, |t| progress.store(t, Ordering::SeqCst)).await.unwrap();
+                        let case = format!("此刻 {len} 字节、列目录时 {expected} 字节、一次最多给 {read_cap} 字节");
+                        assert_eq!(got, len, "{case}");
+                        assert_eq!(progress.into_inner(), len, "进度没走到头：{case}");
+                        assert!(std::fs::read(dir.join("f")).unwrap() == data, "{case}");
+                    }
+                    assert_eq!(dir_names(&dir), ["f"], "不留临时文件");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
+
+        /// 第一轮读回来时已经点了停止：不落盘，原有的同名文件不动。
+        #[tokio::test]
+        async fn a_small_download_stopped_during_its_first_flight_writes_nothing() {
+            let sftp = serve(vec![("/f", pattern(1000), None)]).await;
+            let dir = local_dir();
+            std::fs::write(dir.join("existing"), b"keep me").unwrap();
+            for target in ["fresh", "existing"] {
+                let stopped = Arc::new(AtomicBool::new(true));
+                let result = cancellable(stopped, download_small(&sftp, "/f", &dir.join(target), None, 1000, |_| {})).await;
+                assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+                assert_eq!(dir_names(&dir), ["existing"]);
+                assert!(std::fs::read(dir.join("existing")).unwrap() == b"keep me");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 一批小文件并着下：关文件的请求排在下一个文件的打开请求前面，服务器上同时开着的文件不超过同时在传的个数。
+        /// 关文件整个交给后台任务的话下一个文件先打开，服务器上同时开着的多出来（最多两倍）：OpenSSH 同时开到第 129 个、
+        /// 别家开到它自己的上限时就出错。
+        #[test]
+        fn the_server_never_has_more_files_open_than_are_being_downloaded() {
+            super::writing_many_files(async {
+                const AT_ONCE: usize = 4;
+                let files: Vec<(String, Vec<u8>)> = (0..60).map(|i| (format!("/r/f{i:02}"), pattern(100 + i))).collect();
+                let (sftp, open) = serve_with(files.iter().map(|(path, data)| (path.as_str(), data.clone(), None)).collect(), usize::MAX).await;
+                let dir = local_dir();
+                let (sftp_ref, dir_ref) = (&sftp, &dir);
+                let items = files.iter().map(|(path, data)| ((path.clone(), data.len() as u64), data.len() as u64)).collect();
+                download_dir_files(
+                    items,
+                    AT_ONCE,
+                    |(path, size): (String, u64)| async move {
+                        download_small(sftp_ref, &path, &dir_ref.join(&path["/r/".len()..]), None, size, |_| {}).await.map(|_| ())
+                    },
+                    |_, _| async { Ok(()) },
+                ).await.unwrap();
+                for (path, data) in &files {
+                    assert!(std::fs::read(dir.join(&path["/r/".len()..])).unwrap() == *data, "{path}");
+                }
+                let peak = open.peak.load(Ordering::SeqCst);
+                assert_eq!(peak, AT_ONCE, "服务器上同时开着的文件");
+                std::fs::remove_dir_all(&dir).unwrap();
+            })
+        }
+
+        /// 多选的一批文件（小的、几块的、要分段下的）并着下，各落在各自的地方（目录没有就建）；进度走到头。
+        /// 读出错的那个记下来、不留残片，别的照下完——不像文件夹下载那样一个出错就整个停。
+        #[test]
+        fn a_batch_of_files_downloads_the_rest_when_one_fails() {
+            super::writing_many_files(async {
+                let chunk = TRANSFER_CHUNK as u64;
+                let large = pattern(SEGMENTED_DOWNLOAD_MIN as usize + 7);
+                let mut remote: Vec<(String, Vec<u8>, Option<ReadFault>)> = (0..40).map(|i| (format!("/r/f{i:02}"), pattern(i * 3000), None)).collect();
+                remote.push(("/r/large".into(), large.clone(), None));
+                remote.push(("/elsewhere/other".into(), pattern(10), None));
+                remote.push(("/r/bad".into(), pattern(3 * TRANSFER_CHUNK), Some(ReadFault::Fail(chunk))));
+                remote.push(("/r/bad-large".into(), large.clone(), Some(ReadFault::Fail(SEGMENTED_DOWNLOAD_MIN - chunk))));
+                let sftp = serve(remote.iter().map(|(path, data, fault)| (path.as_str(), data.clone(), *fault)).collect()).await;
+                let dir = local_dir();
+                let local = |path: &str| match path.strip_prefix("/r/") {
+                    Some(name) => dir.join("here").join(name),
+                    None => dir.join("there/deeper/other"),
+                };
+                let mut files: Vec<(String, PathBuf)> = remote.iter().map(|(path, ..)| (path.clone(), local(path))).collect();
+                files.insert(5, ("/r/gone".into(), dir.join("here/gone")));
+                // 本地那头写不进去的一个：目标是个装着东西的文件夹
+                let taken = local("/r/f07");
+                std::fs::create_dir_all(taken.join("kept")).unwrap();
+                let last = Mutex::new(None);
+                let failed = download_files(&sftp, || false, files, |counts: DirCounts| *last.lock().unwrap() = Some(counts)).await.unwrap();
+
+                let mut names: Vec<&str> = failed.iter().map(|file| file.remote_path.as_str()).collect();
+                names.sort();
+                assert_eq!(names, ["/r/bad", "/r/bad-large", "/r/f07", "/r/gone"]);
+                for FailedDownload { remote_path, reason } in &failed {
+                    // 原因里说得出是哪个文件：服务器那头的带远程路径，本地写不进去的带本地路径
+                    let named = match remote_path.as_str() {
+                        "/r/gone" => "stat /r/gone".to_string(),
+                        "/r/f07" => taken.display().to_string(),
+                        other => format!("read {other}"),
+                    };
+                    assert!(reason.contains(&named), "{remote_path}: {reason}");
+                }
+                for (path, data, fault) in &remote {
+                    if fault.is_none() && path != "/r/f07" {
+                        assert!(std::fs::read(local(path)).unwrap() == *data, "{path}");
+                    }
+                }
+                assert_eq!(dir_names(&taken), ["kept"], "原来的文件夹没动");
+                assert_eq!(dir_names(&dir.join("here")).len(), 41, "下不了的不留残片、不留临时文件：{:?}", dir_names(&dir.join("here")));
+                let counts = last.into_inner().unwrap().expect("没报进度");
+                assert_eq!((counts.files_done, counts.files_total), (44, 44), "没了的那个不算在内");
+                assert_eq!(counts.total, remote.iter().map(|(_, data, _)| data.len() as u64).sum::<u64>());
+                std::fs::remove_dir_all(&dir).unwrap();
+            })
+        }
+
+        /// 一批文件下到一半连接没了（之后每个请求都立刻报错）或者点了停止：整批结束，不把剩下的几百个一个个记成「下不了」。
+        #[tokio::test]
+        async fn a_batch_of_files_ends_when_the_session_is_gone_or_it_is_stopped() {
+            let remote: Vec<(String, Vec<u8>, Option<ReadFault>)> =
+                (0..20).map(|i| (format!("/r/f{i:02}"), pattern(1000), (i == 3).then_some(ReadFault::Fail(0)))).collect();
+            let files = |dir: &std::path::Path| remote.iter().map(|(path, ..)| (path.clone(), dir.join(&path[3..]))).collect::<Vec<_>>();
+            let serve_all = || serve(remote.iter().map(|(path, data, fault)| (path.as_str(), data.clone(), *fault)).collect());
+
+            let dir = local_dir();
+            let gone = download_files(&serve_all().await, || true, files(&dir), |_| {}).await;
+            assert!(matches!(&gone, Err(AppError::Sftp(reason)) if reason.contains("read /r/f03")), "{gone:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            let dir = local_dir();
+            let stopped = cancellable(Arc::new(AtomicBool::new(true)), download_files(&serve_all().await, || false, files(&dir), |_| {})).await;
+            assert!(matches!(stopped, Err(AppError::Cancelled)), "{stopped:?}");
+            assert!(dir_names(&dir).is_empty(), "停止以后什么都没写：{:?}", dir_names(&dir));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// 一批目录并着列：关目录的请求也排在下一个目录的打开请求前面，服务器上同时开着的目录句柄不超过同时在列的个数。
+        #[tokio::test]
+        async fn the_server_never_has_more_directories_open_than_are_being_listed() {
+            use futures::StreamExt;
+            const AT_ONCE: usize = 4;
+            let files: Vec<String> = (0..40).map(|i| format!("/r/d{i:02}/f")).collect();
+            let (sftp, open) = serve_with(files.iter().map(|path| (path.as_str(), pattern(10), None)).collect(), usize::MAX).await;
+            let sftp_ref = &sftp;
+            let listings: Vec<_> = futures::stream::iter(0..40)
+                .map(|i| async move { list_remote_dir(sftp_ref, format!("/r/d{i:02}")).await.unwrap() })
+                .buffered(AT_ONCE)
+                .collect()
+                .await;
+            assert!(listings.iter().all(|entries| entries.len() == 1 && entries[0].0 == "f"), "{listings:?}");
+            assert_eq!(open.dirs_peak.load(Ordering::SeqCst), AT_ONCE, "服务器上同时开着的目录句柄");
         }
 
         /// 覆盖已有文件时沿用它的权限位（如可执行脚本的 +x）；目标是符号链接时写进链接指向的文件，链接本身保持不变。
@@ -3909,30 +4686,36 @@ mod tests {
             let large = pattern(3 * SEGMENTED_DOWNLOAD_MIN as usize + 7);
             let sftp = serve(vec![("/small", small.clone(), None), ("/large", large.clone(), None)]).await;
             let dir = local_dir();
-            for name in ["small", "large"] {
+            // small：一轮读完、读进内存再落盘的；streamed：没读到头、边读边写的（大小不知道）
+            let small_ways = [("small", small.len() as u64), ("streamed", 0)];
+            for name in ["small", "streamed", "large"] {
                 std::fs::write(dir.join(name), b"old").unwrap();
                 std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o751)).unwrap();
             }
-            download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap();
+            for (name, expected) in small_ways {
+                download_small(&sftp, "/small", &dir.join(name), None, expected, |_| {}).await.unwrap();
+            }
             download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap();
-            for name in ["small", "large"] {
+            for name in ["small", "streamed", "large"] {
                 assert_eq!(std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777, 0o751, "{name} 的权限被换掉了");
             }
 
             let real = dir.join("real");
             std::fs::create_dir(&real).unwrap();
-            for name in ["small", "large"] {
+            for name in ["small", "streamed", "large"] {
                 std::fs::write(real.join(name), b"old").unwrap();
                 std::fs::remove_file(dir.join(name)).unwrap();
                 std::os::unix::fs::symlink(real.join(name), dir.join(name)).unwrap();
             }
-            download_small(&sftp, "/small", &dir.join("small"), None, |_| {}).await.unwrap();
+            for (name, expected) in small_ways {
+                download_small(&sftp, "/small", &dir.join(name), None, expected, |_| {}).await.unwrap();
+            }
             download_large(&sftp, "/large", &dir.join("large"), None, large.len() as u64, |_| {}).await.unwrap();
-            for (name, want) in [("small", &small), ("large", &large)] {
+            for (name, want) in [("small", &small), ("streamed", &small), ("large", &large)] {
                 assert!(std::fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink(), "{name} 的链接被换成了普通文件");
                 assert!(std::fs::read(real.join(name)).unwrap() == *want, "{name} 没写进链接指向的文件");
             }
-            assert_eq!(dir_names(&dir), ["large", "real", "small"], "不留临时文件");
+            assert_eq!(dir_names(&dir), ["large", "real", "small", "streamed"], "不留临时文件");
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -3946,10 +4729,11 @@ mod tests {
             let dir = local_dir();
             let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
             for (remote, name) in [(Some(0o100600), "600"), (Some(0o100400), "400"), (Some(0o100755), "755"), (None, "unknown")] {
-                download_small(&sftp, "/small", &dir.join(format!("small-{name}")), remote, |_| {}).await.unwrap();
+                download_small(&sftp, "/small", &dir.join(format!("small-{name}")), remote, 100, |_| {}).await.unwrap();
+                download_small(&sftp, "/small", &dir.join(format!("streamed-{name}")), remote, 0, |_| {}).await.unwrap();
                 download_large(&sftp, "/large", &dir.join(format!("large-{name}")), remote, large.len() as u64, |_| {}).await.unwrap();
             }
-            for kind in ["small", "large"] {
+            for kind in ["small", "streamed", "large"] {
                 assert_eq!(mode(&format!("{kind}-600")), 0o600, "{kind}");
                 assert_eq!(mode(&format!("{kind}-400")), 0o600, "{kind}：自己要能写");
                 // 受 umask 管，但不会比服务器上的宽，也还能执行
@@ -3994,8 +4778,9 @@ mod tests {
     /// `SSHL_SFTP_IT=127.0.0.1:2231 cargo test --lib real_sftp -- --ignored --nocapture`
     mod real_sftp {
         use super::super::{
-            download_large, download_small, download_tree, exec_capture, list_remote_dir, load_id_map, new_sftp, remote_exists, remote_stamp, rename_remote, scan_remote,
-            stream_to_remote, upload_file, upload_tree, DirCounts, DIR_FILE_CONCURRENCY, DIR_OP_CONCURRENCY,
+            download_concurrency, download_files, download_large, download_small, download_tree, exec_capture, list_remote_dir, load_id_map, new_sftp, remote_exists,
+            remote_stamp,
+            rename_remote, scan_remote, stream_to_remote, upload_file, upload_tree, DirCounts, DIR_FILE_CONCURRENCY, DIR_OP_CONCURRENCY,
             DOWNLOAD_SEGMENTS, SEGMENTED_DOWNLOAD_MIN, TRANSFER_CHUNK,
         };
         use super::dir_names;
@@ -4185,9 +4970,24 @@ mod tests {
             assert_eq!(n, 9 * chunk as u64 + 7);
             assert!(files_equal(&single, &src.join("l1/l2/l3/big.bin")));
 
+            // 同样这些文件多选着下（一批并着下，各落在各自的地方）：一个不少，内容一样，不留临时文件
+            let picked = temp_dir("rt-picked");
+            let wanted: Vec<(&String, &Vec<u8>)> = before.iter().filter_map(|(path, content)| Some((path, content.as_ref()?))).collect();
+            let batch = wanted.iter().map(|(path, _)| (format!("{remote}/{path}"), picked.join(path))).collect();
+            let last = Mutex::new(None);
+            let failed = download_files(&sftp, || false, batch, |c| *last.lock().unwrap() = Some(c)).await.unwrap();
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_finished(&last);
+            let got = snapshot(&picked);
+            for (path, content) in &wanted {
+                assert!(got.get(*path).and_then(Option::as_ref) == Some(*content), "多选着下的 {path} 内容不一致");
+            }
+            assert_eq!(got.values().flatten().count(), wanted.len(), "不留临时文件");
+
             exec(&h, &format!("rm -rf -- '{base}'")).await;
             std::fs::remove_dir_all(&src).unwrap();
             std::fs::remove_dir_all(&dst).unwrap();
+            std::fs::remove_dir_all(&picked).unwrap();
         }
 
         /// 文件的「戳」：内容或修改时间一变就不一样（打开编辑的文件据此判断服务器上有没有被别人改过），不在了是 None。
@@ -4333,7 +5133,7 @@ mod tests {
 
             // 小文件（单句柄）：读的是目录，open 成功、READ 报错
             for target in ["existing.bin", "fresh.bin"] {
-                let err = download_small(&sftp, &base, &dir.join(target), None, |_| {}).await.unwrap_err();
+                let err = download_small(&sftp, &base, &dir.join(target), None, 4096, |_| {}).await.unwrap_err();
                 assert!(err.to_string().contains(&format!("read {base}")), "{err}");
                 assert_eq!(dir_names(&dir), ["existing.bin"], "小文件下载失败后：{target}");
                 assert!(std::fs::read(dir.join("existing.bin")).unwrap() == b"keep me", "原有的同名文件被改了");
@@ -4349,7 +5149,7 @@ mod tests {
                 write(&dir.join(name), &vec![b'x'; large.len() + 1000]);
             }
             std::fs::remove_dir_all(dir.join("src")).unwrap();
-            download_small(&sftp, &format!("{base}/small.bin"), &dir.join("small.bin"), None, |_| {}).await.unwrap();
+            download_small(&sftp, &format!("{base}/small.bin"), &dir.join("small.bin"), None, small.len() as u64, |_| {}).await.unwrap();
             download_large(&sftp, &format!("{base}/large.bin"), &dir.join("large.bin"), None, large.len() as u64, |_| {}).await.unwrap();
             assert_eq!(dir_names(&dir), ["existing.bin", "large.bin", "small.bin"]);
             assert!(std::fs::read(dir.join("small.bin")).unwrap() == small);
@@ -4506,7 +5306,7 @@ mod tests {
             exec(&h, &format!("printf old > '{remote}'")).await;
             let dir = temp_dir("long");
             std::fs::create_dir_all(&dir).unwrap();
-            download_small(&sftp, &remote, &dir.join(&name), None, |_| {}).await.unwrap();
+            download_small(&sftp, &remote, &dir.join(&name), None, 3, |_| {}).await.unwrap();
             assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"old");
             std::fs::write(dir.join(&name), b"new").unwrap();
             let inode = exec(&h, &format!("stat -c %i '{remote}'")).await;
@@ -4610,7 +5410,8 @@ mod tests {
                 let result = if large {
                     cancellable(flag, download_large(&sftp, &remote, &local, None, 3 * SEGMENTED_DOWNLOAD_MIN, on_progress)).await
                 } else {
-                    cancellable(flag, download_small(&sftp, &remote, &local, None, on_progress)).await
+                    // 照「大小不知道」读：一块块读、边读边写，停在两块之间
+                    cancellable(flag, download_small(&sftp, &remote, &local, None, 0, on_progress)).await
                 };
                 assert!(matches!(result, Err(AppError::Cancelled)), "large={large}: {result:?}");
                 assert_eq!(std::fs::read(&local).unwrap(), b"keep me");
@@ -4911,7 +5712,7 @@ mod tests {
             eprintln!("BENCH upload tree (300 dirs / 3000 files): {:.2}s", t.elapsed().as_secs_f64());
 
             let t = Instant::now();
-            let plan = scan_remote(remote.clone(), PathBuf::from("/unused"), |d| async {
+            let plan = scan_remote(remote.clone(), PathBuf::from("/unused"), download_concurrency(&sftp), |d| async {
                 Ok(list_remote_dir(&sftp, d).await?.into_iter().map(|(name, is_dir, size, _)| (name, is_dir, size)).collect())
             }).await.unwrap();
             eprintln!("BENCH scan remote tree ({} files): {:.2}s", plan.files.len(), t.elapsed().as_secs_f64());
@@ -4949,7 +5750,7 @@ mod tests {
     /// 本机自带的 OpenSSH sftp-server（macOS 的 /usr/libexec/sftp-server）经管道接上：真实的服务端、真实的文件系统，
     /// 不要 Docker。测符号链接、权限这类要看服务端真实行为的。找不到 sftp-server 的机器上这些测试直接跳过。
     mod local_server {
-        use super::super::{create_remote_dir_all, download_file_to, download_tree, list_file_sizes, upload_file_to, upload_tree};
+        use super::super::{create_remote_dir_all, download_file_to, download_files, download_tree, list_file_sizes, list_remote_dir, upload_file_to, upload_tree};
         use crate::events::Events;
         use russh_sftp::client::SftpSession;
         use std::os::unix::fs::PermissionsExt;
@@ -4959,8 +5760,22 @@ mod tests {
 
         /// 会话和服务端进程（drop 时结束它）。
         async fn serve() -> Option<(SftpSession, tokio::process::Child)> {
+            serve_with_files(None).await
+        }
+
+        /// `open_files`：服务端进程最多开这么多文件描述符（ulimit -n）。它通告的句柄上限跟着这个数走（少 5 个），
+        /// 不设的话是跑测试的这个 shell 的上限，从 256 到一百多万都有。
+        async fn serve_with_files(open_files: Option<u32>) -> Option<(SftpSession, tokio::process::Child)> {
             let server = SERVERS.iter().find(|path| Path::new(path).exists())?;
-            let mut child = tokio::process::Command::new(server)
+            let mut command = match open_files {
+                Some(limit) => {
+                    let mut shell = tokio::process::Command::new("/bin/sh");
+                    shell.args(["-c", &format!("ulimit -n {limit} && exec {server}")]);
+                    shell
+                }
+                None => tokio::process::Command::new(server),
+            };
+            let mut child = command
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -5094,6 +5909,183 @@ mod tests {
             std::fs::remove_dir_all(&root).unwrap();
         }
 
+        /// 同时开着的文件超过 128 个：OpenSSH 的句柄是 4 字节的序号，第 129 个是 `00 00 00 80`，不是合法的 UTF-8。
+        /// russh-sftp 原来把句柄当文字存，这几个字节被换成了别的，再发回去服务器不认，读、关都答 Failure
+        /// （vendor/README.md 的 russh-sftp 补丁一）。
+        #[test]
+        fn more_than_128_files_can_be_open_at_once() {
+            super::writing_many_files(async {
+                use tokio::io::AsyncWriteExt;
+                let Some((sftp, _server)) = serve_with_files(Some(256)).await else { return };
+                let root = temp_dir("handles");
+                let mut open = Vec::new();
+                for i in 0..200 {
+                    let path = root.join(format!("f{i}"));
+                    std::fs::write(&path, format!("file {i}")).unwrap();
+                    open.push(sftp.open(text(&path)).await.unwrap());
+                }
+                for (i, file) in open.iter().enumerate() {
+                    let got = file.read_at(0, 100).await.unwrap_or_else(|e| panic!("同时开着的第 {} 个文件读不了：{e}", i + 1));
+                    assert_eq!(got, Some(format!("file {i}").into_bytes()));
+                }
+                for (i, mut file) in open.into_iter().enumerate() {
+                    file.shutdown().await.unwrap_or_else(|e| panic!("同时开着的第 {} 个文件关不掉：{e}", i + 1));
+                }
+                std::fs::remove_dir_all(&root).unwrap();
+            })
+        }
+
+        /// 几百个文件的目录（OpenSSH 一批给 100 项，要好几批）：READDIR 几个一起发，列出来的一项不多、一项不少。
+        /// 列完的目录句柄真的关了：连着列的次数比服务器给的句柄上限还多，照样列得出来。
+        #[test]
+        fn a_large_folder_is_listed_completely_and_its_handle_is_closed() {
+            super::writing_many_files(async {
+                let Some((sftp, _server)) = serve_with_files(Some(64)).await else { return };
+                let root = temp_dir("large-dir");
+                for i in 0..450 {
+                    std::fs::write(root.join(format!("f{i:03}")), b"x").unwrap();
+                }
+                std::fs::create_dir(root.join("sub")).unwrap();
+                let mut names: Vec<(String, bool)> = list_remote_dir(&sftp, text(&root)).await.unwrap().into_iter().map(|(name, is_dir, ..)| (name, is_dir)).collect();
+                names.sort();
+                let mut want: Vec<(String, bool)> = (0..450).map(|i| (format!("f{i:03}"), false)).collect();
+                want.push(("sub".into(), true));
+                assert_eq!(names, want);
+
+                let handles = sftp.limits().and_then(|limits| limits.open_handles).expect("OpenSSH 通告句柄上限");
+                assert!(handles < 64, "前提：服务端的句柄上限是照 ulimit 来的（{handles}）");
+                for round in 0..2 * handles + 20 {
+                    let listed = list_remote_dir(&sftp, text(&root.join("sub"))).await.unwrap_or_else(|e| panic!("第 {} 次列目录：{e}", round + 1));
+                    assert!(listed.is_empty());
+                }
+                std::fs::remove_dir_all(&root).unwrap();
+            })
+        }
+
+        /// 一个文件夹里几百个小文件（空的、几个字节的、几十 KB 的、正好一块的、几块的）从真的 sftp-server 下下来：
+        /// 同时传的个数跟着它通告的句柄上限走，每个文件一轮读回来，下完逐个字节一样、不留临时文件。
+        #[test]
+        fn a_folder_of_small_files_downloads_intact() {
+            super::writing_many_files(async {
+                let Some((sftp, _server)) = serve().await else { return };
+                let root = temp_dir("small-files");
+                let chunk = super::super::TRANSFER_CHUNK;
+                let odd = [0, 1, chunk - 1, chunk, chunk + 1, 64 * 1024, 64 * 1024 + 1, 2 * chunk + 3, 600 * 1024];
+                for i in 0..300usize {
+                    let dir = root.join(format!("src/d{}/s{}", i % 3, i % 7));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let len = if i % 30 == 0 { odd[i / 30 % odd.len()] } else { (i * 7919) % 16384 };
+                    std::fs::write(dir.join(format!("f{i}.bin")), (0..len).map(|b| ((b * 31 + i) % 251) as u8).collect::<Vec<u8>>()).unwrap();
+                }
+                download_tree(&sftp, &text(&root.join("src")), &text(&root.join("dst")), |_| {}).await.expect("下载失败");
+                let (src, dst) = (contents(&root.join("src")), contents(&root.join("dst")));
+                assert_eq!(src.len(), dst.len());
+                assert!(src == dst, "下下来的和服务器上的不一样");
+                std::fs::remove_dir_all(&root).unwrap();
+            })
+        }
+
+        /// 多选的一批里混着下不了的东西（没了的、没权限读的、命名管道、指向目录的链接、坏链接）：下得了的都下下来
+        /// （含指向文件的链接），下不了的各说各的原因，不卡在命名管道上，也不为它们丢下别的。
+        #[test]
+        fn a_batch_of_files_reports_what_the_server_would_not_give() {
+            super::writing_many_files(async {
+                let Some((sftp, _server)) = serve().await else { return };
+                let root = temp_dir("batch");
+                let (src, dst) = (root.join("src"), root.join("dst"));
+                odd_tree(&src);
+                std::fs::write(src.join("secret"), b"x").unwrap();
+                std::fs::set_permissions(src.join("secret"), std::fs::Permissions::from_mode(0o000)).unwrap();
+                let mut names: Vec<String> = ["a.txt", "link-file", "fifo", "broken", "link-dir", "sub", "missing", "secret"].map(String::from).to_vec();
+                for i in 0..150usize {
+                    std::fs::write(src.join(format!("f{i}")), vec![b'a' + (i % 26) as u8; (i * 7919) % 16384]).unwrap();
+                    names.push(format!("f{i}"));
+                }
+                let files = names.iter().map(|name| (text(&src.join(name)), dst.join(name))).collect();
+                let done = bounded(&src.join("fifo"), download_files(&sftp, || false, files, |_| {})).await;
+                let mut failed = done.expect("卡住了").expect("整批失败了");
+                failed.sort_by(|a, b| a.remote_path.cmp(&b.remote_path));
+                let reason = |name: &str| failed.iter().find(|file| file.remote_path == text(&src.join(name))).map(|file| file.reason.as_str());
+                for name in ["fifo", "link-dir", "sub"] {
+                    assert!(reason(name).is_some_and(|reason| reason.contains("不是普通文件")), "{name}: {:?}", reason(name));
+                }
+                for name in ["broken", "missing"] {
+                    assert!(reason(name).is_some_and(|reason| reason.contains("No such file")), "{name}: {:?}", reason(name));
+                }
+                let root_user = unsafe { libc::geteuid() } == 0;
+                if !root_user {
+                    assert!(reason("secret").is_some_and(|reason| reason.to_lowercase().contains("permission")), "{:?}", reason("secret"));
+                }
+                assert_eq!(failed.len(), if root_user { 5 } else { 6 }, "{failed:?}");
+
+                let got = contents(&dst);
+                assert_eq!(got.len(), if root_user { 153 } else { 152 }, "不留临时文件、不多不少");
+                for (name, data) in &got {
+                    assert!(data.as_deref() == Some(std::fs::read(src.join(name)).unwrap().as_slice()), "{name}");
+                }
+                std::fs::set_permissions(src.join("secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::remove_dir_all(&root).unwrap();
+            })
+        }
+
+        /// 一批文件下到一半点了停止，一次又一次：在途的那些等回复回来、各自关了句柄才算停下，服务器上不留开着的文件，
+        /// 这边记的已开句柄数也都减回去。停的次数乘上同时在传的个数是服务器句柄上限的四倍：漏关的话（在途的直接丢掉，
+        /// 或者只 drop、不等 CLOSE 的回复）之后一个文件都打不开，只能重连。
+        #[test]
+        fn stopping_a_batch_again_and_again_leaves_no_file_open() {
+            super::writing_many_files(async {
+                use super::super::{cancellable, download_concurrency, AppError};
+                use std::sync::atomic::{AtomicBool, Ordering};
+                use std::sync::Arc;
+                let Some((sftp, _server)) = serve_with_files(Some(64)).await else { return };
+                let handles = sftp.limits().and_then(|limits| limits.open_handles).expect("OpenSSH 通告句柄上限") as usize;
+                let at_once = download_concurrency(&sftp);
+                assert!(handles < 64 && at_once >= 8, "前提：句柄上限是照 ulimit 来的（{handles}），同时传好几个（{at_once}）");
+                let root = temp_dir("stops");
+                let src = root.join("src");
+                std::fs::create_dir(&src).unwrap();
+                let names: Vec<String> = (0..400).map(|i| format!("f{i:03}")).collect();
+                for (i, name) in names.iter().enumerate() {
+                    std::fs::write(src.join(name), vec![b'a' + (i % 26) as u8; 100 + i]).unwrap();
+                }
+                let files = |dst: &Path| names.iter().map(|name| (text(&src.join(name)), dst.join(name))).collect::<Vec<_>>();
+
+                let rounds = 4 * handles / at_once + 1;
+                for round in 1..=rounds {
+                    let dst = root.join(format!("stopped-{round}"));
+                    std::fs::create_dir(&dst).unwrap();
+                    let (stop, over) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+                    let (result, ()) = tokio::join!(
+                        async {
+                            let result = cancellable(stop.clone(), download_files(&sftp, || false, files(&dst), |_| {})).await;
+                            over.store(true, Ordering::Relaxed);
+                            result
+                        },
+                        // 第一个文件一落盘就叫停：这时候正有 at_once 个在途
+                        async {
+                            while !over.load(Ordering::Relaxed) && std::fs::read_dir(&dst).unwrap().next().is_none() {
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                        },
+                    );
+                    assert!(matches!(result, Err(AppError::Cancelled)), "第 {round} 次没停在半路：{result:?}");
+                    let landed = contents(&dst);
+                    assert!(!landed.is_empty() && landed.len() < names.len(), "第 {round} 次停下时落了 {} 个", landed.len());
+                    for (name, data) in &landed {
+                        assert!(names.contains(name), "第 {round} 次留下了 {name}");
+                        assert!(data.as_deref() == Some(std::fs::read(src.join(name)).unwrap().as_slice()), "第 {round} 次的 {name} 不完整");
+                    }
+                }
+
+                let dst = root.join("after");
+                let failed = download_files(&sftp, || false, files(&dst), |_| {}).await.expect("整批失败了");
+                assert!(failed.is_empty(), "停了 {rounds} 次以后有 {} 个文件下不了：{:?}", failed.len(), failed.first());
+                assert!(contents(&dst) == contents(&src), "下下来的和服务器上的不一样");
+                std::fs::remove_dir_all(&root).unwrap();
+            })
+        }
+
         /// 单独传一个命名管道（或指向它的链接）：先看类型，直接报「不是普通文件」，不去打开。以前上传时本机打开管道一直等写的人，
         /// 停止开关只在两块数据之间看、打断不了，点「停止」、关标签都没用，后面排着的全卡住，服务器上还留着 `.sshl-part`；
         /// 下载时 sftp-server 卡在打开上，整个 SFTP 会话等到 60 秒停滞超时。指向普通文件的链接照传它指向的内容。
@@ -5137,6 +6129,87 @@ mod tests {
             done.expect("上传卡住了").expect("上传失败");
             assert_eq!(contents(&root.join("dst")), expected());
             std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// 小文件多的下载要多久。本机的 sshd 前面加一条只加延迟的链路（见 `test_sshd`），不用 Docker：
+    /// `SSHL_SFTP_BENCH=1 cargo test -p sshl-core --release --lib bench_small_files -- --ignored --nocapture`
+    /// 往返延迟默认量 0 / 50 / 200 毫秒，`SSHL_BENCH_RTT=50,200` 可以改。
+    mod small_files {
+        use super::super::{download_file_to, download_files, download_tree, new_sftp};
+        use crate::events::Events;
+        use crate::sftp_stall::Sftp;
+        use crate::test_sshd::{local_sshd, slow_link, LocalSshd};
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        fn text(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
+        }
+
+        fn bytes(len: usize, seed: usize) -> Vec<u8> {
+            (0..len).map(|i| ((i * 31 + seed) % 251) as u8).collect()
+        }
+
+        async fn sftp_over(sshd: &LocalSshd, port: u16) -> Sftp {
+            let channel = sshd.login(port).await.channel_open_session().await.unwrap();
+            channel.request_subsystem(true, "sftp").await.unwrap();
+            new_sftp(channel).await.unwrap()
+        }
+
+        /// 文件夹：300 个目录、3000 个 0–16KB 的文件；一批文件：同一个目录里的 100 个，一个一个下（单个文件走的路）和并着下（多选走的路）。
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "需要 SSHL_SFTP_BENCH=1"]
+        async fn bench_small_files() {
+            if std::env::var("SSHL_SFTP_BENCH").is_err() {
+                return;
+            }
+            let sshd = local_sshd("Subsystem sftp internal-sftp");
+            let (tree, flat) = (sshd.dir.join("tree"), sshd.dir.join("flat"));
+            let mut n = 0usize;
+            for top in 0..10 {
+                for sub in 0..30 {
+                    let dir = tree.join(format!("d{top}/s{sub}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    for f in 0..10 {
+                        std::fs::write(dir.join(format!("f{f}.txt")), bytes((n * 7919) % 16384, n)).unwrap();
+                        n += 1;
+                    }
+                }
+            }
+            std::fs::create_dir_all(&flat).unwrap();
+            for f in 0..100 {
+                std::fs::write(flat.join(format!("f{f}.txt")), bytes((f * 7919) % 16384, f)).unwrap();
+            }
+            let rtts = std::env::var("SSHL_BENCH_RTT").unwrap_or_else(|_| "0,50,200".into());
+            let events = Events::none();
+            for rtt in rtts.split(',').map(|ms| ms.trim().parse::<u64>().unwrap()) {
+                let link = slow_link(sshd.port, Duration::from_millis(rtt)).await;
+                let sftp = sftp_over(&sshd, if rtt == 0 { sshd.port } else { link.port }).await;
+
+                let to = sshd.dir.join(format!("tree-{rtt}"));
+                let started = Instant::now();
+                download_tree(&sftp, &text(&tree), &text(&to), |_| {}).await.unwrap();
+                let secs = started.elapsed().as_secs_f64();
+                eprintln!("BENCH rtt {rtt:>3}ms  folder, {n} files: {secs:>6.2}s  ({:.0} files/s)", n as f64 / secs);
+
+                let to = sshd.dir.join(format!("flat-{rtt}"));
+                let started = Instant::now();
+                for f in 0..100 {
+                    let name = format!("f{f}.txt");
+                    download_file_to(&events, &sftp, "s", text(&flat.join(&name)), text(&to.join(&name))).await.unwrap();
+                }
+                let secs = started.elapsed().as_secs_f64();
+                eprintln!("BENCH rtt {rtt:>3}ms  100 files one by one: {secs:>6.2}s  ({:.0} files/s)", 100.0 / secs);
+
+                let to = sshd.dir.join(format!("batch-{rtt}"));
+                let files = (0..100).map(|f| format!("f{f}.txt")).map(|name| (text(&flat.join(&name)), to.join(&name))).collect();
+                let started = Instant::now();
+                let failed = download_files(&sftp, || false, files, |_| {}).await.unwrap();
+                let secs = started.elapsed().as_secs_f64();
+                assert!(failed.is_empty(), "{failed:?}");
+                eprintln!("BENCH rtt {rtt:>3}ms  100 files as one batch: {secs:>6.2}s  ({:.0} files/s)", 100.0 / secs);
+            }
         }
     }
 }

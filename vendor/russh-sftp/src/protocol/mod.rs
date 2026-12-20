@@ -31,6 +31,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::{de, error::Error, ser};
 
+pub(crate) use self::handle::opaque as handle_bytes;
+
 pub use self::{
     attrs::Attrs,
     close::Close,

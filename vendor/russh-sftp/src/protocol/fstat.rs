@@ -4,6 +4,7 @@ use super::{impl_packet_for, impl_request_id, Packet, RequestId};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Fstat {
     pub id: u32,
+    #[serde(with = "super::handle::opaque")]
     pub handle: String,
 }
 
