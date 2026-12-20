@@ -7619,7 +7619,7 @@ dependencies = [
 
 [[package]]
 name = "sshl"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7647,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "sshl-core"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7677,21 +7677,21 @@ dependencies = [
 
 [[package]]
 name = "sshl-finder-button"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "objc2 0.6.5",
 ]
 
 [[package]]
 name = "sshl-format"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "sshl-format-go"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "libc",
  "sshl-format",
@@ -7699,7 +7699,7 @@ dependencies = [
 
 [[package]]
 name = "sshl-formatters"
-version = "0.7.27"
+version = "0.7.28"
 dependencies = [
  "dprint-core",
  "dprint-plugin-dockerfile",
