@@ -13,6 +13,7 @@ license = "GPL-3.0-only"
 [patch.crates-io]
 russh = { path = "vendor/russh" }
 russh-cryptovec = { path = "vendor/russh-cryptovec" }
+russh-sftp = { path = "vendor/russh-sftp" }
 gpui-pre = { path = "vendor/gpui-pre" }
 
 # thin LTO：GPUI 依赖图很大，全量 LTO 一次 release 构建要好几分钟，thin 拿到大部分跨 crate 内联。
