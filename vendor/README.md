@@ -166,3 +166,23 @@ release 实测（1900×1040、整屏滚动的动画）这三样占主线程的�
 
 先看新版是不是自己重放了无障碍信息（`reuse_prepaint` / `reuse_paint`、`A11y`）、`paint_glyph` 是不是还每个字形都查一遍。
 没有的话按补丁的意图移植，再跑 `cargo test -p sshl -- a11y_cache_tests glyph_tile_tests` 和 `tests/ui/shortcuts.py`。gpui-pre 要和 gpui-pre-platform 等一起升（见 CLAUDE.md「版本钉死」）。
+
+# vendor/libghostty-vt-sys
+
+https://github.com/uzaaft/libghostty-rs 的 `768add93c54ccdba3f5c4d8763789ab6416f3151` 里的 `crates/libghostty-vt-sys` 原样拷贝，改了三处：
+
+- `Cargo.toml`：`*.workspace = true` 换成那个仓库里写的值（在这里它不属于那个工作区）。
+- `build.rs`：取来 Ghostty 源码之后 `git apply ghostty-search-prune.patch`；记着「取好了」的文件里连补丁内容一起记，补丁变了就重取。
+- 多了 `ghostty-search-prune.patch`。
+
+由根目录 `Cargo.toml` 的 `[patch."https://github.com/uzaaft/libghostty-rs"]` 接入；`libghostty-vt` 本身仍来自那个仓库。
+
+## 为什么要补丁（`ghostty-search-prune.patch`，改 Ghostty 的 `src/terminal/search/screen.zig`）
+
+搜完整个历史之后，每次刷新搜索都会跑 `pruneHistory`：逐个匹配核对它所在的历史页还在不在，核对一次就从头扫一遍历史页的链表，
+所以耗时是「匹配数 × 页数」。200 MB 历史（512 页）里搜一个字母，刷新一次 700ms，这期间终端线程停着。上游 main 2026-12-29 时也一样。
+相邻的匹配几乎都在同一页上，补丁记住上一次核对的那一页和结果，同一页不再扫，降到 9ms。
+另外，去掉匹配时原来每去一个就把后面的全往前挪一格，改成一遍扫完、留下的直接挪到位。哪些匹配留下、选中项怎么跟着变，和原来一样。
+
+验证：Ghostty 自己的搜索测试（在打好补丁的源码目录里 `zig build test-lib-vt -Dapp-runtime=none -Dtest-filter=search`），
+`cargo test -p sshl matches_on_dropped_history`，耗时看 `bench_search_in_a_long_history`。

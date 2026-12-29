@@ -31,6 +31,7 @@ vendor/russh-cryptovec/ russh-cryptovec 0.7.3 + 补丁：清零用 memset_s、�
 vendor/russh-sftp/    russh-sftp 2.4.0 + 补丁：句柄按字节来回（原来同时开不到第 129 个文件）、能并着发的定位读、服务器通告的上限、底下按请求收发的会话（见 vendor/README.md）
 .cargo/config.toml    aarch64 打开 aes / polyval / chacha20 的硬件实现（RustCrypto 默认纯软件）
 vendor/gpui-pre/      gpui-pre 0.3.12 + 两个补丁：缓存视图照抄时重放无障碍信息、一帧里画过的字形不再查第二遍（见 vendor/README.md）
+vendor/libghostty-vt-sys/ libghostty-rs 的构建包 + 补丁：编译前给取来的 Ghostty 源码打上，匹配很多时刷新搜索不再是「匹配数 × 历史页数」（见 vendor/README.md）
 scripts/              bundle.sh（构建 SSHL.app）、deploy.sh（本地安装）、release.sh（签名 + 公证的发布包）、sign.sh（三处共用的签名）、finder-button-icon.swift（访达按钮的图标）
 tests/                fixtures-sudo.Dockerfile：sshl-core 集成测试用的 sshd 容器；fixtures-centos7.Dockerfile：老 OpenSSH（7.4，不通告上限）的容器
 ```
@@ -57,7 +58,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
 ## Key invariants
 
 - **版本钉死**：`gpui-pre` / `gpui-pre-platform` = 0.3.12、`gpui-base` = 0.9.1 必须配套（每周发版、常有破坏性改动），
-  `libghostty-vt` 钉在 git rev。升级要一起升并重测启动和终端。gpui-pre 是 vendor 进来打了补丁的（缓存视图照抄时重放无障碍信息；
+  `libghostty-vt` 钉在 git rev（它的 `libghostty-vt-sys` 是 vendor 进来打了补丁的，换 rev 时一起重拷、补丁移植过去）。升级要一起升并重测启动和终端。gpui-pre 是 vendor 进来打了补丁的（缓存视图照抄时重放无障碍信息；
   一帧里画过的字形不再去文字系统、图集再查一遍。见 vendor/README.md），升级时补丁要移植过去、跑 `cargo test -p sshl -- a11y_cache_tests glyph_tile_tests`。
 - **不用 gpui-component / gpui-kit 的样式层**：它的 init 枚举全部系统字体，冷启动多 ~170ms（实测 320ms → 488ms）。
   只用 `gpui-base`（输入框 / 输入法、焦点、弹层等行为），外观在 `ui.rs` 按纸页设计自己画。
@@ -145,10 +146,12 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   字里又有换行时先问（`paste_needs_confirmation`）——换行就是回车，一粘就逐行执行。开了括号粘贴的照常贴；括号粘贴里的 ESC 由 libghostty 换成空格，提前结束不了。
   ⌥← / ⌥→ 发 ESC b / ESC f（按词移动），⌘← / ⌘→ 发 ^A / ^E、⌘⌫ 发 ^U，同 Ghostty 在 macOS 上的默认键位（`keys::text_shortcut`，Kitty 键盘协议开着也一样）；
   编码器会把 ⌥← 编成 `CSI 1;3D`，Debian / Ubuntu 的 bash 不认，命令行里打出「;3D」。
-- **回滚历史**（`engine.rs` 的 `SCROLLBACK_BYTES`，每个终端 100 MB，210 列宽约 5.8 万行；用户 2026-12-29：脚本「output 一阵子之后，就没有办法看到第一行了」，原来 20 MB 只有 1.1 万行）：
+- **回滚历史**（`engine.rs` 的 `SCROLLBACK_BYTES`，每个终端 200 MB，210 列宽约 11.6 万行；用户 2026-12-29：脚本「output 一阵子之后，就没有办法看到第一行了」，原来 20 MB 只有 1.1 万行）：
   按没压缩的大小算，用到多少占多少。历史变了 1 秒后开始压缩（`Compressor`，libghostty 的增量压缩，每步不到 1ms，有积压的输出、开着搜索时不压），
   日志这类文字压到二十分之一左右。约好的时刻不随新输出往后推，不然 `tail -f` 永远轮不到。
-  别再往上加：⌘F 搜单个常见字母时 libghostty 刷新一次 100 MB 要 41ms、150 MB 290ms、200 MB 700ms（release 实测），这期间按键没有回显。
+  能放到这么大靠的是 vendor/libghostty-vt-sys 的补丁：原版每次刷新搜索，每个匹配都把所有历史页扫一遍，⌘F 搜单个字母（搜 error 也是从 e 敲起）
+  在 200 MB 历史里一次要停 700ms，打了补丁 9ms（上游 main 2026-12-29 时还没修）。升级 libghostty 后、或再往上加之前，跑
+  `cargo test --release -p sshl --bin sshl bench_search -- --ignored --nocapture` 看耗时。
 - **终端里查找**（⌘F，`terminal/view.rs` 的搜索条 + `engine.rs` 的 `SearchDriver`）：用 libghostty 的 `Search`，搜回滚历史和屏幕（ASCII 字母不分大小写）。
   终端线程每轮最多搜 4ms（`SEARCH_SLICE`），结果（总数、第几个、屏幕上看得见的匹配按行切好的 `MatchSpan`）放进帧的 `search`；
   界面画淡黄底黑字、当前选中的橙底。一敲词就选中最新（最靠下）的那个，↵ / ⌘G 往更早的、⇧↵ / ⌘⇧G 往回，Esc 关（屏幕停在找到的地方）。
@@ -160,7 +163,7 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   滚过去时把匹配放在离顶三分之一处（头两行被搜索条盖着，算看不见）。改尺寸后 libghostty 从头重搜，选中项按位置对回去。
   选中项还用 libghostty 的 `TrackedGridRef` 钉在那一格上（`SearchDriver::anchor`）：回滚历史到了上限整页丢最早的、行号整体前移时按它对回去，不跳到更新的匹配上。
   换了屏（进出备用屏、断线时搬画面）libghostty 改在新的那块屏上搜，选中项和锚还是另一块屏上的：丢掉、重选最新的那个（`SearchDriver::follow_screen`）。
-  匹配很多时 libghostty 的 `feed` 不便宜（回滚历史里搜一个常见字母有二十多万个匹配，release 实测 feed 一次 7ms）：每次刷新只 feed 一回
+  匹配很多时 libghostty 的 `feed` 不便宜（200 MB 回滚历史里搜一个常见字母，release 实测 feed 一次 9ms）：每次刷新只 feed 一回
   （tick 之后用一份快照取高亮），超过 `NEWEST_EXACT_MAX` 个匹配时不再每次取整张列表核对选中项，
   并且按上次刷新的耗时节流（`search_next`，搜索最多占终端线程约两成），刷屏时高亮晚一点跟上、按键和 ^C 不受拖累。
 - **终端里的链接和字号**：按住 ⌘ 时鼠标下的网址画下划线、光标变手形，⌘ 点击打开（这次按下、拖动、松开都不交给选区，也不上报给程序；

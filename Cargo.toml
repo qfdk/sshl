@@ -1,7 +1,8 @@
 [workspace]
 members = ["crates/core", "crates/app", "crates/format", "crates/formatters", "crates/format-go", "crates/finder-button"]
 # vendor 里的 GPUI 不算成员：它自己的单元测试要读 Zed 仓库里的文件，从 crates.io 拿到的源码本来就编不过
-exclude = ["vendor/gpui-pre"]
+# libghostty-vt-sys 是 libghostty-rs 仓库里的一个包，也不算成员
+exclude = ["vendor/gpui-pre", "vendor/libghostty-vt-sys"]
 resolver = "3"
 
 [workspace.package]
@@ -16,6 +17,10 @@ russh = { path = "vendor/russh" }
 russh-cryptovec = { path = "vendor/russh-cryptovec" }
 russh-sftp = { path = "vendor/russh-sftp" }
 gpui-pre = { path = "vendor/gpui-pre" }
+
+# libghostty（vt 1.0.0）+ 补丁：匹配很多时刷新搜索不再是「匹配数 × 历史页数」。见 vendor/README.md
+[patch."https://github.com/uzaaft/libghostty-rs"]
+libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
 
 # thin LTO：GPUI 依赖图很大，全量 LTO 一次 release 构建要好几分钟，thin 拿到大部分跨 crate 内联。
 # 不设 panic = "abort"：后台任务（shell pump 等）panic 时只结束该任务，不能拖垮整个应用。

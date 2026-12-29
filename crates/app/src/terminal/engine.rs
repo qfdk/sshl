@@ -58,11 +58,10 @@ const MODE_RESET: &[u8] = b"\x1b[<255u\
 \x1b7\x1b[?69l\x1b[r\x1b8\x1b[4l\x1b[?7h\
 \x1b(B\x0f\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[0 q\
 \x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\";
-/// 回滚历史上限，按没压缩的大小算：210 列宽的窗口约 5.8 万行。原来是 20 MB、只有 1 万行出头，脚本输出一多就翻不回第一行。
-/// 不再往上加是因为 ⌘F：匹配极多时（搜单个字母，搜 error 也是从 e 敲起）libghostty 刷新一次的耗时涨得比历史快得多，
-/// release 实测 20 MB 2ms、50 MB 13ms、100 MB 41ms、150 MB 290ms、200 MB 700ms，这期间终端线程是停着的。
+/// 回滚历史上限，按没压缩的大小算：210 列宽的窗口约 11.6 万行。原来是 20 MB、只有 1 万行出头，脚本输出一多就翻不回第一行。
 /// 用到多少才占多少；翻过去的历史闲下来就压缩（[`Compressor`]），日志这类文字压完只剩二十分之一左右。
-const SCROLLBACK_BYTES: usize = 100 * 1024 * 1024;
+/// 再往上加之前先跑 `bench_search_in_a_long_history`：历史越大 ⌘F 搜单个字母越慢（200 MB 刷新一次 9ms），这期间终端线程是停着的。
+const SCROLLBACK_BYTES: usize = 200 * 1024 * 1024;
 /// 历史变了之后隔这么久开始压缩：刷屏途中不跟着反复压。
 const COMPRESS_DELAY: Duration = Duration::from_secs(1);
 
@@ -1193,7 +1192,7 @@ impl Engine {
 }
 
 impl SearchDriver {
-    /// 推进一片并取结果。libghostty 的 feed 在匹配很多时不便宜（22 万个匹配实测 7ms 一次），所以每次只 feed 一回：
+    /// 推进一片并取结果。libghostty 的 feed 在匹配很多时不便宜（200 MB 历史里搜一个字母实测 9ms 一次），所以每次只 feed 一回：
     /// 先在已经取到的数据里 tick，再用一份快照（它会 feed）同时算编号、取屏幕上的匹配。
     fn refresh(&mut self, term: &mut Terminal<'static, 'static>, size: GridSize) -> libghostty_vt::error::Result<frame::SearchInfo> {
         let started = Instant::now();
@@ -2853,5 +2852,69 @@ mod tests {
         engine.write_output(b"more\r\n");
         compressor.schedule(&engine.term, later);
         assert!(compressor.due.is_some(), "有新输出，再约一轮");
+    }
+
+    /// 历史满了、整页丢掉最早的行时，落在那些页上的匹配跟着去掉，剩下的一个不多一个不少
+    /// （vendor/libghostty-vt-sys 的补丁改写了 libghostty 清理匹配的那一段）。
+    #[test]
+    fn matches_on_dropped_history_go_away_and_the_rest_stay() {
+        let (mut engine, _shared) = engine();
+        engine.term.set_scrollback_max_bytes(Some(1)).unwrap();
+        engine.write_output("needle needle\r\nother\r\n".repeat(400).as_bytes());
+        engine.handle(Input::Search("needle".into()));
+        while engine.refresh_search().1 {}
+        let total = |engine: &Engine| engine.search.as_ref().unwrap().search.total_matches().unwrap();
+        assert_eq!(total(&engine), 800);
+        for _ in 0..3 {
+            write_until_pruned(&mut engine);
+            engine.write_output(b"needle\r\n");
+            while engine.refresh_search().1 {}
+            engine.handle(Input::SelectAll);
+            let left = copied(&mut engine).unwrap().matches("needle").count();
+            assert!(left < 800, "丢掉的那几页上有匹配：{left}");
+            assert_eq!(total(&engine), left);
+        }
+    }
+
+    /// 历史多大时 ⌘F 会卡：各种上限下，搜一个词、搜一个字母，搜完整个历史和之后每次刷新、跳一次要多久。
+    /// `cargo test --release -p sshl --bin sshl bench_search -- --ignored --nocapture`
+    #[test]
+    #[ignore = "基准，用 release 手动跑"]
+    fn bench_search_in_a_long_history() {
+        for mb in [20usize, 100, 200, 400] {
+            let (mut engine, _shared) = engine();
+            engine.resize(GridSize { cols: 210, rows: 55, cell_width: 19, cell_height: 40 });
+            engine.term.set_scrollback_max_bytes(Some(mb * 1024 * 1024)).unwrap();
+            let line = |i: usize| format!("{i:>8} 2026-12-29 INFO worker[{}] processed item id={} state=ok path=/var/log/app/{}.log\r\n", i % 17, i * 7919, i % 1000);
+            let output: String = (0..mb * 600).map(line).collect();
+            engine.write_output(output.as_bytes());
+            for word in ["worker[3]", "e"] {
+                engine.handle(Input::Search(word.into()));
+                let (started, mut longest) = (Instant::now(), Duration::ZERO);
+                loop {
+                    let step = Instant::now();
+                    let more = engine.refresh_search().1;
+                    longest = longest.max(step.elapsed());
+                    if !more {
+                        break;
+                    }
+                }
+                let whole = started.elapsed();
+                engine.write_output(line(1).as_bytes());
+                let started = Instant::now();
+                engine.refresh_search();
+                let refresh = started.elapsed();
+                let started = Instant::now();
+                engine.handle(Input::SearchStep { older: true });
+                let jump = started.elapsed();
+                // 再写几页、丢掉最早的几页之后的那一次刷新
+                engine.write_output((0..1500).map(line).collect::<String>().as_bytes());
+                let started = Instant::now();
+                engine.refresh_search();
+                let pruned = started.elapsed();
+                println!("{mb} MB「{word}」：搜完 {whole:?}（一步最长 {longest:?}），刷新 {refresh:?}，跳一次 {jump:?}，丢掉几页后刷新 {pruned:?}");
+                engine.handle(Input::Search(String::new()));
+            }
+        }
     }
 }

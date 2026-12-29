@@ -3896,7 +3896,6 @@ dependencies = [
 [[package]]
 name = "libghostty-vt-sys"
 version = "0.2.1"
-source = "git+https://github.com/uzaaft/libghostty-rs?rev=768add93c54ccdba3f5c4d8763789ab6416f3151#768add93c54ccdba3f5c4d8763789ab6416f3151"
 
 [[package]]
 name = "libloading"

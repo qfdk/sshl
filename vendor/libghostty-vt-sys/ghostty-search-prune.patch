@@ -1,0 +1,99 @@
+--- a/src/terminal/search/screen.zig
++++ b/src/terminal/search/screen.zig
+@@ -389,43 +389,68 @@
+     }
+ 
+     fn pruneHistory(self: *ScreenSearch) void {
+-        // Go through our history results in order (newest to oldest) to find
+-        // any result that contains an invalid serial.
+-        var i: usize = 0;
+-        while (i < self.history_results.items.len) {
+-            const hl = &self.history_results.items[i];
++        // Go through our history results in order (newest to oldest) and drop
++        // every result that contains an invalid serial, moving the ones we
++        // keep down over the gaps (one pass, rather than shifting the whole
++        // tail for each removed result).
++        const alloc = self.allocator();
++        const active_len = self.active_results.items.len;
++        const items = self.history_results.items;
++
++        // Checking a page walks the live page list. Neighboring results are
++        // almost always on the same page, so remember the last answer.
++        var last: ?struct {
++            node: *PageList.List.Node,
++            serial: u64,
++            valid: bool,
++        } = null;
++
++        var kept: usize = 0;
++        for (items, 0..) |*hl, i| {
+             const chunks = hl.chunks.slice();
++            const nodes = chunks.items(.node);
+             const serials = chunks.items(.serial);
+-            const first_serial = serials[0];
+-            if (first_serial < self.screen.pages.page_serial_epoch) {
++            if (serials[0] < self.screen.pages.page_serial_epoch) {
+                 // Only a whole-list reset advances the epoch. Results are
+                 // newest to oldest, so this result and the entire remaining
+                 // suffix predate that reset. Drop them without scanning the
+                 // live page list for every captured chunk.
+-                const alloc = self.allocator();
+                 if (self.selected) |*m| {
+-                    const first_pruned = self.active_results.items.len + i;
+-                    if (m.idx >= first_pruned) {
++                    if (m.idx >= active_len + kept) {
+                         m.deinit(self.screen);
+                         self.selected = null;
+                     }
+                 }
+-                for (self.history_results.items[i..]) |*prune_hl| prune_hl.deinit(alloc);
+-                self.history_results.shrinkAndFree(alloc, i);
++                for (items[i..]) |*prune_hl| prune_hl.deinit(alloc);
++                self.history_results.shrinkAndFree(alloc, kept);
+                 return;
+             }
+ 
+             // Ordinary pruning, layout changes, and replacements do not
+             // advance the epoch. Validate their pointer-plus-generation pairs
+             // against the live list.
+-            if (self.historyResultIsValid(hl)) {
+-                i += 1;
++            const valid = for (nodes, serials) |node, serial| {
++                if (last == null or
++                    last.?.node != node or
++                    last.?.serial != serial)
++                {
++                    last = .{
++                        .node = node,
++                        .serial = serial,
++                        .valid = self.screen.pages.nodeIsValid(node, serial),
++                    };
++                }
++                if (!last.?.valid) break false;
++            } else true;
++            if (valid) {
++                if (kept != i) items[kept] = hl.*;
++                kept += 1;
+                 continue;
+             }
+ 
+             // Only this result is known to be invalid. Older results may live
+             // on unrelated pages and remain usable, so remove it individually.
+-            const result_idx = self.active_results.items.len + i;
++            const result_idx = active_len + kept;
+             if (self.selected) |*m| {
+                 if (m.idx == result_idx) {
+                     m.deinit(self.screen);
+@@ -434,10 +459,9 @@
+                     m.idx -= 1;
+                 }
+             }
+-
+-            var removed = self.history_results.orderedRemove(i);
+-            removed.deinit(self.allocator());
++            hl.deinit(alloc);
+         }
++        self.history_results.shrinkRetainingCapacity(kept);
+     }
+ 
+     fn tickActive(self: *ScreenSearch) Allocator.Error!void {
