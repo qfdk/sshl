@@ -270,7 +270,7 @@ impl Workspace {
 
     fn connection_item(&mut self, conn: &StoredConnection, group: &str, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = conn.id.clone();
-        let connected = self.has_tab(&conn.id);
+        let connected = self.tabs.has(&conn.id);
         let active = self.active_connection() == Some(conn.id.as_str());
         let dragging = self.dragging.as_deref() == Some(conn.id.as_str());
         let edge = match &self.drop_target {
@@ -432,9 +432,9 @@ impl Workspace {
         let id = menu.id.clone();
         let position = menu.position;
         let on_tab = menu.on_tab;
-        let connection_id = if on_tab { self.session(&id).map(|s| s.connection_id.clone()) } else { Some(id.clone()) };
+        let connection_id = if on_tab { self.tabs.get(&id).map(|s| s.connection_id.clone()) } else { Some(id.clone()) };
         let conn = connection_id.and_then(|connection_id| self.connection(&connection_id).cloned());
-        let connected = !on_tab && self.has_tab(&id);
+        let connected = !on_tab && self.tabs.has(&id);
         let this = cx.entity().downgrade();
         let dismiss = {
             let this = this.clone();
@@ -452,7 +452,7 @@ impl Workspace {
                 let _ = this.update(cx, |this, cx| f(this, &id, window, cx));
             }
         };
-        let local = on_tab && self.session(&id).is_some_and(|s| s.local);
+        let local = on_tab && self.tabs.get(&id).is_some_and(|s| s.local);
         let rename = || MenuEntry::Item(MenuItem::new(tr!("重命名"), action(|this, id, window, cx| this.start_rename(id, window, cx))));
         let entries = if local {
             // 本机标签：没有可重连的连接和主机地址
@@ -460,7 +460,7 @@ impl Workspace {
                 rename(),
                 MenuEntry::Separator,
                 MenuEntry::Item(
-                    MenuItem::new(tr!("关闭其他标签"), action(|this, id, window, cx| this.close_other_tabs(id, window, cx))).disabled(self.sessions.len() < 2),
+                    MenuItem::new(tr!("关闭其他标签"), action(|this, id, window, cx| this.close_other_tabs(id, window, cx))).disabled(self.tabs.len() < 2),
                 ),
                 MenuEntry::Item(MenuItem::new(tr!("关闭"), action(|this, id, window, cx| this.disconnect(id, window, cx)))),
             ]
@@ -476,7 +476,7 @@ impl Workspace {
                 ),
                 MenuEntry::Separator,
                 MenuEntry::Item(
-                    MenuItem::new(tr!("关闭其他标签"), action(|this, id, window, cx| this.close_other_tabs(id, window, cx))).disabled(self.sessions.len() < 2),
+                    MenuItem::new(tr!("关闭其他标签"), action(|this, id, window, cx| this.close_other_tabs(id, window, cx))).disabled(self.tabs.len() < 2),
                 ),
                 MenuEntry::Item(MenuItem::new(tr!("关闭"), action(|this, id, window, cx| this.disconnect(id, window, cx)))),
             ]

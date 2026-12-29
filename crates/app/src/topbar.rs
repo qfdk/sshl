@@ -216,15 +216,15 @@ impl Workspace {
             self.tab_drop = None;
         }
         self.settle_rename(window, cx);
-        let connected = self.active.is_some();
+        let connected = self.tabs.active_id().is_some();
         // 本机标签没有文件管理（只切 终端 / 系统）、没有填充密码
-        let local = self.active_session().is_some_and(|s| s.local);
+        let local = self.tabs.active().is_some_and(|s| s.local);
         let settings = settings::get(cx);
         let sidebar_collapsed = settings.sidebar_collapsed;
         // 紧凑标题栏：底下是终端（或没会话时同样是终端底色的空页面）就取终端配色，文件管理 / 系统页上取界面的
         let bar = settings.compact_bar().then(|| {
             // 编辑区也是终端配色（用户选的「编辑区跟终端配色」），同终端页
-            if self.active_session().is_none() || matches!(self.main_tab, MainTab::Terminal | MainTab::Editor) {
+            if self.tabs.active().is_none() || matches!(self.main_tab, MainTab::Terminal | MainTab::Editor) {
                 CompactBar::over_terminal(settings.terminal_theme())
             } else {
                 CompactBar::over_ui()
@@ -232,7 +232,7 @@ impl Workspace {
         });
         let compact = bar.is_some();
         let fullscreen = window.is_fullscreen();
-        let show_fill = connected && !local && (self.fill_feedback || self.active_session().is_some_and(|s| s.view.read(cx).password_prompt()));
+        let show_fill = connected && !local && (self.fill_feedback || self.tabs.active().is_some_and(|s| s.view.read(cx).password_prompt()));
         // 按钮没画出来时收不到「移出」：别让菜单以为鼠标一直停在 ▾ 上、按在外面也不收
         if !show_fill {
             self.fill_menu_hovered = false;
@@ -280,7 +280,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(if compact { 6. } else { 8. }))
-                    .when_some(self.latency.clone().filter(|(id, _)| connected && self.active.as_ref() == Some(id)), |r, (_, rtt)| {
+                    .when_some(self.latency.clone().filter(|(id, _)| connected && self.tabs.is_active(id)), |r, (_, rtt)| {
                         let (text, color) = latency_text(rtt);
                         r.child(
                             div()
@@ -561,19 +561,19 @@ impl Workspace {
     }
 
     fn session_tabs(&mut self, bar: Option<CompactBar>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.sessions.is_empty() {
+        if self.tabs.is_empty() {
             return div().into_any_element();
         }
         let hints = self.hint_visible;
         let compact = bar.is_some();
         let tab_keys: Vec<Option<String>> = (1..=9).map(|n| keymap::hint(cx, &format!("select-tab-{n}"))).collect();
         let tabs: Vec<AnyElement> = self
-            .sessions
+            .tabs
             .iter()
             .enumerate()
             .map(|(index, session)| {
                 let id = session.id.clone();
-                let active = self.active.as_deref() == Some(id.as_str());
+                let active = self.tabs.is_active(&id);
                 let name = self.tab_name(session);
                 // 标签上只有名字；主机地址悬停时才提示（名字本身就是地址的不重复）
                 let host: SharedString =
@@ -795,7 +795,7 @@ impl Workspace {
         // 另一个标签还在改：先按确认收掉
         self.finish_rename(true, window, cx);
         self.select_tab(id, window, cx);
-        let Some(current) = self.session(id).map(|s| self.tab_name(s)) else { return };
+        let Some(current) = self.tabs.get(id).map(|s| self.tab_name(s)) else { return };
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |input, cx| {
             input.set_value(current, window, cx);
@@ -820,9 +820,10 @@ impl Workspace {
         let Some(rename) = self.renaming.take() else { return };
         if commit {
             let value = rename.input.read(cx).value();
-            if let Some(at) = self.sessions.iter().position(|s| s.id == rename.id) {
-                let default = self.default_tab_name(&self.sessions[at]);
-                self.sessions[at].custom_title = groups::tab_custom_title(&value, &default).map(SharedString::from);
+            if let Some(default) = self.tabs.get(&rename.id).map(|session| self.default_tab_name(session))
+                && let Some(session) = self.tabs.get_mut(&rename.id)
+            {
+                session.custom_title = groups::tab_custom_title(&value, &default).map(SharedString::from);
             }
         }
         if rename.is_focused(window, cx) || self.focus.is_focused(window) || window.focused(cx).is_none() {
