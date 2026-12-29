@@ -145,6 +145,10 @@ NOTARY_PROFILE=<配置名> scripts/release.sh   # 发布包：Developer ID 签�
   字里又有换行时先问（`paste_needs_confirmation`）——换行就是回车，一粘就逐行执行。开了括号粘贴的照常贴；括号粘贴里的 ESC 由 libghostty 换成空格，提前结束不了。
   ⌥← / ⌥→ 发 ESC b / ESC f（按词移动），⌘← / ⌘→ 发 ^A / ^E、⌘⌫ 发 ^U，同 Ghostty 在 macOS 上的默认键位（`keys::text_shortcut`，Kitty 键盘协议开着也一样）；
   编码器会把 ⌥← 编成 `CSI 1;3D`，Debian / Ubuntu 的 bash 不认，命令行里打出「;3D」。
+- **回滚历史**（`engine.rs` 的 `SCROLLBACK_BYTES`，每个终端 100 MB，210 列宽约 5.8 万行；用户 2026-12-29：脚本「output 一阵子之后，就没有办法看到第一行了」，原来 20 MB 只有 1.1 万行）：
+  按没压缩的大小算，用到多少占多少。历史变了 1 秒后开始压缩（`Compressor`，libghostty 的增量压缩，每步不到 1ms，有积压的输出、开着搜索时不压），
+  日志这类文字压到二十分之一左右。约好的时刻不随新输出往后推，不然 `tail -f` 永远轮不到。
+  别再往上加：⌘F 搜单个常见字母时 libghostty 刷新一次 100 MB 要 41ms、150 MB 290ms、200 MB 700ms（release 实测），这期间按键没有回显。
 - **终端里查找**（⌘F，`terminal/view.rs` 的搜索条 + `engine.rs` 的 `SearchDriver`）：用 libghostty 的 `Search`，搜回滚历史和屏幕（ASCII 字母不分大小写）。
   终端线程每轮最多搜 4ms（`SEARCH_SLICE`），结果（总数、第几个、屏幕上看得见的匹配按行切好的 `MatchSpan`）放进帧的 `search`；
   界面画淡黄底黑字、当前选中的橙底。一敲词就选中最新（最靠下）的那个，↵ / ⌘G 往更早的、⇧↵ / ⌘⇧G 往回，Esc 关（屏幕停在找到的地方）。

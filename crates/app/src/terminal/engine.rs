@@ -20,7 +20,9 @@ use libghostty_vt::render::{CellIterator, Colors, CursorVisualStyle, Dirty, RowI
 use libghostty_vt::screen::{CellWide, GridRef, Screen, TrackedGridRef};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::style::{PaletteIndex, RgbColor, Style, StyleColor, Underline};
-use libghostty_vt::terminal::{ClipboardLocation, ClipboardWriteError, CursorStyle, Mode, ScrollViewport};
+use libghostty_vt::terminal::{
+    ClipboardLocation, ClipboardWriteError, CompressionActivity, CompressionMode, CompressionResult, CursorStyle, Mode, ScrollViewport,
+};
 use libghostty_vt::{RenderState, Terminal};
 use sshl_core::ssh::ShellHandle;
 
@@ -56,8 +58,13 @@ const MODE_RESET: &[u8] = b"\x1b[<255u\
 \x1b7\x1b[?69l\x1b[r\x1b8\x1b[4l\x1b[?7h\
 \x1b(B\x0f\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[0 q\
 \x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\";
-/// 回滚历史上限。
-const SCROLLBACK_BYTES: usize = 20 * 1024 * 1024;
+/// 回滚历史上限，按没压缩的大小算：210 列宽的窗口约 5.8 万行。原来是 20 MB、只有 1 万行出头，脚本输出一多就翻不回第一行。
+/// 不再往上加是因为 ⌘F：匹配极多时（搜单个字母，搜 error 也是从 e 敲起）libghostty 刷新一次的耗时涨得比历史快得多，
+/// release 实测 20 MB 2ms、50 MB 13ms、100 MB 41ms、150 MB 290ms、200 MB 700ms，这期间终端线程是停着的。
+/// 用到多少才占多少；翻过去的历史闲下来就压缩（[`Compressor`]），日志这类文字压完只剩二十分之一左右。
+const SCROLLBACK_BYTES: usize = 100 * 1024 * 1024;
+/// 历史变了之后隔这么久开始压缩：刷屏途中不跟着反复压。
+const COMPRESS_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridSize {
@@ -266,6 +273,44 @@ struct Engine {
     focused: bool,
     cursor_style: CursorPolicy,
     gnu_screen: GnuScreen,
+}
+
+/// 什么时候压缩回滚历史。libghostty 只管压，时机由我们定：历史变了就约在 [`COMPRESS_DELAY`] 之后，到点时没有积压的输出就一小步一小步地压
+/// （每步不到 1ms，步与步之间照常处理按键）。约好的时刻不随新输出往后推，不然 `tail -f` 这种一直有输出的永远轮不到。
+/// 压过的内容再翻到、搜到时 libghostty 自己解开。
+#[derive(Default)]
+struct Compressor {
+    /// 约这一轮时的活动标记：压完后标记还是它，就没有新东西要压。
+    seen: Option<CompressionActivity>,
+    due: Option<Instant>,
+}
+
+impl Compressor {
+    fn schedule(&mut self, term: &Terminal<'static, 'static>, now: Instant) {
+        if self.due.is_some() {
+            return;
+        }
+        let Ok(activity) = term.compression_activity() else { return };
+        if self.seen != Some(activity) {
+            self.seen = Some(activity);
+            self.due = Some(now + COMPRESS_DELAY);
+        }
+    }
+
+    /// 到点了就压一小步；还有没压完的，下一步马上接着来。
+    fn step(&mut self, term: &mut Terminal<'static, 'static>, now: Instant) {
+        if self.due.is_none_or(|due| now < due) {
+            return;
+        }
+        self.due = match term.compress(CompressionMode::Incremental) {
+            Ok(CompressionResult::Pending) => Some(now),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!("terminal scrollback compression: {error}");
+                None
+            }
+        };
+    }
 }
 
 /// 把终端整理成 [`Frame`] 交给界面。
@@ -563,6 +608,7 @@ impl Engine {
         // 画面变了、搜索结果还没跟上；下次最早什么时候再刷新搜索（按上次的耗时节流）
         let mut search_stale = false;
         let mut search_next = Instant::now();
+        let mut compressor = Compressor::default();
         let mut bell = false;
         let mut last_frame = Instant::now() - FRAME_INTERVAL;
         loop {
@@ -576,7 +622,12 @@ impl Engine {
                 };
                 let frame_due = (unsent || (dirty && held_since.is_none())).then(|| last_frame + FRAME_INTERVAL);
                 let hold_due = held_since.map(|since| since + HOLD_TIMEOUT);
-                earliest(earliest(earliest(self.pty_deadline(), frame_due), hold_due), search_due)
+                let due = earliest(earliest(earliest(self.pty_deadline(), frame_due), hold_due), search_due);
+                if due.is_none() {
+                    // 除了压缩历史没有别的事要等了：攒着的确认先发掉
+                    self.flush_ack();
+                }
+                earliest(due, compressor.due)
                     .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             } else {
                 Some(Duration::ZERO)
@@ -587,14 +638,10 @@ impl Engine {
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 },
-                None => {
-                    // 要一直等下去了：攒着的确认先发掉
-                    self.flush_ack();
-                    match rx.recv() {
-                        Ok(input) => Some(input),
-                        Err(_) => return,
-                    }
-                }
+                None => match rx.recv() {
+                    Ok(input) => Some(input),
+                    Err(_) => return,
+                },
             };
             // 按键、改尺寸等控制消息立刻处理（刷屏时 ^C 不排在积压的输出后面），输出进积压
             // 这一轮终端有没有变（按键、改尺寸、新输出）：搜索结果要跟着刷新
@@ -678,6 +725,16 @@ impl Engine {
                 if !held {
                     dirty = false;
                 }
+            }
+            // 开着搜索时不压：搜索要读整个历史，刚压好又得解开
+            if self.search.is_none() {
+                compressor.schedule(&self.term, Instant::now());
+                if backlog.is_empty() {
+                    compressor.step(&mut self.term, Instant::now());
+                }
+            } else {
+                compressor.due = None;
+                compressor.seen = None;
             }
             if bell {
                 bell = false;
@@ -2757,5 +2814,44 @@ mod tests {
         term.on_pty_write(move |_, data| sink.borrow_mut().extend_from_slice(data)).unwrap();
         term.vt_write(b"\x1b[?2026$p");
         assert_eq!(replies.borrow().as_slice(), b"\x1b[?2026;2$y", "2 = 支持、当前关着");
+    }
+
+    /// 脚本输出很多之后还翻得回第一行（用户 2026-12-29 报：「output 一阵子之后，就没有办法看到第一行了」）。
+    /// 历史闲下来会压缩，压完内存小得多，一行不少，内容照样读得出来；没有新东西时不再约下一轮。
+    /// 窗口开得特别宽：历史按格子算大小，5000 行就有三十多 MB（超过原来的 20 MB 上限），不用写几万行。
+    #[test]
+    fn long_output_scrolls_back_to_its_first_line_and_is_compressed_when_idle() {
+        let (mut engine, shared) = engine();
+        engine.resize(GridSize { cols: 800, rows: 50, cell_width: 8, cell_height: 16 });
+        let output: String = (0..5_000).map(|i| format!("line {i}\r\n")).collect();
+        engine.write_output(output.as_bytes());
+
+        let rows = engine.term.total_rows().unwrap();
+        let before = engine.term.memory_usage().unwrap().primary_resident_bytes;
+        let mut compressor = Compressor::default();
+        let start = Instant::now();
+        compressor.schedule(&engine.term, start);
+        compressor.step(&mut engine.term, start);
+        assert_eq!(engine.term.memory_usage().unwrap().primary_compressed_pages, 0, "还没到点，不压");
+        let later = start + COMPRESS_DELAY;
+        let mut steps = 0;
+        while compressor.due.is_some() {
+            compressor.step(&mut engine.term, later);
+            steps += 1;
+            assert!(steps < 10_000, "一直压不完");
+        }
+        let after = engine.term.memory_usage().unwrap().primary_resident_bytes;
+        assert!(after * 5 < before, "{before} → {after}");
+        assert_eq!(engine.term.total_rows().unwrap(), rows);
+        engine.paint().unwrap();
+        compressor.schedule(&engine.term, later);
+        assert!(compressor.due.is_none(), "没有新东西，不再约");
+
+        engine.handle(Input::Scroll(-1_000_000));
+        engine.paint().unwrap();
+        assert_eq!(first_row(&shared), "line 0");
+        engine.write_output(b"more\r\n");
+        compressor.schedule(&engine.term, later);
+        assert!(compressor.due.is_some(), "有新输出，再约一轮");
     }
 }
