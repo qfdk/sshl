@@ -14,7 +14,7 @@ use crate::keymap;
 use crate::settings::{self, ConnectionIcons};
 use crate::theme::{self, ui};
 use crate::ui::{self as kit, MenuEntry, MenuItem, Variant};
-use crate::workspace::{ConnectionMenu, DraggedConnection, DropTarget, Workspace, controls, drag_region};
+use crate::workspace::{ConnectionMenu, DraggedConnection, DropTarget, Popup, Workspace, controls, drag_region};
 
 /// 展开时侧栏的宽度。
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.;
@@ -379,7 +379,7 @@ impl Workspace {
                 }
             })
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.menu = Some(ConnectionMenu { id: menu_id.clone(), position: event.position, on_tab: false });
+                this.overlays.show(Popup::Menu(ConnectionMenu { id: menu_id.clone(), position: event.position, on_tab: false }));
                 cx.notify();
             }))
             .on_drag(DraggedConnection { id: drag_id, name: item_name }, {
@@ -427,7 +427,7 @@ impl Workspace {
     }
 
     pub(crate) fn connection_menu_overlay(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
+        let menu = self.overlays.menu()?;
         // 标签菜单的 id 是标签 id，侧栏菜单的是连接 id
         let id = menu.id.clone();
         let position = menu.position;
@@ -440,7 +440,7 @@ impl Workspace {
             let this = this.clone();
             move |_: &mut Window, cx: &mut gpui::App| {
                 let _ = this.update(cx, |this, cx| {
-                    this.menu = None;
+                    this.overlays.close_menu();
                     cx.notify();
                 });
             }
@@ -506,11 +506,11 @@ impl Workspace {
                 .absolute()
                 .inset_0()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.menu = None;
+                    this.overlays.close_menu();
                     cx.notify();
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                    this.menu = None;
+                    this.overlays.close_menu();
                     cx.notify();
                 }))
                 // 面板自己挡住鼠标：按在菜单项上时不能传到背后这层去——它一按下就关菜单，

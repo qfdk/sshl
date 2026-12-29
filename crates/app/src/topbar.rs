@@ -17,7 +17,7 @@ use crate::theme::{self, term, ui};
 use crate::ui::{self as kit, Variant};
 use crate::workspace::{
     COMPACT_BAR_HEIGHT, COMPACT_TRAFFIC_LIGHTS_WIDTH, CONTENT_EDGE, ConnectionMenu, DraggedTab, MainTab, TOPBAR_TOP_BESIDE_TRAFFIC_LIGHTS,
-    TRAFFIC_LIGHTS_WIDTH, TopPanel, Workspace, controls, drag_region, main_tabs_for,
+    Popup, TRAFFIC_LIGHTS_WIDTH, TopPanel, Workspace, controls, drag_region, main_tabs_for,
 };
 
 actions!(topbar, [ConfirmTabRename, CancelTabRename, CloseFillMenu]);
@@ -378,7 +378,7 @@ impl Workspace {
             TopPanel::Favorites => ("favorites", tr!("目录收藏"), Icon::Star, "show-favorites", self.favorite_panel.clone().into()),
         };
         let key = keymap::hint(cx, command);
-        let open = self.top_panel == Some(kind);
+        let open = self.overlays.top_panel() == Some(kind);
         let button = match bar {
             Some(bar) => compact_icon_button(id, label.into(), glyph, bar, open),
             None => div()
@@ -479,7 +479,7 @@ impl Workspace {
                     // 菜单开着时再点 ▾ 是收起（菜单自己「按在外面就收」会让着它，见 `fill_menu_panel`）
                     .on_hover(cx.listener(|this, hovered: &bool, _, _| this.fill_menu_hovered = *hovered))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.fill_menu.is_some() {
+                        if this.overlays.fill_menu().is_some() {
                             this.close_fill_menu(window, cx);
                         } else {
                             this.open_fill_menu(window, cx);
@@ -490,7 +490,7 @@ impl Workspace {
     }
 
     fn fill_menu_panel(&self, compact: bool, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.fill_menu.as_ref()?;
+        let menu = self.overlays.fill_menu()?;
         let mut items: Vec<AnyElement> = Vec::new();
         let row = |id: SharedString, label: SharedString, kind: String, cx: &mut Context<Self>| {
             div()
@@ -688,7 +688,7 @@ impl Workspace {
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener({
                         let id = id.clone();
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.menu = Some(ConnectionMenu { id: id.clone(), position: event.position, on_tab: true });
+                            this.overlays.show(Popup::Menu(ConnectionMenu { id: id.clone(), position: event.position, on_tab: true }));
                             cx.notify();
                         }
                     }))

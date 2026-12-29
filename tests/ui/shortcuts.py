@@ -439,6 +439,18 @@ def p_panel_tab(shortcut, mods, flag):
     return run
 
 
+def p_one_popup_at_a_time():
+    """⌘K open, then ⌘⇧P: the snippets replace it (they used to open under it), and Esc leaves nothing behind."""
+    local_tab()
+    key("k", "cmd", wait=0.8)
+    before = state()
+    key("p", "cmd+shift", wait=0.8)
+    s = state()
+    key("esc")
+    after = state()
+    return expect(before["quick"] and s["snippets"] and not s["quick"] and not after["snippets"] and not after["quick"], f"{before} / {s} / {after}")
+
+
 def f_find_tab():
     local_tab()
     key("f", "cmd", wait=0.6)
@@ -745,6 +757,7 @@ CASES = [
     ("⌘K 面板 Tab ⇧Tab 打字 → 不漏，Esc 关", p_panel_tab("k", "cmd", "quick")),
     ("命令片段面板 Tab ⇧Tab 打字 → 不漏，Esc 关", p_panel_tab("p", "cmd+shift", "snippets")),
     ("目录收藏面板 Tab ⇧Tab 打字 → 不漏，Esc 关", p_panel_tab("d", "cmd+shift", "favorites")),
+    ("⌘K 开着 ⌘⇧P → 换成命令片段，Esc 关", p_one_popup_at_a_time),
     ("⌘F 搜索条 Tab 打字 → 不漏，Esc 关", f_find_tab),
     ("SSH 已连接 ⌘W → 断开确认，Esc 不关，↵ 关", r_ssh_cmd_w),
     ("SSH 已断开 ⌘W → 直接关（里面没有进程）", r_disconnected_cmd_w),
